@@ -633,6 +633,7 @@ class QueueItem:
     chatbot_is_mirror: bool = field(default=False, repr=False, compare=False)
     chatbot_mirror_session_ref: str = field(default="", repr=False, compare=False)
     chatbot_interrupted: bool = field(default=False, repr=False, compare=False)
+    existing_voice_only: bool = field(default=False, repr=False, compare=False)
 
 
 @dataclass
@@ -5753,6 +5754,8 @@ class TTSAudioMixin(ArrangementAudioMixin, SharedSynthesisMixin):
         )
 
     async def _try_worker_voice_direct_tts(self, guild: discord.Guild, item: QueueItem) -> dict[str, Any] | None:
+        if getattr(item, "existing_voice_only", False):
+            return None
         # Proteção independente da sondagem de disponibilidade: mesmo se
         # uma implementação externa disser que Piper está pronto, nunca
         # passar sua síntese ao Music Agent ou liberar a conexão Discord.
@@ -7838,6 +7841,7 @@ class TTSAudioMixin(ArrangementAudioMixin, SharedSynthesisMixin):
         stream_playback_ok = False
         playback_counted = False
         source_handed_to_player = False
+        existing_voice_only = getattr(item, "existing_voice_only", False)
 
         async with lock:
             if item is not None and getattr(item, "chatbot_no_auto_connect", False):
@@ -7874,6 +7878,8 @@ class TTSAudioMixin(ArrangementAudioMixin, SharedSynthesisMixin):
             source = None
             used_prepared_source = False
             try:
+                if existing_voice_only:
+                    self._validate_existing_tts_call(item, vc)
                 if prepared is not None and (
                     os.path.abspath(prepared.path) != os.path.abspath(path)
                     or self._is_music_active_for_guild(guild_id)
@@ -7888,6 +7894,8 @@ class TTSAudioMixin(ArrangementAudioMixin, SharedSynthesisMixin):
                 if cd_stream is None and (edge_stream is None or local_stream_overlay) and not bool(getattr(item, "chatbot_no_auto_connect", False)) and not bool(getattr(item, "_tts_music_worker_unavailable", False)) and roteador_suporta_tts(self.bot) and guild is not None:
                     if local_stream_overlay:
                         await self._activate_edge_stream(edge_stream)
+                        if existing_voice_only:
+                            self._validate_existing_tts_call(item, vc)
                     if item is not None:
                         item._tts_source_factory = lambda source_path, _item=item: self._make_discord_tts_source_for_item(source_path, _item)
                     router_options, _router_effect_filter = self._tts_ffmpeg_options_for_item(item)
@@ -7913,6 +7921,8 @@ class TTSAudioMixin(ArrangementAudioMixin, SharedSynthesisMixin):
                             result[f"{edge_stream.engine}_first_audio_ms"] = edge_stream.first_audio_ms
                         return result
 
+                    if existing_voice_only:
+                        return _validate_tts_playback_result(router_result)
                     reason = str(router_result.get("music_route_error") or router_result.get("error") or "music_route_failed")
                     fallback_vc = await preparar_fallback_local_apos_rota_musical(
                         self.bot, guild, vc, reason=reason
@@ -7962,6 +7972,8 @@ class TTSAudioMixin(ArrangementAudioMixin, SharedSynthesisMixin):
                         if getattr(item, "chatbot_is_mirror", False) and allowed is False:
                             raise ValueError("O contexto do áudio mudou antes da reprodução.")
                     self._validate_chatbot_voice_item(item, vc)
+                if existing_voice_only:
+                    self._validate_existing_tts_call(item, vc)
                 play_call_started_at = time.monotonic()
                 setattr(self, "_tts_active_playbacks", int(getattr(self, "_tts_active_playbacks", 0) or 0) + 1)
                 playback_counted = True
@@ -8296,6 +8308,8 @@ class TTSAudioMixin(ArrangementAudioMixin, SharedSynthesisMixin):
                 )
             except Exception as exc:
                 last_error = exc
+                if getattr(item, "existing_voice_only", False):
+                    raise
                 if (item.engine == "piper" and not self._is_voice_disconnected_error(exc)):
                     # FIFO/decoder/stream do Piper podem falhar ou expirar sem
                     # afetar a sessão Discord. Preservar a call e descartar
@@ -8474,7 +8488,16 @@ class TTSAudioMixin(ArrangementAudioMixin, SharedSynthesisMixin):
             logger.warning("[tts_voice] Erro ao desconectar por inatividade | guild=%s erro=%s", guild.id, e)
             return False
 
+    def _validate_existing_tts_call(self, item: QueueItem, vc) -> None:
+        if (not self._voice_client_is_connected(vc)
+                or getattr(self._voice_client_channel(vc), "id", None) != item.channel_id):
+            raise TTSPlaybackError("voice_channel_changed")
+
     async def _ensure_connected_fast(self, guild: discord.Guild, item: QueueItem):
+        if getattr(item, "existing_voice_only", False):
+            vc = self._get_voice_client_for_guild(guild)
+            self._validate_existing_tts_call(item, vc)
+            return vc
         if getattr(item, "chatbot_no_auto_connect", False):
             vc = self._get_voice_client_for_guild(guild)
             self._validate_chatbot_voice_item(item, vc)
@@ -8709,6 +8732,11 @@ class TTSAudioMixin(ArrangementAudioMixin, SharedSynthesisMixin):
                     self._snapshot_tts_item(item)
                     if item.generation != generation or state.generation != generation:
                         continue
+                    if getattr(item, "existing_voice_only", False):
+                        active_channel = self._get_bot_voice_state_channel(guild)
+                        if getattr(active_channel, "id", None) != item.channel_id:
+                            await _report_failure(item, "voice_channel_changed")
+                            continue
                     if getattr(item, "chatbot_is_mirror", False):
                         # A fila mantém a ordem junto do TTS comum. Esta cópia
                         # conserva a conexão capturada e os bytes do anexo, sem

@@ -55,6 +55,16 @@ _PREFIX_CONTROL_SPECS: dict[str, dict[str, object]] = {
         "display": ("join",),
         "accepts_argument": False,
     },
+    "ttsvoicerequired": {
+        "aliases": ("ttsvoicerequired",),
+        "display": ("ttsvoicerequired",),
+        "accepts_argument": True,
+    },
+    "ttsignore": {
+        "aliases": ("ttsignore",),
+        "display": ("ttsignore",),
+        "accepts_argument": True,
+    },
     "reset": {
         "aliases": ("reset",),
         "display": ("reset",),

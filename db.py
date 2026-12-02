@@ -35,6 +35,7 @@ class SettingsDB:
         self._resolved_tts_cache: Dict[tuple[int, int], Dict[str, Any]] = {}
         self._user_tts_locks: Dict[tuple[int, int], asyncio.Lock] = {}
         self._user_tts_lock_users: Dict[tuple[int, int], int] = {}
+        self._tts_access_lock = asyncio.Lock()
         self._truco_history_lock = asyncio.Lock()
         self._chip_change_listeners: list[Any] = []
 
@@ -252,7 +253,10 @@ class SettingsDB:
         doc["guild_id"] = guild_id
         self.guild_cache[guild_id] = doc
         self._invalidate_resolved_tts_cache(guild_id=guild_id)
-        await self.coll.update_one({"type": "guild", "guild_id": guild_id}, {"$set": doc}, upsert=True)
+        # Regras de fala têm uma gravação própria e não devem ser sobrescritas
+        # por um salvamento de outra configuração do servidor.
+        updates = {key: value for key, value in doc.items() if key != "tts_access"}
+        await self.coll.update_one({"type": "guild", "guild_id": guild_id}, {"$set": updates}, upsert=True)
 
     def get_tts_voice_channel_id(self, guild_id: int) -> int:
         g = self.guild_cache.get(guild_id, {})
@@ -712,11 +716,59 @@ class SettingsDB:
         await self._save_guild_doc(guild_id, doc)
         return sorted(merged)
 
+    def _tts_access_rules(self, guild_id: int) -> dict[str, Any]:
+        stored = self._get_guild_doc(guild_id).get("tts_access")
+        stored = stored if isinstance(stored, dict) else {}
+        raw_ids = stored.get("ignored_ids")
+        ignored_ids = set()
+        if isinstance(raw_ids, list):
+            for value in raw_ids:
+                if not isinstance(value, (str, int)):
+                    continue
+                text = str(value)
+                if 1 <= len(text) <= 20 and text.isdecimal() and 0 < int(text) < 2**64:
+                    ignored_ids.add(int(text))
+        return {"voice_required": stored.get("voice_required") is not False, "ignored_ids": ignored_ids}
+
+    async def _save_tts_access_rules(self, guild_id: int, rules: dict[str, Any], *, legacy_enabled: bool | None = None):
+        updates: dict[str, Any] = {"tts_access": {
+            "voice_required": rules["voice_required"],
+            "ignored_ids": [str(value) for value in sorted(rules["ignored_ids"])],
+        }}
+        if legacy_enabled is not None:
+            updates["ignored_tts_role_enabled"] = legacy_enabled
+        await self.coll.update_one({"type": "guild", "guild_id": guild_id}, {"$set": updates}, upsert=True)
+        doc = self._get_guild_doc(guild_id)
+        doc.update(updates)
+        self.guild_cache[guild_id] = doc
+
+    async def set_tts_voice_required(self, guild_id: int, required: bool) -> None:
+        async with self._tts_access_lock:
+            rules = self._tts_access_rules(guild_id)
+            rules["voice_required"] = required
+            await self._save_tts_access_rules(guild_id, rules)
+
+    async def toggle_tts_ignored_target(self, guild_id: int, target_id: int) -> bool:
+        async with self._tts_access_lock:
+            rules = self._tts_access_rules(guild_id)
+            ignored = rules["ignored_ids"]
+            legacy_role = target_id == self.get_ignored_tts_role_id(guild_id)
+            enabled = not (target_id in ignored or (legacy_role and self.get_ignored_tts_role_enabled(guild_id)))
+            if enabled and not legacy_role:
+                ignored.add(target_id)
+            else:
+                ignored.discard(target_id)
+            await self._save_tts_access_rules(guild_id, rules, legacy_enabled=enabled if legacy_role else None)
+            return enabled
+
     def get_guild_tts_defaults(self, guild_id: int) -> Dict[str, Any]:
         g = self.guild_cache.get(guild_id, {})
         tts = g.get("tts_defaults", {}) or {}
+        access = self._tts_access_rules(guild_id)
         return {
             "enabled": bool(g.get("tts_enabled", True)),
+            "voice_required": access["voice_required"],
+            "ignored_tts_target_ids": sorted(access["ignored_ids"]),
             "engine": str(tts.get("engine", "") or ""),
             "voice": str(tts.get("voice", "") or ""),
             "language": str(tts.get("language", "") or ""),

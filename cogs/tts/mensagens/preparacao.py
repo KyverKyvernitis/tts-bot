@@ -109,6 +109,8 @@ async def preparar_payload_tts_mensagem(
     forced_engine: str,
     require_voice_channel: bool = True,
     text_override: str | None = None,
+    voice_channel: Any | None = None,
+    existing_voice_only: bool = False,
 ) -> PayloadTTSMensagem | None:
     db = cog._get_db()
     if db is None:
@@ -177,8 +179,8 @@ async def preparar_payload_tts_mensagem(
         resolved["teto_pitch_semitones"] = ttv_preferences["ttv_pitch_semitones"]
 
     # No user-provided MIDI is downloaded or converted into a singing score.
-    author_voice = getattr(message.author, "voice", None)
-    voice_channel = getattr(author_voice, "channel", None)
+    if voice_channel is None:
+        voice_channel = getattr(getattr(message.author, "voice", None), "channel", None)
     if voice_channel is None and require_voice_channel:
         return None
 
@@ -265,6 +267,7 @@ async def preparar_payload_tts_mensagem(
     queue_item = QueueItem(
         guild_id=message.guild.id,
         channel_id=voice_channel.id if require_voice_channel else 0,
+        existing_voice_only=existing_voice_only,
         author_id=message.author.id,
         text=text,
         engine=str(resolved.get("engine") or "gtts"),

@@ -100,6 +100,8 @@ def _install_runtime_stubs() -> None:
 _install_runtime_stubs()
 
 from cogs.tts.audio import QueueItem
+from cogs.tts.configuracao.regras_de_fala import alvo_ignorado_tts
+from cogs.tts.mensagens.despacho import despachar_mensagem_tts
 from cogs.tts.prefix import match_engine_prefix, validate_prefix_values
 from cogs.tts.utils.message_dispatch import dispatch_message_tts
 from cogs.tts.utils.message_gate import analyze_message_for_tts
@@ -161,6 +163,36 @@ def make_message(content: str, *, in_call: bool = True, channel_id: int = 777, g
 
 
 class MessageFlowSmokeTests(unittest.IsolatedAsyncioTestCase):
+    async def test_server_speech_rule_commands_use_the_guild_prefix(self):
+        cog = FakeCog(db=FakeDB(guild_defaults={"bot_prefix": "!", "edge_prefix": "!"}))
+        for name, argument in (("ttsvoicerequired", "false"), ("ttsignore", "1482143236314239058")):
+            decision = await analyze_message_for_tts(cog, make_message(f"!{name} {argument}"))
+            self.assertTrue(decision.should_dispatch_prefix_command)
+            self.assertFalse(decision.should_process_tts)
+            self.assertEqual(decision.prefix_command.kind, name)
+            self.assertEqual(decision.prefix_command.argument, argument)
+
+    async def test_speech_from_outside_voice_keeps_the_existing_call_target(self):
+        cog = FakeCog(db=FakeDB(resolved={"engine": "piper"}))
+        message = make_message("%olá mundo", in_call=False)
+        destination = SimpleNamespace(id=444)
+        result = await despachar_mensagem_tts(
+            cog, message, guild_defaults={"voice_required": False}, active_prefix="%",
+            forced_engine="piper", voice_channel=destination, existing_voice_only=True,
+        )
+        self.assertTrue(result.enqueued)
+        self.assertEqual(result.payload.queue_item.channel_id, destination.id)
+        self.assertTrue(result.payload.queue_item.existing_voice_only)
+
+    def test_ignored_targets_include_author_roles_and_thread_parent_category(self):
+        member = SimpleNamespace(id=1, roles=[SimpleNamespace(id=2)])
+        thread = SimpleNamespace(id=3, parent_id=4, parent=SimpleNamespace(id=4, category_id=5))
+        voice = SimpleNamespace(id=6, category_id=7)
+        for ignored_id in range(1, 8):
+            with self.subTest(ignored_id=ignored_id):
+                self.assertTrue(alvo_ignorado_tts({"ignored_tts_target_ids": [ignored_id]}, member, thread, voice))
+        self.assertFalse(alvo_ignorado_tts({"ignored_tts_target_ids": [8]}, member, thread, voice))
+
     async def test_antibot_guard_stops_before_tts_database_lookup(self):
         class ExplodingDB:
             async def get_guild_tts_defaults(self, guild_id: int):

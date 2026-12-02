@@ -119,6 +119,9 @@ def match_prefix_control_command(content: str, bot_prefix: str) -> PrefixControl
         return PrefixControlCommand("leave")
     if matches_prefixed_command(raw, bot_prefix, kind="join"):
         return PrefixControlCommand("join")
+    for kind in ("ttsvoicerequired", "ttsignore"):
+        if matches_prefixed_command(raw, bot_prefix, kind=kind):
+            return PrefixControlCommand(kind, extract_prefixed_argument(raw, bot_prefix, kind=kind), f"{bot_prefix}{kind}")
     if matches_prefixed_command(raw, bot_prefix, kind="reset"):
         return PrefixControlCommand("reset", extract_prefixed_argument(raw, bot_prefix, kind="reset"))
     if matches_prefixed_command(raw, bot_prefix, kind="set_lang"):
@@ -230,6 +233,10 @@ async def dispatch_prefix_control_command(cog: Any, message: Any, command: Prefi
         return True
     if kind == "join":
         await cog._prefix_join(message)
+        return True
+    if kind in {"ttsvoicerequired", "ttsignore"}:
+        from .configuracao.regras_de_fala import aplicar_comando_regra_tts
+        await aplicar_comando_regra_tts(cog, message, command)
         return True
     if kind == "reset":
         await cog._prefix_reset_user(message, command.argument)

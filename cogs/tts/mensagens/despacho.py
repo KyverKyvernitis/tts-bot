@@ -26,16 +26,20 @@ async def despachar_mensagem_tts(
     forced_engine: str,
     construir_payload: Callable[..., Awaitable[PayloadTTSMensagem | None]] | None = None,
     received_at_monotonic: float | None = None,
+    voice_channel: Any | None = None,
+    existing_voice_only: bool = False,
 ) -> ResultadoDespachoMensagem:
     dispatch_started = time.monotonic()
     payload_started = time.monotonic()
     construtor_payload = construir_payload or preparar_payload_tts_mensagem
+    destination = {"voice_channel": voice_channel, "existing_voice_only": existing_voice_only} if voice_channel is not None else {}
     payload = await construtor_payload(
         cog,
         message,
         guild_defaults=guild_defaults,
         active_prefix=active_prefix,
         forced_engine=forced_engine,
+        **destination,
     )
     payload_ms = (time.monotonic() - payload_started) * 1000.0
     if hasattr(cog, "_record_message_payload_timing"):

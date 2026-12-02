@@ -250,6 +250,24 @@
       ]
     },
     {
+      "key": "ttsvoicerequired",
+      "category": "voice",
+      "group": "Staff",
+      "description": "Define se é preciso estar em call para usar o TTS.",
+      "usage": "{bot_prefix}ttsvoicerequired true|false",
+      "permission": "manage_guild",
+      "detail_note": "O padrão é true. Com false, quem está fora pode falar na call atual do bot."
+    },
+    {
+      "key": "ttsignore",
+      "category": "voice",
+      "group": "Staff",
+      "description": "Alterna o bloqueio de TTS de um usuário, cargo, categoria ou canal.",
+      "usage": "{bot_prefix}ttsignore <ID>",
+      "permission": "manage_guild",
+      "detail_note": "Repita o comando com o mesmo ID para remover a regra."
+    },
+    {
       "key": "panel_other",
       "category": "voice",
       "group": "Staff",

@@ -73,6 +73,7 @@ from .mensagens.referencias import (
 from .mensagens.renderizacao import renderizar_texto_tts_mensagem, anexar_descricoes_tts
 from .mensagens.triagem import analisar_mensagem_para_tts
 from .mensagens.despacho import despachar_mensagem_tts
+from .configuracao.regras_de_fala import alvo_ignorado_tts
 from .utils.resolution import (
     normalize_rate_value,
     normalize_pitch_value,
@@ -3626,18 +3627,36 @@ class TTSVoice(ChatbotVoiceActionsMixin, TTSAudioMixin, commands.GroupCog, group
 
         author_voice = getattr(message.author, "voice", None)
         voice_channel = getattr(author_voice, "channel", None)
+        bot_voice = getattr(getattr(message.guild, "me", None), "voice", None)
+        existing_voice_only = voice_channel is None and guild_defaults.get("voice_required", True) is False
+        if existing_voice_only:
+            voice_channel = getattr(bot_voice, "channel", None)
+
+        if alvo_ignorado_tts(guild_defaults, message.author, message.channel, voice_channel):
+            self._record_tts_message_gate(message, "ignored_target", matched=False)
+            await self._notify_tts_gate_failure(message, gate, "ignored_target")
+            return
+
         if voice_channel is None:
-            self._record_tts_message_gate(message, "author_not_in_voice", matched=False)
+            reason = "bot_not_in_voice" if existing_voice_only else "author_not_in_voice"
+            self._record_tts_message_gate(message, reason, matched=False)
             logger.info(
-                "[tts_voice] mensagem TTS ignorada: autor não está em call | guild=%s channel=%s user=%s",
+                "[tts_voice] mensagem TTS ignorada | guild=%s channel=%s user=%s reason=%s",
                 getattr(message.guild, "id", None),
                 getattr(message.channel, "id", None),
                 getattr(message.author, "id", None),
+                reason,
             )
-            await self._notify_tts_gate_failure(message, gate, "author_not_in_voice")
+            await self._notify_tts_gate_failure(message, gate, reason)
             return
 
-        bot_voice = getattr(getattr(message.guild, "me", None), "voice", None)
+        if existing_voice_only:
+            permissions = voice_channel.permissions_for(message.author)
+            if not (permissions.view_channel and permissions.connect):
+                self._record_tts_message_gate(message, "author_voice_access_denied", matched=False)
+                await self._notify_tts_gate_failure(message, gate, "author_voice_access_denied")
+                return
+
         if getattr(getattr(bot_voice, "channel", None), "id", None) == voice_channel.id:
             if getattr(bot_voice, "mute", False):
                 self._record_tts_message_gate(message, "bot_muted", matched=False)
@@ -3673,6 +3692,8 @@ class TTSVoice(ChatbotVoiceActionsMixin, TTSAudioMixin, commands.GroupCog, group
             active_prefix=active_prefix,
             forced_engine=forced_engine,
             received_at_monotonic=received_at_monotonic,
+            voice_channel=voice_channel,
+            existing_voice_only=existing_voice_only,
         )
         payload = dispatch_result.payload
         if payload is None:
