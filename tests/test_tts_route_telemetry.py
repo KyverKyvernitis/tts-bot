@@ -14,6 +14,8 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
+from cogs.tts.uso_para_anuncios import registrar_uso_tts
+
 ROOT = Path(__file__).resolve().parents[1]
 
 
@@ -36,6 +38,7 @@ AUDIO_METHODS = {
 }
 namespace = {
     "asyncio": asyncio, "contextlib": contextlib, "time": time,
+    "registrar_uso_tts": registrar_uso_tts,
     "logger": logging.getLogger(__name__), "TTS_WORKER_AGENT_ENABLED": True, "TTS_DEBUG_LOGS": False,
     "_has_speakable_tts_text": lambda text: any(letter.isalnum() for letter in text),
     "_tts_temp_dirs_snapshot": lambda: {},
@@ -226,7 +229,8 @@ class FileRouteTelemetryTests(unittest.IsolatedAsyncioTestCase):
 
 # The real stream methods import audio lazily; isolate that dependency in a
 # private package so these tests cannot replace the application's modules.
-stream_ns = {"__name__": "telemetry_test.streaming", "__package__": "telemetry_test", "asyncio": asyncio, "contextlib": contextlib, "time": time}
+stream_ns = {"__name__": "telemetry_test.streaming", "__package__": "telemetry_test", "asyncio": asyncio,
+             "contextlib": contextlib, "time": time, "registrar_uso_tts": registrar_uso_tts}
 stream_tree = ast.parse((ROOT / "cogs/tts/streaming.py").read_text(encoding="utf-8"))
 stream_iterator = next(node for node in stream_tree.body if isinstance(node, ast.AsyncFunctionDef) and node.name == "_iter_with_deadline")
 exec(compile(ast.Module(body=[stream_iterator], type_ignores=[]), str(ROOT / "cogs/tts/streaming.py"), "exec"), stream_ns)

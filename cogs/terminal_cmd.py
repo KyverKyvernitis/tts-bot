@@ -19,6 +19,7 @@ import discord
 from discord.ext import commands
 
 from .terminal_fun import TerminalFunRouter
+from .terminal_fun.discord_anuncios import AnunciosTTS
 
 try:
     import config
@@ -411,6 +412,16 @@ class TerminalCommandCog(commands.Cog):
         self.bot = bot
         self._run_lock = asyncio.Lock()
         self._fun_router = TerminalFunRouter(self)
+        self._anuncios = AnunciosTTS(self, REPO_ROOT / "data/runtime/anuncios-tts/historico.sqlite3")
+
+    async def cog_load(self) -> None:
+        self.bot.record_tts_announcement_usage = self._anuncios.registrar_uso
+        self._anuncios.iniciar()
+
+    async def cog_unload(self) -> None:
+        if getattr(self.bot, "record_tts_announcement_usage", None) == self._anuncios.registrar_uso:
+            del self.bot.record_tts_announcement_usage
+        await self._anuncios.fechar()
 
     async def _is_owner(self, ctx: commands.Context) -> bool:
         user_id = _safe_int(getattr(ctx.author, "id", 0))
@@ -596,6 +607,9 @@ class TerminalCommandCog(commands.Cog):
             return False
 
         subcommand = parts[0].casefold()
+        if subcommand == "anunciar":
+            await self._anuncios.executar(ctx, command.split()[1:])
+            return True
         if subcommand not in {"dm", "canal", "channel"}:
             return False
 

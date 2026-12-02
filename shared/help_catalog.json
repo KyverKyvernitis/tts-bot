@@ -263,9 +263,9 @@
       "category": "voice",
       "group": "Staff",
       "description": "Alterna o bloqueio de TTS de um usuário, cargo, categoria ou canal.",
-      "usage": "{bot_prefix}ttsignore <ID>",
+      "usage": "{bot_prefix}ttsignore <menção ou ID>",
       "permission": "manage_guild",
-      "detail_note": "Repita o comando com o mesmo ID para remover a regra."
+      "detail_note": "Repita o comando para o mesmo alvo para remover a regra."
     },
     {
       "key": "panel_other",

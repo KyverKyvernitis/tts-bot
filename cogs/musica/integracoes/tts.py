@@ -3,6 +3,7 @@ from __future__ import annotations
 import contextlib
 from typing import Any
 
+from ...tts.uso_para_anuncios import registrar_reproducao_tts
 from ..runtime_telefone.agente.efeitos import payload_efeitos_tts
 
 
@@ -445,6 +446,8 @@ async def rotear_item_tts_para_musica(
             if callable(observe):
                 observe(playback_result, engine=getattr(item, "engine", "gtts"))
         else:
+            registrar_reproducao_tts(bot, item, playback_result,
+                                     worker_sintetiza=not cached_payload.get("audio_b64"))
             owner._schedule_worker_voice_agent_register_session(
                 guild,
                 item,

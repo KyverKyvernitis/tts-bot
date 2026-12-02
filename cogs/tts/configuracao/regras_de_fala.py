@@ -41,9 +41,12 @@ async def aplicar_comando_regra_tts(cog, message, command) -> None:
         if argument not in {"true", "false"}:
             await responder(f"Use `{command.alias} true` ou `{command.alias} false`.")
             return
-    elif not re.fullmatch(r"[0-9]{1,20}", argument) or not (0 < int(argument) < 2**64):
-        await responder(f"Use `{command.alias} <ID>` com o ID de um cargo, usuário, categoria ou canal.")
-        return
+    else:
+        match = re.fullmatch(r"([0-9]{1,20})|<(?:@(?:&|!)?|#)([0-9]{1,20})>", argument)
+        target_id = int(match[1] or match[2]) if match else 0
+        if not 0 < target_id < 2**64:
+            await responder(f"Use `{command.alias} <menção ou ID>` para um cargo, usuário, categoria ou canal.")
+            return
 
     db = cog._get_db()
     if db is None:
@@ -58,7 +61,6 @@ async def aplicar_comando_regra_tts(cog, message, command) -> None:
                 if required else "O TTS pode ser usado de fora da call em que o bot já está."
             )
         else:
-            target_id = int(argument)
             enabled = await db.toggle_tts_ignored_target(guild.id, target_id)
             resposta = (
                 f"Alvo `{target_id}` adicionado à lista de bloqueio do TTS."

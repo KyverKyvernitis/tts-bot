@@ -6,7 +6,7 @@ import types
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import AsyncMock, patch
 
 ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
@@ -102,7 +102,7 @@ _install_runtime_stubs()
 from cogs.tts.audio import QueueItem
 from cogs.tts.configuracao.regras_de_fala import alvo_ignorado_tts
 from cogs.tts.mensagens.despacho import despachar_mensagem_tts
-from cogs.tts.prefix import match_engine_prefix, validate_prefix_values
+from cogs.tts.prefix import dispatch_prefix_control_command, match_engine_prefix, validate_prefix_values
 from cogs.tts.utils.message_dispatch import dispatch_message_tts
 from cogs.tts.utils.message_gate import analyze_message_for_tts
 
@@ -171,6 +171,35 @@ class MessageFlowSmokeTests(unittest.IsolatedAsyncioTestCase):
             self.assertFalse(decision.should_process_tts)
             self.assertEqual(decision.prefix_command.kind, name)
             self.assertEqual(decision.prefix_command.argument, argument)
+
+    async def test_ttsignore_mentions_and_ids_use_the_same_toggle(self):
+        discord_id = 1482143236314239058
+        db = FakeDB(guild_defaults={"bot_prefix": "_"})
+        db.toggle_tts_ignored_target = AsyncMock(side_effect=[True, False, True, False, True])
+        cog = FakeCog(db=db)
+        cog._make_embed = lambda title, body, *, ok: (body, ok)
+
+        async def execute(argumento):
+            message = make_message(f"_ttsignore {argumento}")
+            message.author.guild_permissions = SimpleNamespace(manage_guild=True)
+            message.channel.send = AsyncMock()
+            decision = await analyze_message_for_tts(cog, message)
+            await dispatch_prefix_control_command(cog, message, decision.prefix_command)
+            return message
+
+        formatos = ("{}", "<@&{}>", "<#{}>", "<@{}>", "<@!{}>")
+        for i, formato in enumerate(formatos, start=1):
+            with self.subTest(formato=formato):
+                message = await execute(formato.format(discord_id))
+                db.toggle_tts_ignored_target.assert_awaited_with(message.guild.id, discord_id)
+                self.assertEqual(db.toggle_tts_ignored_target.await_count, i)
+                self.assertTrue(message.channel.send.await_args.kwargs["embed"][1])
+
+        for invalido in ("@adm", "<@&0>", "<#18446744073709551616>", "<@1> <#2>"):
+            with self.subTest(invalido=invalido):
+                message = await execute(invalido)
+                self.assertFalse(message.channel.send.await_args.kwargs["embed"][1])
+                self.assertEqual(db.toggle_tts_ignored_target.await_count, len(formatos))
 
     async def test_speech_from_outside_voice_keeps_the_existing_call_target(self):
         cog = FakeCog(db=FakeDB(resolved={"engine": "piper"}))

@@ -14,6 +14,7 @@ from dataclasses import replace
 from .first_audio import enabled_for, segmented_cache_key, segments_for
 from .runtime import MemoryBudget, PathLeases, ReplayBuffer, StreamJob, await_physical_completion, cancel_task_once
 from .fluxo_rust import FalhaFilaRust, criar_fila_streaming, rust_habilitado
+from .uso_para_anuncios import registrar_uso_tts
 
 
 async def _iter_with_deadline(stream, deadline: float):
@@ -293,6 +294,8 @@ class SharedSynthesisMixin:
             duration = (time.monotonic() - job.started_at) * 1000.0
             self._record_engine_success("piper", duration, route="worker")
             self._record_route_engine_result("piper", "worker", duration)
+            if not getattr(job.item, "_tts_worker_cache_hit", False):
+                registrar_uso_tts(getattr(self, "bot", None), job.item, sintetizado=True)
             self._schedule_persistent_synt_success(job.item.guild_id, "piper")
             metrics = self._get_metrics_store()
             metrics["piper_stream_completed"] = int(metrics.get("piper_stream_completed", 0)) + 1
@@ -466,6 +469,7 @@ class SharedSynthesisMixin:
             actual_route = 'worker' if job.route == 'worker' else 'vps'
             self._record_route_engine_result(job.actual_engine if actual_route == 'worker' else engine, actual_route, duration, cached=cached)
             if not cached:
+                registrar_uso_tts(getattr(self, "bot", None), job.item, sintetizado=True)
                 self._observe_tts_effective_route(route=actual_route, reason='worker_fallback' if job.route == 'local_fallback' else decision_reason if actual_route == 'vps' else 'synth_ok')
             if source_bound and job.route != 'worker':
                 self._edge_source_succeeded(job.item, duration, first_audio_ms=job.first_audio_ms)

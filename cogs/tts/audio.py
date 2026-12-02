@@ -84,6 +84,7 @@ from .streaming import SharedSynthesisMixin
 from .fluxo_rust import FalhaFilaRust
 from .routing import RouteMeasurements
 from .prepared import PreparedOpusCache
+from .uso_para_anuncios import registrar_reproducao_tts, registrar_uso_tts
 from .utils.ffmpeg import compose_audio_filters
 
 try:
@@ -1717,6 +1718,7 @@ class TTSAudioMixin(ArrangementAudioMixin, SharedSynthesisMixin):
         cached = bool(getattr(item, "_tts_agent_synthesis_cache_hit", False))
         self._record_route_engine_result("edge", "worker", duration, cached=cached)
         if not cached:
+            registrar_uso_tts(getattr(self, "bot", None), item, sintetizado=True)
             self._observe_tts_effective_route(route="worker", reason="phone_recovery")
         self._edge_phone_result(success=True)
         item._tts_actual_engine = "edge"
@@ -5582,6 +5584,8 @@ class TTSAudioMixin(ArrangementAudioMixin, SharedSynthesisMixin):
             if receipt["first_frame_observed"]:
                 raise TTSPlaybackError("stream_incomplete")
             return None
+        registrar_reproducao_tts(getattr(self, "bot", None), item, receipt,
+                                 worker_sintetiza=not payload.get("audio_b64"))
         self._record_worker_voice_session_metric("direct_tts_ok")
         return {"ok": True, "worker_voice_direct_tts": True, "worker_result": receipt,
                 "playback_started_at": started, "playback_ms": receipt.get("playback_ms") or 0.0}
@@ -5856,6 +5860,8 @@ class TTSAudioMixin(ArrangementAudioMixin, SharedSynthesisMixin):
                     partial_result = result
                     raise TTSPlaybackError("stream_incomplete")
                 raise RuntimeError(str(result.get("error") or "worker retornou ok=false no TTS direto"))
+            registrar_reproducao_tts(getattr(self, "bot", None), item, result,
+                                     worker_sintetiza=not payload.get("audio_b64"))
             if prebuilt_path:
                 with contextlib.suppress(Exception):
                     os.remove(prebuilt_path)
@@ -6263,6 +6269,7 @@ class TTSAudioMixin(ArrangementAudioMixin, SharedSynthesisMixin):
                 handle.write(data["raw_audio"])
             if os.path.getsize(path) <= 0:
                 raise RuntimeError("Piper retornou áudio vazio")
+            item._tts_worker_cache_hit = bool(data.get("cache_hit"))
             logs = data.get("logs") if isinstance(data.get("logs"), list) else []
             if logs:
                 if TTS_DEBUG_LOGS:
@@ -6296,6 +6303,7 @@ class TTSAudioMixin(ArrangementAudioMixin, SharedSynthesisMixin):
                         foreground=not bool(getattr(item, '_tts_prefetch', False)),
                     ),
                     guild_id=item.guild_id,
+                    item=fallback,
                 )
             except asyncio.CancelledError:
                 raise
@@ -6325,6 +6333,7 @@ class TTSAudioMixin(ArrangementAudioMixin, SharedSynthesisMixin):
                         foreground=not bool(getattr(item, '_tts_prefetch', False)),
                     ),
                     guild_id=item.guild_id,
+                    item=fallback,
                 )
         return await self._run_timed_generation(
             'gtts',
@@ -6335,6 +6344,7 @@ class TTSAudioMixin(ArrangementAudioMixin, SharedSynthesisMixin):
                 foreground=not bool(getattr(item, '_tts_prefetch', False)),
             ),
             guild_id=item.guild_id,
+            item=fallback,
         )
 
     def _short_tts_benchmark_text(self, value: Any, *, limit: int = 180) -> str:
@@ -6905,6 +6915,7 @@ class TTSAudioMixin(ArrangementAudioMixin, SharedSynthesisMixin):
         cached = actual_route == "worker" and bool(getattr(item, "_tts_agent_synthesis_cache_hit", False) or getattr(item, "_tts_worker_cache_hit", False))
         self._record_route_engine_result(reported_engine, actual_route, duration_ms, cached=cached)
         if not cached:
+            registrar_uso_tts(getattr(self, "bot", None), item, sintetizado=True)
             reason = "worker_fallback" if actual_route == "vps" and getattr(item, "_tts_file_worker_failed", False) else getattr(item, "_tts_route_reason", "synth_ok")
             self._observe_tts_effective_route(route=actual_route, reason=reason)
 
@@ -7638,6 +7649,7 @@ class TTSAudioMixin(ArrangementAudioMixin, SharedSynthesisMixin):
                         foreground=not bool(getattr(item, "_tts_prefetch", False)),
                     ),
                     guild_id=item.guild_id,
+                    item=item,
                 )
                 return fallback_path, True
 
@@ -8214,6 +8226,7 @@ class TTSAudioMixin(ArrangementAudioMixin, SharedSynthesisMixin):
                 with contextlib.suppress(OSError):
                     os.remove(path)
                 raise RuntimeError("arquivo local gTTS vazio")
+            registrar_uso_tts(getattr(self, "bot", None), item, sintetizado=True)
             self._notify_edge_rate_limit(item)
             return path
         if str(item.engine or "").lower() == "edge":
@@ -8250,6 +8263,7 @@ class TTSAudioMixin(ArrangementAudioMixin, SharedSynthesisMixin):
             with contextlib.suppress(OSError):
                 os.remove(path)
             raise RuntimeError("arquivo local gTTS vazio")
+        registrar_uso_tts(getattr(self, "bot", None), item, sintetizado=True)
         if str(item.engine or "").lower() == "edge":
             self._notify_edge_rate_limit(item)
         return path
@@ -8888,6 +8902,7 @@ class TTSAudioMixin(ArrangementAudioMixin, SharedSynthesisMixin):
                             prepared=prepared_playback,
                         )
                         playback_result = _validate_tts_playback_result(playback_result)
+                        registrar_reproducao_tts(getattr(self, "bot", None), item, playback_result)
                         playback_started_at = float(playback_result.get("playback_started_at", time.monotonic()) or time.monotonic())
                         first_frame_at = float(playback_result.get("first_frame_at", playback_started_at) or playback_started_at)
                         source_setup_ms = max(0.0, float(playback_result.get("source_setup_ms", 0.0) or 0.0))

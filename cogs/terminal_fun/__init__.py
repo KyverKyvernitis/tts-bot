@@ -65,6 +65,17 @@ TOOL_SPECS: tuple[SubcommandSpec, ...] = (
         category="Ferramentas",
         aliases=("vim", "vi", "micro", "edit"),
     ),
+    SubcommandSpec(
+        name="anunciar",
+        summary=(
+            "Abre a prévia de uma atualização e escolhe um canal de TTS por servidor elegível. "
+            "Responda a um texto ou escreva no formulário. Use `--teste` para testar neste servidor. "
+            "Consulte com `_cmd anunciar status <código>` ou apague com `_cmd anunciar recolher <código>`."
+        ),
+        usage="_cmd anunciar [--teste] [--autodelete 48h]",
+        example="_cmd anunciar --autodelete 48h",
+        category="Ferramentas",
+    ),
 )
 
 
@@ -806,7 +817,7 @@ class TerminalFunRouter:
             "## 🧰 Central de comandos\n"
             "Ferramentas exclusivas do proprietário do bot.\n\n"
             "**Ferramentas**\n"
-            "`help` · `dm` · `canal` · `nano`\n\n"
+            "`help` · `dm` · `canal` · `nano` · `anunciar`\n\n"
             "**Diversão**\n"
             "`julgamento` · `oraculo` · `sorte` · `batalha` · `escolher`\n"
             "`moeda` · `titulo` · `raridade` · `boleto` · `cafe`\n\n"
