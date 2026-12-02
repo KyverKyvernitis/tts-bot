@@ -26,7 +26,7 @@ _ENGINE_ALIASES = {
 }
 ENGINE_LABELS = {
     "android_native": "ATTS", "teto": "Kasane Teto", "edge": "Edge",
-    "gtts": "gTTS", "piper": "Piper legado", "other": "Outras", "auto": "Auto",
+    "gtts": "gTTS", "piper": "Piper", "other": "Outras", "auto": "Auto",
 }
 ENGINE_ORDER = {key: index for index, key in enumerate(ENGINE_LABELS)}
 

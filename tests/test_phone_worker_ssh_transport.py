@@ -592,6 +592,17 @@ class SSHTransportContracts(unittest.TestCase):
         self.assertEqual(port, 8766)
         self.assertIsNone(body)
 
+    def test_live_worker_without_tts_agent_is_ready_for_transport(self):
+        self.write_state(self.connected_state())
+        body = {"ok": True, "worker_id": "phone-test", "runtime_kind": "termux"}
+        with mock.patch.object(self.module, "master_alive", return_value=True), \
+             mock.patch.object(self.module, "vps_ping", return_value=({"ok": True}, 1)), \
+             mock.patch.object(self.module, "http_json", return_value=(body, 1)) as probe:
+            result = self.module.ensure(self.env)
+        self.assertTrue(result["worker_ready"])
+        self.assertEqual(result["state"], "connected")
+        self.assertEqual(probe.call_args.args[0], "http://127.0.0.1:8766/health?view=transport")
+
     def test_runtime_port_hint_cannot_override_authenticated_wrong_identity(self):
         runtime = {"worker_id": "phone-test", "pid": 900, "http_port": 8768, "control_plane_alive": True}
         self.module.atomic_write(self.locations["state_root"] / "runtime-status.json", self.module.json_bytes(runtime))

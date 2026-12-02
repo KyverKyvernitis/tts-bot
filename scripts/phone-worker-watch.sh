@@ -91,7 +91,7 @@ fi
 
 HEALTH_URL="${PHONE_SCHEME}://${PHONE_HOST}:${PHONE_PORT}/health"
 if [[ "$PHONE_TRANSPORT" == "ssh" ]]; then
-  HEALTH_URL="${PHONE_SCHEME}://${PHONE_HOST}:${PHONE_PORT}/tts-agent/health"
+  HEALTH_URL="${PHONE_SCHEME}://${PHONE_HOST}:${PHONE_PORT}/health?view=transport"
 fi
 
 mask_host() {
@@ -169,8 +169,9 @@ import json,sys
 try:
     with open(sys.argv[1], encoding='utf-8') as source:
         data=json.load(source)
-    valid=bool(sys.argv[2] and data.get('worker_id')==sys.argv[2] and data.get('ok'))
-except (OSError,ValueError,TypeError):
+    valid=bool(isinstance(data, dict) and sys.argv[2] and data.get('worker_id')==sys.argv[2]
+               and data.get('runtime_kind')=='termux' and data.get('ok'))
+except (OSError,ValueError):
     valid=False
 raise SystemExit(0 if valid else 1)
 PY_IDENTITY

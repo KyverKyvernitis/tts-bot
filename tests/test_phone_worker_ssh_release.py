@@ -145,7 +145,9 @@ class SSHReleaseTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temporary:
             temp = Path(temporary); tools = temp / "bin"; tools.mkdir()
             curl = tools / "curl"
-            curl.write_text("#!/bin/bash\nwhile (($#)); do if [[ $1 == -o ]]; then out=$2; shift 2; else shift; fi; done\nprintf '%s' " + repr(json.dumps(body)) + " > \"$out\"\nprintf '%s' " + code + "\n")
+            curl.write_text("#!/bin/bash\n[[ \"$*\" == *'/health?view=transport' ]] || exit 98\n"
+                            "while (($#)); do if [[ $1 == -o ]]; then out=$2; shift 2; else shift; fi; done\n"
+                            "printf '%s' " + repr(json.dumps(body)) + " > \"$out\"\nprintf '%s' " + code + "\n")
             curl.chmod(0o755)
             ssh = tools / "ssh"; ssh.write_text("#!/bin/bash\necho unexpected > \"$STATE_DIR/ssh-called\"\nexit 97\n"); ssh.chmod(0o755)
             settings = {**os.environ, "PHONE_WORKER_ENABLED": "true", "PHONE_WORKER_TRANSPORT": "ssh",
@@ -158,12 +160,13 @@ class SSHReleaseTests(unittest.TestCase):
             return result
 
     def test_ssh_watch_requires_remote_identity_and_never_attempts_inbound_wake(self):
-        for body in ({"ok": False}, {"ok": True, "worker_id": "different-phone"}):
+        for body in ({"ok": False}, {"ok": True, "worker_id": "different-phone", "runtime_kind": "termux"},
+                     {"ok": True, "worker_id": "phone-test", "runtime_kind": "apk"}):
             result = self._watch(body)
             self.assertEqual(result.returncode, 0, result.stderr)
             self.assertIn("resultado: ssh-tunnel-unavailable", result.stdout)
             self.assertNotIn("sentinel-token", result.stdout)
-        result = self._watch({"ok": True, "worker_id": "phone-test"})
+        result = self._watch({"ok": True, "worker_id": "phone-test", "runtime_kind": "termux"})
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn("resultado: online", result.stdout)
         self.assertNotIn("open em", result.stdout)

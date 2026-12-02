@@ -341,6 +341,7 @@ def test_piper_stream_recovery_preserves_requested_engine():
     import ast
     import asyncio
     from types import SimpleNamespace
+    import aiohttp
 
     path = Path(__file__).parents[1] / "cogs/tts/audio.py"
     tree = ast.parse(path.read_text())
@@ -350,16 +351,23 @@ def test_piper_stream_recovery_preserves_requested_engine():
         getattr(method, "name", "") == "_tts_local_complete_file_after_stream_failure" for method in node.body
     ))
     method = next(node for node in cls.body if getattr(node, "name", "") == "_tts_local_complete_file_after_stream_failure")
-    namespace = {"QueueItem": object}
+    namespace = {"QueueItem": object, "aiohttp": aiohttp}
     exec(compile(ast.Module(body=[method], type_ignores=[]), "<piper-retry>", "exec"), namespace)
 
     class Fixture:
-        async def _generate_piper_worker_file(self, item):
+        async def _generate_audio_file(self, item):
             assert item.engine == "piper"
             return "/tmp/fake-piper.wav"
 
     item = SimpleNamespace(engine="piper")
     assert asyncio.run(namespace[method.name](Fixture(), item)) == "/tmp/fake-piper.wav"
+
+    error = aiohttp.ClientConnectorError(SimpleNamespace(host="127.0.0.1", port=18766, ssl=False),
+                                        ConnectionRefusedError(111, "connection refused"))
+    item._tts_shared_job = SimpleNamespace(buffer=SimpleNamespace(error=error))
+    with pytest.raises(aiohttp.ClientConnectorError) as raised:
+        asyncio.run(namespace[method.name](Fixture(), item))
+    assert raised.value is error
 
 
 def test_vps_piper_worker_http_client_receives_valid_progressive_wav(tmp_path, monkeypatch):

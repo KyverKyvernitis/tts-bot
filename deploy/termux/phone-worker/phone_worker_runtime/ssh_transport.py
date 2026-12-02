@@ -342,7 +342,7 @@ def local_worker(config, env):
             if not 1024 <= port <= 65535 or port in tried:
                 continue
             tried.add(port)
-            body, _ = http_json(f"http://127.0.0.1:{port}/tts-agent/health", token, timeout=1)
+            body, _ = http_json(f"http://127.0.0.1:{port}/health?view=transport", token, timeout=1)
             if body.get("worker_id") != config["worker_id"]:
                 continue
             if body.get("runtime_kind", "termux") != "termux":
@@ -473,7 +473,7 @@ def ensure(env=None):
         state.setdefault("reconnect_count", 0)
         records = state.setdefault("channels", {})
         worker_port, body = local_worker(config, env)
-        ready = bool(body and body.get("ok") and (body.get("tts_agent") or {}).get("ok"))
+        ready = bool(body and body.get("ok"))
         state.update(mode="ssh", worker_ready=ready, vps_ready=False, updated_at=now)
         state.setdefault("last_error", "")
         changed = False

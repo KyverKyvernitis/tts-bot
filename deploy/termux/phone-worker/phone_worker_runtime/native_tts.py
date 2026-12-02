@@ -34,6 +34,45 @@ def configure_heavy_lock(lock):
     _HEAVY_LOCK = lock
 
 
+def _remove_stale_socket(path, identity):
+    """Only unlink the same socket entry after a refused connection."""
+    if not stat.S_ISSOCK(identity.st_mode) or identity.st_uid != os.getuid():
+        return False
+    try:
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as probe:
+            probe.settimeout(0.2)
+            probe.connect(str(path))
+    except FileNotFoundError:
+        return True
+    except ConnectionRefusedError:
+        try:
+            if not os.path.samestat(identity, path.lstat()):
+                return False
+            path.unlink()
+            return True
+        except FileNotFoundError:
+            return True
+        except OSError:
+            return False
+    except OSError:
+        return False
+    return False
+
+
+def _prepare_socket(path, *, recover_stale=False):
+    try:
+        current = path.lstat()
+    except FileNotFoundError:
+        return
+    if recover_stale:
+        parent = path.parent.lstat()
+        # Older installations create this state directory with mode 0755.
+        if (stat.S_ISDIR(parent.st_mode) and parent.st_uid == os.getuid()
+                and not parent.st_mode & 0o022 and _remove_stale_socket(path, current)):
+            return
+    raise RuntimeError("socket TTS nativo já existe; use caminho privado livre")
+
+
 class _ResourceBroker:
     def __init__(self, path, lock):
         self.path, self.lock = Path(path), lock
@@ -43,6 +82,7 @@ class _ResourceBroker:
         self.listener = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
         try:
             self.listener.bind(str(path))
+            self.identity = self.path.lstat()
             os.chmod(path, 0o600)
             self.listener.listen(4)
             self.listener.settimeout(0.5)
@@ -107,8 +147,7 @@ class _ResourceBroker:
                 with contextlib.suppress(OSError):
                     connection.shutdown(socket.SHUT_RDWR)
         self.thread.join(timeout=1)
-        with contextlib.suppress(OSError):
-            self.path.unlink()
+        _remove_stale_socket(self.path, self.identity)
 
 
 class _UnixHTTP(http.client.HTTPConnection):
@@ -136,6 +175,7 @@ class Supervisor:
         self.process = None
         self._lock = threading.RLock()
         self._owned_socket = None
+        self._owned_socket_identity = None
         self._closed = False
         self.heavy_lock = _HEAVY_LOCK if heavy_lock is None else heavy_lock
         self._broker = None
@@ -165,11 +205,14 @@ class Supervisor:
             if len(expected) != 64 or digest.hexdigest() != expected:
                 raise RuntimeError("SHA-256 do serviço TTS nativo diverge do manifesto")
 
+    def _default_socket_path(self):
+        state = Path(os.getenv("PHONE_WORKER_STATE_DIR") or Path.home() / ".local/state/core-worker-phone-worker").expanduser()
+        return state / f"tts-native-{os.getpid()}.sock"
+
     def socket_path(self):
         if self._socket_path:
             return Path(self._socket_path)
-        state = Path(os.getenv("PHONE_WORKER_STATE_DIR") or Path.home() / ".local/state/core-worker-phone-worker")
-        path = Path(os.getenv("TTS_NATIVE_WORKER_SOCKET") or state / f"tts-native-{os.getpid()}.sock").expanduser()
+        path = Path(os.getenv("TTS_NATIVE_WORKER_SOCKET") or self._default_socket_path()).expanduser()
         if len(os.fsencode(path)) > 103:
             raise RuntimeError("caminho do socket TTS nativo excede limite Unix")
         return path
@@ -204,14 +247,14 @@ class Supervisor:
             self._verify_binary(binary)
             path = self.socket_path()
             path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-            # Never unlink a socket which was not created by this supervisor.
-            if path.exists() or path.is_symlink():
-                raise RuntimeError("socket TTS nativo já existe; use caminho privado livre")
+            managed_path = self._default_socket_path()
+            _prepare_socket(path, recover_stale=path == managed_path)
             cache = Path(self._cache or os.getenv("PHONE_WORKER_TTS_CACHE_DIR") or Path.home() / "phone-worker/cache/tts").expanduser()
             child_environment = os.environ.copy()
             if self.heavy_lock is not None:
                 if self._broker is None:
                     broker_path = path.with_name(f"tts-lease-{os.getpid()}.sock")
+                    _prepare_socket(broker_path, recover_stale=broker_path.parent == managed_path.parent)
                     self._broker = _ResourceBroker(broker_path, self.heavy_lock)
                 child_environment["TTS_NATIVE_HEAVY_LEASE_SOCKET"] = str(self._broker.path)
             command = [str(binary), "--socket", str(path), "--cache-dir", str(cache), "--owner-stdin"]
@@ -219,13 +262,15 @@ class Supervisor:
                 command += ["--worker-version", self.worker_version]
             self.process = subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL,
                 stderr=subprocess.DEVNULL, close_fds=True, start_new_session=True, env=child_environment)
-            self._owned_socket = path
             deadline = time.monotonic() + 10
             while time.monotonic() < deadline:
                 if self.process.poll() is not None:
                     break
                 try:
+                    identity = path.lstat()
                     self._health()
+                    self._owned_socket = path
+                    self._owned_socket_identity = identity
                     if self._socket_path is None:
                         os.environ["TTS_NATIVE_WORKER_SOCKET"] = str(path)
                     return path
@@ -252,10 +297,9 @@ class Supervisor:
                         os.killpg(process.pid, signal.SIGKILL)
                     process.wait(timeout=2)
         if self._owned_socket is not None:
-            with contextlib.suppress(OSError):
-                if stat.S_ISSOCK(self._owned_socket.lstat().st_mode):
-                    self._owned_socket.unlink()
+            _remove_stale_socket(self._owned_socket, self._owned_socket_identity)
             self._owned_socket = None
+            self._owned_socket_identity = None
 
     def close(self):
         with self._lock:

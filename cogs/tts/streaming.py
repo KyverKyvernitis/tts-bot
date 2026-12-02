@@ -293,6 +293,7 @@ class SharedSynthesisMixin:
             duration = (time.monotonic() - job.started_at) * 1000.0
             self._record_engine_success("piper", duration, route="worker")
             self._record_route_engine_result("piper", "worker", duration)
+            self._schedule_persistent_synt_success(job.item.guild_id, "piper")
             metrics = self._get_metrics_store()
             metrics["piper_stream_completed"] = int(metrics.get("piper_stream_completed", 0)) + 1
             metrics["piper_stream_audio_bytes"] = int(metrics.get("piper_stream_audio_bytes", 0)) + job.buffer.size

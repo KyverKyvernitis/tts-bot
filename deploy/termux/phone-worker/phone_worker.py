@@ -4835,7 +4835,8 @@ class WorkerHandler(BaseHTTPRequestHandler):
         return parsed
 
     def do_GET(self) -> None:
-        path = urllib.parse.urlparse(self.path).path
+        request_url = urllib.parse.urlparse(self.path)
+        path = request_url.path
         if _native_tts_enabled() and path.startswith("/tts-agent/"):
             if not self._require_auth():
                 return
@@ -4906,6 +4907,15 @@ class WorkerHandler(BaseHTTPRequestHandler):
             _error(self, HTTPStatus.NOT_FOUND, "rota não encontrada")
             return
         if not self._require_auth():
+            return
+        if path == "/health" and request_url.query == "view=transport":
+            _json_response(self, HTTPStatus.OK, {
+                "ok": True,
+                "worker_id": str(os.getenv("CORE_WORKER_ID") or os.getenv("CORE_WORKER_WORKER_ID") or _default_worker_id()).strip(),
+                "runtime_kind": "termux",
+                "version": PHONE_WORKER_VERSION,
+                "pid": os.getpid(),
+            })
             return
         _json_response(self, HTTPStatus.OK, _system_status())
 

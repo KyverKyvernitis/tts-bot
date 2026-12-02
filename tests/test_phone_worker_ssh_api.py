@@ -68,6 +68,19 @@ class SSHHealthContracts(unittest.TestCase):
         self.assertEqual(payload["connection"], connection)
         self.assertEqual(payload["tts_agent"]["available_engines"], ["edge", "teto"])
 
+    def test_transport_health_stays_available_when_native_tts_is_down(self):
+        handler = self.handler("/health?view=transport")
+        with mock.patch.object(self.worker, "_native_tts_enabled", return_value=True), \
+             mock.patch.object(self.worker, "_native_tts_bridge_module", side_effect=AssertionError("native TTS")), \
+             mock.patch.object(self.worker, "_system_status", side_effect=AssertionError("full inventory")), \
+             mock.patch.object(self.worker, "_json_response") as output:
+            handler.do_GET()
+        self.assertEqual(output.call_args.args[1], 200)
+        self.assertEqual(output.call_args.args[2], {
+            "ok": True, "worker_id": "phone-test", "runtime_kind": "termux",
+            "version": self.worker.PHONE_WORKER_VERSION, "pid": os.getpid(),
+        })
+
     def test_music_health_uses_light_snapshot_and_root_ok_allows_bootstrap(self):
         handler = self.handler("/music-agent/health")
         unavailable = {"ok": False, "available": False, "configured": True, "reason": "starting"}
@@ -110,7 +123,7 @@ class SSHHealthContracts(unittest.TestCase):
             self.assertNotIn("voice_agent", output.call_args.args[2])
 
     def test_unauthenticated_light_health_does_not_probe_or_read_state(self):
-        for path in ("/tts-agent/health", "/music-agent/health"):
+        for path in ("/health?view=transport", "/tts-agent/health", "/music-agent/health"):
             handler = self.handler(path)
             handler._require_auth.return_value = False
             with mock.patch.object(self.worker, "_ssh_connection_snapshot", side_effect=AssertionError("state read")), \

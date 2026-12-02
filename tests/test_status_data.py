@@ -68,7 +68,7 @@ def test_server_history_combines_engine_aliases_and_handles_unavailable_rows():
     rows = collect_servers(
         bot_for(guild(1, "Available"), guild(2, "Malformed"), guild(3, "Empty")),
         {
-            "1": {"engines": {"android": "3", "ATTS": 2, "google": 4, "gtts": 1,
+            "1": {"engines": {"android": "3", "ATTS": 2, "google": 4, "gtts": 1, "piper": 2,
                               "custom": 7, "total": 1000, "updated_at": 12345,
                                   "auto": 2}},
             2: None,
@@ -77,8 +77,8 @@ def test_server_history_combines_engine_aliases_and_handles_unavailable_rows():
     )
     by_id = {row.guild_id: row for row in rows}
 
-    assert dict(by_id[1].engines) == {"android_native": 5, "gtts": 5, "other": 9}
-    assert by_id[1].synths == 19
+    assert dict(by_id[1].engines) == {"android_native": 5, "gtts": 5, "piper": 2, "other": 9}
+    assert by_id[1].synths == 21
     assert by_id[2].stats_available is False
     assert by_id[2].synths is None
     assert by_id[3].synths == 0

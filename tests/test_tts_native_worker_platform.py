@@ -95,6 +95,25 @@ def test_platform_broker_releases_parent_lock_after_native_disconnect(bridge):
         assert not path.exists()
 
 
+def test_managed_socket_recovery_preserves_live_listeners_and_regular_files(bridge):
+    import tempfile
+    with tempfile.TemporaryDirectory(prefix="tts-stale-") as temporary:
+        path = Path(temporary) / f"tts-native-{os.getpid()}.sock"
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as listener:
+            listener.bind(str(path))
+            listener.listen(1)
+            with pytest.raises(RuntimeError, match="socket TTS nativo já existe"):
+                bridge._prepare_socket(path, recover_stale=True)
+            assert path.is_socket()
+        bridge._prepare_socket(path, recover_stale=True)
+        assert not path.exists()
+
+        path.write_text("arquivo protegido")
+        with pytest.raises(RuntimeError, match="socket TTS nativo já existe"):
+            bridge._prepare_socket(path, recover_stale=True)
+        assert path.read_text() == "arquivo protegido"
+
+
 def test_parent_bridge_configures_the_existing_heavy_resource_lock():
     worker = load("test_native_phone_lease_parent", PHONE / "phone_worker.py")
     module = worker._native_tts_bridge_module()
