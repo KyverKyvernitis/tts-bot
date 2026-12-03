@@ -62,6 +62,7 @@ class QueueItemMessageContractTests(unittest.TestCase):
             "ttv_pitch_semitones": "+0.0", "ttv_speech_rate": 1.0,
         }
         resolved = {
+            "piper_voice": "pt_BR-miro-high", "piper_speed": "0.75", "piper_pitch": "-2",
             "engine": engine, "voice": "pt-BR-FranciscaNeural",
             "language": "pt-br", "rate": "+0%", "pitch": "+0Hz",
         }
@@ -71,8 +72,9 @@ class QueueItemMessageContractTests(unittest.TestCase):
                 guild=types.SimpleNamespace(id=10),
                 author=types.SimpleNamespace(id=20),
             ),
-            "voice_channel": types.SimpleNamespace(id=30),
-            "config": types.SimpleNamespace(TTS_PIPER_MODEL_NAME="turbo-default"),
+            "voice_channel": types.SimpleNamespace(id=30), "require_voice_channel": True,
+            "existing_voice_only": False, "arrangement": None,
+            "config": types.SimpleNamespace(TTS_PIPER_MODEL_NAME="pt_BR-dii-medium"),
             "text": "Teste de voz", "resolved": resolved,
             "ttv_preferences": preferences,
             "score": score, "segments": segments, "digest": digest,
@@ -127,6 +129,11 @@ class QueueItemMessageContractTests(unittest.TestCase):
                 self.assertIsNone(item.ttv_score)
                 self.assertIsNone(item.ttv_segments)
                 self.assertEqual(item.ttv_performance_hash, "")
+
+    def test_piper_migrates_saved_voice_and_preserves_speed_and_pitch(self):
+        item = self._prepared_item("piper")
+        self.assertEqual(item.piper_model, "pt_BR-dii-medium")
+        self.assertEqual((item.piper_speed, item.piper_pitch), ("0.75", "-2"))
 
     def test_ttv_metadata_and_dynamic_preferences_are_accepted(self):
         segments = [{"text": "Teste", "hold": False}]

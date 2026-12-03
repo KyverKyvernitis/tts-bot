@@ -289,7 +289,7 @@ TTS_PIPER_STREAM_IDLE_TIMEOUT_SECONDS = max(3.0, min(
 ))
 TTS_PIPER_MAX_TEXT_LENGTH = max(16, _parse_int(os.getenv("TTS_PIPER_MAX_TEXT_LENGTH", "600"), 600))
 TTS_PIPER_MAX_AUDIO_MB = max(1, _parse_int(os.getenv("TTS_PIPER_MAX_AUDIO_MB", "8"), 8))
-TTS_PIPER_MODEL_NAME = (os.getenv("TTS_PIPER_MODEL_NAME", "pt_BR-dii-medium") or "pt_BR-dii-medium").strip() or "pt_BR-dii-medium"
+TTS_PIPER_MODEL_NAME = "pt_BR-dii-medium"
 TTS_PIPER_VPS_CACHE_SIZE = max(32, _parse_int(os.getenv("TTS_PIPER_VPS_CACHE_SIZE", "2048"), 2048))
 TTS_PIPER_VPS_CACHE_MAX_MB = max(64, _parse_int(os.getenv("TTS_PIPER_VPS_CACHE_MAX_MB", "2048"), 2048))
 

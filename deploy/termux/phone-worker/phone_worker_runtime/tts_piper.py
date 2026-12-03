@@ -5,6 +5,8 @@ import array
 import atexit
 import ctypes
 import json
+from functools import lru_cache
+from itertools import chain
 import math
 import os
 import select
@@ -59,16 +61,27 @@ def _environment(binary: Path, model: Path) -> dict[str, str]:
     return env
 
 
+@lru_cache(maxsize=4)
+def _read_model_rate(config: Path, inode: int, mtime_ns: int, size: int) -> int:
+    rate = int(json.loads(config.read_text(encoding="utf-8"))["audio"]["sample_rate"])
+    if not 8000 <= rate <= 96000:
+        raise ValueError("taxa de amostragem Piper inválida")
+    return rate
+
+
+def model_sample_rate(config_path) -> int:
+    config = Path(config_path)
+    info = config.stat()
+    return _read_model_rate(config, info.st_ino, info.st_mtime_ns, info.st_size)
+
+
 def _synthesize_cli_to_wav(text: str, model_path: str, config_path: str, destination: Path, *, timeout_seconds: float = 20.0) -> None:
     """Generate and validate a 16-bit mono WAV from the Termux Piper float32 output."""
     model = Path(model_path).expanduser()
     config = Path(config_path).expanduser() if config_path else Path(str(model) + ".json")
     if not model.is_file() or model.stat().st_size == 0 or not config.is_file():
         raise RuntimeError("modelo ou configuração Piper ausente")
-    metadata = json.loads(config.read_text(encoding="utf-8"))
-    sample_rate = int(metadata["audio"]["sample_rate"])
-    if not (8000 <= sample_rate <= 96000):
-        raise RuntimeError("taxa de amostragem Piper inválida")
+    sample_rate = model_sample_rate(config)
     text = str(text).strip()
     if not text:
         raise ValueError("texto Piper vazio")
@@ -170,9 +183,7 @@ def _validated(model_path: str, config_path: str, text: str, timeout_seconds: fl
     config = Path(config_path).expanduser() if config_path else Path(str(model) + ".json")
     if not model.is_file() or model.stat().st_size == 0 or not config.is_file():
         raise RuntimeError("modelo ou configuração Piper ausente")
-    rate = int(json.loads(config.read_text(encoding="utf-8"))["audio"]["sample_rate"])
-    if rate < 8000 or rate > 96000:
-        raise RuntimeError("sample_rate inválido")
+    rate = model_sample_rate(config)
     text = str(text).strip()
     if not 1 <= len(text) <= 1600:
         raise ValueError("texto Piper vazio ou acima de 1600 caracteres")
@@ -185,7 +196,12 @@ def _validated(model_path: str, config_path: str, text: str, timeout_seconds: fl
 def _send_frame(stream, tag: bytes, payload: bytes = b"") -> None:
     if len(payload) > _FRAME_MAX:
         raise RuntimeError("bloco Piper excedeu o limite")
-    stream.write(tag + struct.pack("!I", len(payload)) + payload)
+    frame = memoryview(tag + struct.pack("!I", len(payload)) + payload)
+    while frame:
+        written = stream.write(frame)
+        if not written:
+            raise BrokenPipeError("pipe Piper fechado")
+        frame = frame[written:]
     stream.flush()
 
 
@@ -280,14 +296,14 @@ class _PiperResident:
 
 
 def _resident_for(model: Path, config: Path, rate: int, deadline: float):
-    # Two resident models, one synthesizer slot. Preloading both spends RAM,
-    # but does not multiply inference CPU per incoming message.
     key = (str(model.resolve()), str(config.resolve()), rate)
     with _RESIDENT_LOCK:
         resident = _RESIDENTS.get(key)
         if resident is None:
-            if len(_RESIDENTS) >= 2:
-                raise RuntimeError("limite de duas vozes residentes excedido")
+            # Callers own the synthesis slot. A replaced model can be retired here.
+            for previous in _RESIDENTS.values():
+                previous.stop()
+            _RESIDENTS.clear()
             resident = _PiperResident(model, config, rate)
             _RESIDENTS[key] = resident
         try:
@@ -310,21 +326,18 @@ atexit.register(stop_resident)
 
 
 def warmup() -> bool:
-    """Preload both selected PT-BR voices without synthesizing audio."""
+    """Carrega a Dii antes da primeira fala."""
     if not _enabled("PHONE_WORKER_PIPER_RESIDENT_ENABLED"):
         return False
     voice_dir = Path.home() / "piper-termux-teste" / "voices"
     if not _SYNTH_SLOT.acquire(timeout=0.5):
         return False
     try:
-        for voice in ("pt_BR-miro-high", "pt_BR-dii-medium"):
-            model = voice_dir / (voice + ".onnx")
-            config = voice_dir / (voice + ".onnx.json")
-            model, config, rate, _, _ = _validated(str(model), str(config), "teste", 30)
-            _resident_for(model, config, rate, time.monotonic() + 30)
+        model = voice_dir / "pt_BR-dii-medium.onnx"
+        model, config, rate, _, _ = _validated(str(model), "", "teste", 30)
+        _resident_for(model, config, rate, time.monotonic() + 30)
         return True
     except Exception:
-        # Do not leave a partially preloaded voice set in memory.
         stop_resident()
         return False
     finally:
@@ -386,8 +399,39 @@ def synthesize_to_wav(text: str, model_path: str, config_path: str, destination:
 
 
 class _AudioChunk(ctypes.Structure):
-    _fields_ = [("samples", ctypes.POINTER(ctypes.c_float)), ("num_samples", ctypes.c_size_t),
-                ("sample_rate", ctypes.c_int), ("is_last", ctypes.c_bool)]
+    # Matches piper_audio_chunk in libpiper/include/piper.h, including metadata.
+    _fields_ = [
+        ("samples", ctypes.POINTER(ctypes.c_float)), ("num_samples", ctypes.c_size_t),
+        ("sample_rate", ctypes.c_int), ("is_last", ctypes.c_bool),
+        ("phonemes", ctypes.c_void_p), ("num_phonemes", ctypes.c_size_t),
+        ("phoneme_ids", ctypes.c_void_p), ("num_phoneme_ids", ctypes.c_size_t),
+        ("alignments", ctypes.c_void_p), ("num_alignments", ctypes.c_size_t),
+    ]
+
+
+def _pcm16(value: float) -> int:
+    if -1.0 <= value <= 1.0:
+        return int(value * 32767)
+    if not math.isfinite(value):
+        return 0
+    return 32767 if value > 1 else -32767
+
+
+def _send_pcm(writer, chunk, rate):
+    if not chunk.samples or chunk.sample_rate != rate or chunk.num_samples > 2_000_000:
+        raise RuntimeError("bloco nativo inválido")
+    # Deliver the first 100 ms before converting a whole sentence. Piper owns
+    # the source memory until the next piper_synthesize_next call.
+    offset = 0
+    block = max(1, rate // 10)
+    while offset < chunk.num_samples:
+        end = min(offset + block, chunk.num_samples)
+        pcm = array.array("h", map(_pcm16, chunk.samples[offset:end]))
+        if sys.byteorder != "little":
+            pcm.byteswap()
+        _send_frame(writer, b"D", pcm.tobytes())
+        offset = end
+        block = 8192
 
 
 def _resident_entry(model_path: str, config_path: str):
@@ -399,8 +443,7 @@ def _resident_entry(model_path: str, config_path: str):
     lib.piper_synthesize_start.restype = ctypes.c_int
     lib.piper_synthesize_next.argtypes = [ctypes.c_void_p, ctypes.POINTER(_AudioChunk)]
     lib.piper_synthesize_next.restype = ctypes.c_int
-    config = json.loads(Path(config_path).read_text(encoding="utf-8"))
-    sample_rate = int(config["audio"]["sample_rate"])
+    sample_rate = model_sample_rate(config_path)
     espeak = os.getenv("ESPEAK_DATA_PATH", "").encode("utf-8") or None
     voice = lib.piper_create(os.fsencode(model_path), os.fsencode(config_path), espeak)
     if not voice:
@@ -428,25 +471,11 @@ def _resident_entry(model_path: str, config_path: str):
                 for _ in range(100000):
                     chunk = _AudioChunk()
                     result = lib.piper_synthesize_next(voice, ctypes.byref(chunk))
-                    if result == 1:
-                        break
-                    if result != 0:
+                    if result not in (0, 1):
                         raise RuntimeError(f"piper_synthesize_next={result}")
-                    if chunk.sample_rate != sample_rate or chunk.num_samples > 2_000_000:
-                        raise RuntimeError("bloco nativo invalido")
                     if chunk.num_samples:
-                        raw = ctypes.string_at(chunk.samples, chunk.num_samples * 4)
-                        floats = array.array("f")
-                        floats.frombytes(raw)
-                        if sys.byteorder != "little":
-                            floats.byteswap()
-                        pcm = array.array("h", (int(max(-1.0, min(1.0, value if math.isfinite(value) else 0.0)) * 32767) for value in floats))
-                        if sys.byteorder != "little":
-                            pcm.byteswap()
-                        data = pcm.tobytes()
-                        for i in range(0, len(data), 65536):
-                            _send_frame(writer, b"D", data[i:i + 65536])
-                    if chunk.is_last:
+                        _send_pcm(writer, chunk, sample_rate)
+                    if result == 1 or chunk.is_last:
                         break
                 else:
                     raise RuntimeError("limite de blocos Piper excedido")
@@ -472,11 +501,22 @@ def normalize_audio_settings(speed="1.0", pitch_semitones="0") -> tuple[float, f
     """Validate speech controls before cache lookup and audio processing."""
     speed = float(str(speed).replace(",", "."))
     pitch = float(str(pitch_semitones).replace(",", "."))
-    if not math.isfinite(speed) or not 0.7 <= speed <= 1.5:
-        raise ValueError("Velocidade Piper fora do intervalo 0.7..1.5")
+    if not math.isfinite(speed) or not 0.5 <= speed <= 1.5:
+        raise ValueError("Velocidade Piper fora do intervalo 0.5..1.5")
     if not math.isfinite(pitch) or not -4 <= pitch <= 4:
         raise ValueError("Tom Piper fora do intervalo -4..4 semitons")
     return speed, pitch
+
+
+def _audio_filter(rate: int, speed: float, pitch: float) -> str:
+    ratio = 2 ** (pitch / 12)
+    tempo = speed / ratio
+    filters = [f"asetrate={rate * ratio:.6f}", f"aresample={rate}"]
+    if tempo < 0.5:
+        filters.append("atempo=0.5")
+        tempo *= 2
+    filters.append(f"atempo={tempo:.6f}")
+    return ",".join(filters)
 
 
 def apply_audio_settings(wav_path: Path, speed="1.0", pitch_semitones="0") -> None:
@@ -484,16 +524,12 @@ def apply_audio_settings(wav_path: Path, speed="1.0", pitch_semitones="0") -> No
     speed, pitch = normalize_audio_settings(speed, pitch_semitones)
     if abs(speed - 1.0) < 0.0001 and abs(pitch) < 0.0001:
         return
-    import shutil
-    import subprocess
-    import wave
     ffmpeg = shutil.which("ffmpeg")
     if not ffmpeg:
         raise RuntimeError("FFmpeg necessário para personalizar a voz Piper")
     with wave.open(str(wav_path), "rb") as source:
         rate = source.getframerate()
-    ratio = 2 ** (pitch / 12)
-    filt = f"asetrate={rate * ratio:.6f},aresample={rate},atempo={speed / ratio:.6f}"
+    filt = _audio_filter(rate, speed, pitch)
     output = wav_path.with_name(wav_path.stem + '-adjusted.wav')
     try:
         result = subprocess.run([
@@ -508,20 +544,98 @@ def apply_audio_settings(wav_path: Path, speed="1.0", pitch_semitones="0") -> No
         output.unlink(missing_ok=True)
 
 
-def stream_pcm_customized(text: str, model_path: str, config_path: str, *, speed="1.0", pitch_semitones="0", timeout_seconds=20.0, max_audio_bytes=8*1024*1024):
-    """Finite PCM chunks for personalized audio; pre-processing requires a complete WAV."""
-    import tempfile
-    with tempfile.TemporaryDirectory(prefix="piper-custom-stream-") as folder:
+def _cli_pcm(text, model_path, config_path, timeout, limit):
+    with tempfile.TemporaryDirectory(prefix="piper-cli-") as folder:
         path = Path(folder) / "speech.wav"
-        synthesize_to_wav(text, model_path, config_path, path, timeout_seconds=timeout_seconds)
-        apply_audio_settings(path, speed, pitch_semitones)
-        if path.stat().st_size > max_audio_bytes:
-            raise RuntimeError("Piper excedeu limite de áudio")
-        import wave
+        _synthesize_cli_to_wav(text, model_path, config_path, path, timeout_seconds=timeout)
         with wave.open(str(path), "rb") as wav:
-            rate = wav.getframerate()
-            while True:
-                data = wav.readframes(16384)
-                if not data:
-                    break
-                yield rate, data
+            if wav.getsampwidth() != 2 or wav.getnchannels() != 1 or wav.getnframes() * 2 > limit:
+                raise RuntimeError("PCM Piper inválido ou acima do limite")
+            while data := wav.readframes(8192):
+                yield wav.getframerate(), data
+
+
+def stream_pcm_customized(text: str, model_path: str, config_path: str, *, speed="1.0", pitch_semitones="0",
+                          timeout_seconds=20.0, max_audio_bytes=8 * 1024 * 1024):
+    speed, pitch = normalize_audio_settings(speed, pitch_semitones)
+    deadline = time.monotonic() + float(timeout_seconds)
+    source = stream_pcm(text, model_path, config_path, timeout_seconds=timeout_seconds,
+                        max_audio_bytes=max_audio_bytes)
+    try:
+        rate, first = next(source)
+    except (RuntimeError, OSError, StopIteration):
+        source.close()
+        if _enabled("PHONE_WORKER_PIPER_RESIDENT_ENABLED") and not _enabled("PHONE_WORKER_PIPER_CLI_FALLBACK"):
+            raise
+        remaining = deadline - time.monotonic()
+        if remaining < 1:
+            raise TimeoutError("Piper excedeu o prazo")
+        source = _cli_pcm(text, model_path, config_path, remaining, max_audio_bytes)
+        rate, first = next(source)
+
+    try:
+        process = subprocess.Popen([
+            "ffmpeg", "-nostdin", "-hide_banner", "-loglevel", "error",
+            "-f", "s16le", "-ar", str(rate), "-ac", "1", "-probesize", "32", "-analyzeduration", "1",
+            "-i", "pipe:0", "-af", _audio_filter(rate, speed, pitch),
+            "-ar", str(rate), "-ac", "1", "-f", "s16le", "-flush_packets", "1", "pipe:1",
+        ], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+    except BaseException:
+        source.close()
+        raise
+
+    cancelled = threading.Event()
+    failures = []
+
+    def feed_filter():
+        try:
+            with process.stdin:
+                for sample_rate, pcm in chain(((rate, first),), source):
+                    if cancelled.is_set():
+                        break
+                    if sample_rate != rate:
+                        raise RuntimeError("Piper mudou a taxa de amostragem")
+                    process.stdin.write(pcm)
+                    process.stdin.flush()
+        except Exception as error:
+            failures.append(error)
+        finally:
+            source.close()
+
+    feeder = threading.Thread(target=feed_filter, name="piper-ffmpeg-input", daemon=True)
+    try:
+        feeder.start()
+        fd = process.stdout.fileno()
+        total = 0
+        carry = b""
+        while True:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0 or not select.select([fd], [], [], remaining)[0]:
+                raise TimeoutError("filtro Piper excedeu o prazo")
+            data = os.read(fd, 16384)
+            if not data:
+                break
+            data = carry + data
+            end = len(data) & ~1
+            carry = data[end:]
+            total += end
+            if total > max_audio_bytes:
+                raise RuntimeError("Piper excedeu limite de áudio")
+            if end:
+                yield rate, data[:end]
+        feeder.join(timeout=max(0.0, deadline - time.monotonic()))
+        if failures:
+            raise failures[0]
+        if process.wait(timeout=max(0.0, deadline - time.monotonic())) or carry or not total:
+            raise RuntimeError("FFmpeg não concluiu o áudio Piper")
+    finally:
+        cancelled.set()
+        if process.poll() is None:
+            process.kill()
+        process.wait()
+        process.stdout.close()
+        if feeder.ident is None:
+            process.stdin.close()
+            source.close()
+        else:
+            feeder.join(timeout=0.2)

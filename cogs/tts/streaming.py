@@ -17,6 +17,22 @@ from .fluxo_rust import FalhaFilaRust, criar_fila_streaming, rust_habilitado
 from .uso_para_anuncios import registrar_uso_tts
 
 
+_PIPER_WAV_HEADER = struct.Struct("<4sI4s4sIHHIIHH4sI")
+
+
+def _piper_stream_rate(prefix: bytes) -> int:
+    """Validate the worker's PCM stream before giving its sample rate to the live decoder."""
+    riff, size, wave, fmt, fmt_size, encoding, channels, rate, byte_rate, align, bits, data, length = (
+        _PIPER_WAV_HEADER.unpack_from(prefix)
+    )
+    if ((riff, wave, fmt, data) != (b"RIFF", b"WAVE", b"fmt ", b"data")
+            or (size, length) != (0xFFFFFFFF, 0xFFFFFFFF)
+            or (fmt_size, encoding, channels, align, bits) != (16, 1, 1, 2, 16)
+            or not 8000 <= rate <= 96000 or byte_rate != rate * 2):
+        raise ValueError("formato WAV progressivo incompatível com o protocolo Piper")
+    return rate
+
+
 async def _iter_with_deadline(stream, deadline: float):
     """Itera um async iterator respeitando um prazo total no Python 3.10+.
 
@@ -316,6 +332,7 @@ class SharedSynthesisMixin:
             metrics["piper_stream_failures"] = int(metrics.get("piper_stream_failures", 0)) + 1
             self._record_engine_failure("piper", error, duration_ms=(time.monotonic() - started) * 1000, item=job.item, route="worker")
         finally:
+            job.piper_format_ready.set()
             job.slot_ready.set()
             if acquired:
                 semaphore.release()
@@ -620,6 +637,12 @@ class SharedSynthesisMixin:
                        else a.TTS_GTTS_STREAM_FIRST_AUDIO_TIMEOUT_SECONDS)
             if edge and getattr(item, '_edge_phone_recovery', False):
                 timeout = min(timeout, a.TTS_EDGE_PHONE_FIRST_AUDIO_TIMEOUT_SECONDS)
+            if item.engine == 'piper':
+                # Prime FFmpeg while the phone synthesizes the first sentence.
+                await asyncio.wait_for(job.piper_format_ready.wait(), timeout=timeout)
+                if job.buffer.error is not None:
+                    raise job.buffer.error
+                minimum = _PIPER_WAV_HEADER.size + 2
             # Só a fila entre ReplayBuffer e FIFO tem um consumidor.
             # ReplayBuffer permanece em Python para cache e múltiplos leitores.
             fila, mecanismo_fila = criar_fila_streaming(
@@ -661,6 +684,8 @@ class SharedSynthesisMixin:
                 await self._activate_edge_stream(handle)
                 handle._early_source, handle._early_kind = self._make_discord_tts_source_for_item(path, item)
                 handle._early_read = asyncio.create_task(asyncio.to_thread(handle._early_source.read))
+            if item.engine == 'piper':
+                timeout = max(.001, job.deadline - time.monotonic())
             await asyncio.wait_for(job.buffer.wait_for_bytes(minimum), timeout=timeout)
             ready_at = time.monotonic()
             handle.first_audio_ms = (ready_at - consumer_started) * 1000
@@ -706,7 +731,8 @@ class SharedSynthesisMixin:
         if piper:
             payload = {
                 'text': job.item.text,
-                'model_name': str(getattr(job.item, 'piper_model', '') or a.TTS_PIPER_MODEL_NAME),
+                'model_name': a.TTS_PIPER_MODEL_NAME,
+                'early_wav_header': True,
                 'speed': str(getattr(job.item, 'piper_speed', '1.0')),
                 'pitch_semitones': str(getattr(job.item, 'piper_pitch', '0')),
                 'timeout_seconds': max(2.0, job.deadline - time.monotonic()),
@@ -746,9 +772,21 @@ class SharedSynthesisMixin:
                     raise RuntimeError('metadados incompatíveis no stream do worker')
                 job.actual_engine = engine
                 job.item._tts_worker_cache_hit = self._worker_header_value(response.headers, 'X-Core-Worker-Cache-Hit') == 'true'
+                prefix = bytearray() if piper else None
                 async for chunk in response.content.iter_chunked(16384):
+                    if prefix is not None:
+                        prefix.extend(chunk)
+                        if not job.piper_pcm_rate and len(prefix) >= _PIPER_WAV_HEADER.size:
+                            job.piper_pcm_rate = _piper_stream_rate(prefix)
+                            job.piper_format_ready.set()
+                        if len(prefix) < _PIPER_WAV_HEADER.size + 2:
+                            continue
+                        chunk = bytes(prefix)
+                        prefix = None
                     if not await self._append_shared_audio(job, chunk):
                         raise asyncio.CancelledError()
+                if piper and (prefix is not None or job.buffer.size % 2):
+                    raise RuntimeError('PCM Piper truncado')
                 if not job.buffer.size:
                     raise RuntimeError('worker stream vazio')
                 self._record_tts_agent_synth_success(total_ms=(time.monotonic() - started) * 1000,

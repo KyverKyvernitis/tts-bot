@@ -778,7 +778,7 @@ class SettingsDB:
             "android_language": str(tts.get("android_language", "") or ""),
             "android_rate": str(tts.get("android_rate", "") or ""),
             "android_pitch": str(tts.get("android_pitch", "") or ""),
-            "piper_voice": str(tts.get("piper_voice", "") or ""),
+            "piper_voice": config.TTS_PIPER_MODEL_NAME if tts.get("piper_voice") else "",
             "piper_speed": str(tts.get("piper_speed", "") or ""),
             "piper_pitch": str(tts.get("piper_pitch", "") or ""),
             "ttv_voice_id": str(tts.get("ttv_voice_id", "") or ""),
@@ -855,7 +855,7 @@ class SettingsDB:
         if android_pitch is not None:
             tts["android_pitch"] = android_pitch
         if piper_voice is not None:
-            tts["piper_voice"] = piper_voice
+            tts["piper_voice"] = config.TTS_PIPER_MODEL_NAME if piper_voice else ""
         if piper_speed is not None:
             tts["piper_speed"] = piper_speed
         if piper_pitch is not None:
@@ -1086,7 +1086,7 @@ class SettingsDB:
             "android_language": str(tts.get("android_language", "") or ""),
             "android_rate": str(tts.get("android_rate", "") or ""),
             "android_pitch": str(tts.get("android_pitch", "") or ""),
-            "piper_voice": str(tts.get("piper_voice", "") or ""),
+            "piper_voice": config.TTS_PIPER_MODEL_NAME if tts.get("piper_voice") else "",
             "piper_speed": str(tts.get("piper_speed", "") or ""),
             "piper_pitch": str(tts.get("piper_pitch", "") or ""),
             "teto_pitch_semitones": str(
@@ -1221,7 +1221,7 @@ class SettingsDB:
             if android_pitch is not None:
                 tts["android_pitch"] = android_pitch
             if piper_voice is not None:
-                tts["piper_voice"] = piper_voice
+                tts["piper_voice"] = config.TTS_PIPER_MODEL_NAME if piper_voice else ""
             if piper_speed is not None:
                 tts["piper_speed"] = piper_speed
             if piper_pitch is not None:
@@ -1312,11 +1312,9 @@ class SettingsDB:
             # A política Rust ainda desconhece os campos específicos do Piper.
             # Mesclá-los aqui mantém o mesmo resultado com backend Python/Rust.
             resolved = dict(resolved or {})
-            for key, default in (("piper_voice", "pt_BR-dii-medium"),
-                                 ("piper_speed", "1.0"), ("piper_pitch", "0")):
+            resolved["piper_voice"] = config.TTS_PIPER_MODEL_NAME
+            for key, default in (("piper_speed", "1.0"), ("piper_pitch", "0")):
                 resolved[key] = str(user.get(key) or guild.get(key) or default)
-                if key == "piper_voice" and resolved[key] not in {"pt_BR-miro-high", "pt_BR-dii-medium"}:
-                    resolved[key] = "pt_BR-dii-medium"
             self._resolved_tts_cache[cache_key] = dict(resolved)
             return resolved
 
@@ -1339,7 +1337,7 @@ class SettingsDB:
             "android_language": pick("android_language", "pt-BR"),
             "android_rate": pick("android_rate", "1.0"),
             "android_pitch": pick("android_pitch", "1.0"),
-            "piper_voice": pick("piper_voice", "pt_BR-dii-medium") if pick("piper_voice", "pt_BR-dii-medium") in {"pt_BR-miro-high", "pt_BR-dii-medium"} else "pt_BR-dii-medium",
+            "piper_voice": config.TTS_PIPER_MODEL_NAME,
             "piper_speed": pick("piper_speed", "1.0"),
             "piper_pitch": pick("piper_pitch", "0"),
             "teto_pitch_semitones": pick(

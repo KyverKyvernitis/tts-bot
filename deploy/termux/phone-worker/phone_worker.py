@@ -181,7 +181,7 @@ _PHONE_WORKER_MUSIC_BRIDGE_LOCK = threading.Lock()
 DEFAULT_MAX_BODY_MB = 32
 DEFAULT_MAX_OUTPUT_MB = 32
 DEFAULT_TIMEOUT_SECONDS = 45
-PHONE_WORKER_VERSION = "1.11.52"
+PHONE_WORKER_VERSION = "1.11.53"
 CORE_WORKER_RUNTIME_MODE = "termux"
 CORE_WORKER_INTERNAL_RUNTIME_STATE = "termux"
 DEFAULT_HEARTBEAT_INTERVAL_SECONDS = 30
@@ -2976,6 +2976,11 @@ def _ensure_edge_tts_runtime_dependency() -> dict[str, Any]:
     return {"started": True, "package": f"edge-tts=={_EDGE_TTS_RUNTIME_VERSION}", "python": sys.executable}
 
 
+def _piper_model_files() -> tuple[Path, Path]:
+    model = Path.home() / "piper-termux-teste" / "voices" / "pt_BR-dii-medium.onnx"
+    return model, model.with_suffix(".onnx.json")
+
+
 def _turbo_dependency_snapshot() -> dict[str, Any]:
     profile = _current_core_worker_profile()
     deps: dict[str, Any] = {
@@ -2994,6 +2999,10 @@ def _turbo_dependency_snapshot() -> dict[str, Any]:
         "android_native_tts": False,
         "teto_tts": False,
     }
+    model, config_file = _piper_model_files()
+    for key, path in (("piper_model", model), ("piper_config", config_file)):
+        with contextlib.suppress(OSError):
+            deps[key] = path.is_file() and path.stat().st_size > 0
     if _native_tts_enabled():
         snapshot = _tts_agent_snapshot()
         native_deps = snapshot.get("deps") if isinstance(snapshot.get("deps"), dict) else {}
@@ -3004,14 +3013,6 @@ def _turbo_dependency_snapshot() -> dict[str, Any]:
                      "teto": snapshot.get("teto") or {}, "native": True,
                      "ok": bool(snapshot.get("ok")), "missing": [] if snapshot.get("ok") else ["native_tts_worker"]})
         return deps
-    model = str(os.getenv("PHONE_WORKER_PIPER_MODEL", "") or "").strip()
-    config = str(os.getenv("PHONE_WORKER_PIPER_CONFIG", "") or "").strip()
-    if model:
-        with contextlib.suppress(Exception):
-            deps["piper_model"] = Path(model).expanduser().exists() and Path(model).expanduser().stat().st_size > 0
-    if config:
-        with contextlib.suppress(Exception):
-            deps["piper_config"] = Path(config).expanduser().exists() and Path(config).expanduser().stat().st_size > 0
     edge_ready, edge_error = _module_import_ok("edge_tts")
     deps["edge_tts"] = edge_ready
     if not edge_ready:
@@ -6201,19 +6202,14 @@ class WorkerHandler(BaseHTTPRequestHandler):
 
     def _resolve_piper_model(self, body: dict[str, Any]) -> tuple[str, str]:
         # Names are identifiers, never arbitrary filesystem paths supplied by clients.
-        # The legacy Faber preference is migrated to Miro without loading Faber.
-        model_name = str(body.get("model_name") or "pt_BR-dii-medium").strip()
-        if model_name == "pt_BR-faber-medium":
-            model_name = "pt_BR-dii-medium"
-        if model_name not in {"pt_BR-miro-high", "pt_BR-dii-medium"}:
-            raise ValueError(f"voz Piper indisponível: {model_name[:80]}")
-        model_dir = Path.home() / "piper-termux-teste" / "voices"
-        model_path = model_dir / (model_name + ".onnx")
-        config_path = model_dir / (model_name + ".onnx.json")
+        requested = str(body.get("model_name") or "pt_BR-dii-medium").strip()
+        if requested not in {"pt_BR-dii-medium", "pt_BR-miro-high", "pt_BR-faber-medium"}:
+            raise ValueError(f"voz Piper indisponível: {requested[:80]}")
+        model_path, config_path = _piper_model_files()
         if not model_path.is_file() or model_path.stat().st_size == 0:
-            raise RuntimeError(f"modelo Piper não instalado: {model_name}")
+            raise RuntimeError(f"modelo Piper não instalado: {model_path.stem}")
         if not config_path.is_file() or config_path.stat().st_size == 0:
-            raise RuntimeError(f"configuração Piper não instalada: {model_name}")
+            raise RuntimeError(f"configuração Piper não instalada: {model_path.stem}")
         return str(model_path), str(config_path)
 
     def _piper_cache_enabled(self, body: dict[str, Any]) -> bool:
@@ -6342,7 +6338,7 @@ class WorkerHandler(BaseHTTPRequestHandler):
         timeout = max(2, min(self.job_timeout, int(float(body.get("timeout_seconds") or self.job_timeout))))
         max_audio_bytes = max(1024, min(self.max_output_bytes, int(body.get("max_audio_bytes") or self.max_output_bytes)))
         model_path, config_path = self._resolve_piper_model(body)
-        model_name = str(body.get("model_name") or "pt_BR-dii-medium").strip() or "pt_BR-dii-medium"
+        model_name = Path(model_path).stem
         cache_mode = str(body.get("cache_mode") or "prefer").strip().lower().replace("-", "_")
         cache_enabled = self._piper_cache_enabled(body)
         cache_only_modes = {"only", "cache_only", "hit", "hit_only", "read", "read_only"}
@@ -6487,25 +6483,24 @@ class WorkerHandler(BaseHTTPRequestHandler):
             timeout = max(2.0, min(float(self.job_timeout), float(body.get("timeout_seconds") or self.job_timeout)))
             limit = max(1024, min(self.max_output_bytes, int(body.get("max_audio_bytes") or self.max_output_bytes)))
             model, config = self._resolve_piper_model(body)
-            speed, pitch = _phone_worker_tts_piper_module().normalize_audio_settings(
-                body.get("speed", "1.0"), body.get("pitch_semitones", "0"),
-            )
-            # Default remains true progressive streaming. Personalized settings
-            # require offline DSP; the stream still uses the same HTTP protocol.
+            piper = _phone_worker_tts_piper_module()
+            speed, pitch = piper.normalize_audio_settings(body.get("speed", "1.0"), body.get("pitch_semitones", "0"))
             if speed == 1.0 and pitch == 0.0:
-                source = _phone_worker_tts_piper_module().stream_pcm(
-                    text, model, config, timeout_seconds=timeout, max_audio_bytes=limit - 44,
-                )
+                source = piper.stream_pcm(text, model, config, timeout_seconds=timeout, max_audio_bytes=limit - 44)
             else:
-                source = _phone_worker_tts_piper_module().stream_pcm_customized(
+                source = piper.stream_pcm_customized(
                     text, model, config, speed=speed, pitch_semitones=pitch,
                     timeout_seconds=timeout, max_audio_bytes=limit - 44,
                 )
-            # Force native admission before announcing HTTP 200. The first
-            # network chunk includes the WAV header and actual audio samples.
-            sample_rate, first = next(source)
-            if not 8000 <= sample_rate <= 96000 or not first:
-                raise RuntimeError("Piper não retornou PCM inicial")
+            if body.get("early_wav_header") is True:
+                # Prime the decoder while Piper synthesizes. Failed inference
+                # closes the chunked response without its successful terminator.
+                sample_rate, first = piper.model_sample_rate(config), b""
+            else:
+                # Existing clients expect admission and audio before HTTP 200.
+                sample_rate, first = next(source)
+                if not 8000 <= sample_rate <= 96000 or not first:
+                    raise RuntimeError("Piper não retornou PCM inicial")
             # Indefinite RIFF length for a non-seekable stream. Completion is
             # signalled by the terminating HTTP chunk, never by fake padding.
             wav_header = struct.pack("<4sI4s4sIHHIIHH4sI", b"RIFF", 0xFFFFFFFF,
@@ -6526,11 +6521,15 @@ class WorkerHandler(BaseHTTPRequestHandler):
             headers_sent = True
             total = 0
             for rate, pcm in itertools.chain(((sample_rate, wav_header + first),), source):
-                if rate != sample_rate or total + len(pcm) > limit:
+                if rate != sample_rate:
+                    raise RuntimeError("Piper mudou a taxa de amostragem")
+                if total + len(pcm) > limit:
                     raise RuntimeError("Piper excedeu o limite de áudio")
                 total += len(pcm)
                 self.wfile.write(f"{len(pcm):x}\r\n".encode("ascii") + pcm + b"\r\n")
                 self.wfile.flush()
+            if total <= len(wav_header):
+                raise RuntimeError("Piper não retornou amostras")
             self.wfile.write(b"0\r\n\r\n")
             self.wfile.flush()
         except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):

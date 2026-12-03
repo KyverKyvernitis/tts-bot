@@ -270,6 +270,8 @@ class StreamJob:
     actual_engine: str = ""
     route: str = "local"
     segmented_cache_key: str | None = None
+    piper_pcm_rate: int = 0
+    piper_format_ready: asyncio.Event = field(default_factory=asyncio.Event)
     first_audio_ms: float = 0.0
     slot_wait_ms: float = 0.0
     network_first_audio_ms: float = 0.0

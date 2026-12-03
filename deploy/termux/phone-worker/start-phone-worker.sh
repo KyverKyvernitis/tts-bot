@@ -802,13 +802,11 @@ PYPIPERDEB
 }
 
 ensure_turbo_piper_model_if_needed() {
-  # Dois modelos independentes. Downloads atômicos, sem remover o Faber antigo:
-  # ele fica fora do catálogo e pode ser apagado manualmente após validação.
   local auto_model="${PHONE_WORKER_PIPER_MODEL_AUTO_DOWNLOAD:-true}"
   auto_model="$(printf '%s' "$auto_model" | tr '[:upper:]' '[:lower:]' | tr -d ' \t\r\n"' | tr -d "'")"
   [[ "$auto_model" == "0" || "$auto_model" == "false" || "$auto_model" == "off" || "$auto_model" == "no" ]] && return 0
   deps_install_enabled || return 0
-  "$PYTHON_BIN" - <<'PYDUALPIPER' || log "modelos Piper: download/verificação incompleto (o Worker continua ativo)"
+  "$PYTHON_BIN" - <<'PYDIIPIPER' || log "voz Dii do Piper: download/verificação incompleto (o Worker continua ativo)"
 import hashlib
 import json
 import os
@@ -817,10 +815,9 @@ from urllib.request import Request, urlopen
 
 base = Path.home() / "piper-termux-teste" / "voices"
 base.mkdir(parents=True, exist_ok=True)
-models = (
-    ("pt_BR-miro-high", "TarcisoAmorim/piper-pt_BR-miro-high", "model.onnx", "config.json", "77def2e016e81efee75de18d1d0689303792954bdaaa49d0097b20230628c2d6"),
-    ("pt_BR-dii-medium", "OpenVoiceOS/pipertts_pt-BR_dii", "dii_pt-BR.onnx", "dii_pt-BR.onnx.json", "fb15a447ba7482b922e1d2fefea71c1031f760e72be24cce7794e26fe11d086b"),
-)
+voice = "pt_BR-dii-medium"
+repo = "OpenVoiceOS/pipertts_pt-BR_dii"
+model_sha = "fb15a447ba7482b922e1d2fefea71c1031f760e72be24cce7794e26fe11d086b"
 
 def verify(path, sha=None):
     if not path.is_file() or path.stat().st_size < (1024 * 1024 if sha else 50):
@@ -837,24 +834,23 @@ def verify(path, sha=None):
     except (ValueError, KeyError, TypeError, OSError):
         return False
 
-for voice, repo, model_file, config_file, sha in models:
-    for remote, ext, expected in ((model_file, ".onnx", sha), (config_file, ".onnx.json", None)):
-        dest = base / (voice + ext)
-        if verify(dest, expected):
-            continue
-        url = f"https://huggingface.co/{repo}/resolve/main/{remote}"
-        temporary = dest.with_suffix(dest.suffix + ".part")
-        try:
-            with urlopen(Request(url, headers={"User-Agent": "Osaka-Piper-Worker/1.0"}), timeout=45) as res, temporary.open("wb") as out:
-                while data := res.read(1024 * 1024):
-                    out.write(data)
-            if not verify(temporary, expected):
-                raise RuntimeError(f"arquivo inválido: {voice}{ext}")
-            os.replace(temporary, dest)
-            print(f"[phone-worker-piper] modelo verificado: {voice}{ext}", flush=True)
-        finally:
-            temporary.unlink(missing_ok=True)
-PYDUALPIPER
+for remote, ext, expected in (("dii_pt-BR.onnx", ".onnx", model_sha), ("dii_pt-BR.onnx.json", ".onnx.json", None)):
+    dest = base / (voice + ext)
+    if verify(dest, expected):
+        continue
+    url = f"https://huggingface.co/{repo}/resolve/main/{remote}"
+    temporary = dest.with_suffix(dest.suffix + ".part")
+    try:
+        with urlopen(Request(url, headers={"User-Agent": "Osaka-Piper-Worker/1.0"}), timeout=45) as res, temporary.open("wb") as out:
+            while data := res.read(1024 * 1024):
+                out.write(data)
+        if not verify(temporary, expected):
+            raise RuntimeError(f"arquivo inválido: {voice}{ext}")
+        os.replace(temporary, dest)
+        print(f"[phone-worker-piper] modelo verificado: {voice}{ext}", flush=True)
+    finally:
+        temporary.unlink(missing_ok=True)
+PYDIIPIPER
 }
 
 ensure_turbo_piper_wrapper_if_needed() {
@@ -1000,6 +996,8 @@ run_post_start_maintenance_async() {
     fi
     trap 'release_maintenance_lock' EXIT INT TERM
     log "manutenção pós-start iniciada"
+    local voices="$HOME/piper-termux-teste/voices"
+    rm -f -- "$voices/pt_BR-miro-high.onnx" "$voices/pt_BR-miro-high.onnx.json" || log "falha ao remover a voz Miro do Piper"
     if is_turbo_profile; then
       cleanup_stale_heavy_dependency_builds
       musica_cleanup_safe_mode

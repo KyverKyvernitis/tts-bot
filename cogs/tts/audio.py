@@ -208,7 +208,7 @@ TTS_PIPER_WORKER_TIMEOUT_SECONDS = max(1.0, float(getattr(config, "TTS_PIPER_WOR
 TTS_PIPER_STREAM_IDLE_TIMEOUT_SECONDS = max(3.0, float(getattr(config, "TTS_PIPER_STREAM_IDLE_TIMEOUT_SECONDS", 15.0) or 15.0))
 TTS_PIPER_MAX_TEXT_LENGTH = max(16, int(getattr(config, "TTS_PIPER_MAX_TEXT_LENGTH", 600) or 600))
 TTS_PIPER_MAX_AUDIO_MB = max(1, int(getattr(config, "TTS_PIPER_MAX_AUDIO_MB", 8) or 8))
-TTS_PIPER_MODEL_NAME = str(getattr(config, "TTS_PIPER_MODEL_NAME", "pt_BR-dii-medium") or "pt_BR-dii-medium").strip() or "pt_BR-dii-medium"
+TTS_PIPER_MODEL_NAME = config.TTS_PIPER_MODEL_NAME
 TTS_PIPER_VPS_CACHE_SIZE = max(32, int(getattr(config, "TTS_PIPER_VPS_CACHE_SIZE", 2048) or 2048))
 TTS_PIPER_VPS_CACHE_MAX_MB = max(64, int(getattr(config, "TTS_PIPER_VPS_CACHE_MAX_MB", 2048) or 2048))
 TTS_PIPER_VPS_CACHE_MAX_BYTES = TTS_PIPER_VPS_CACHE_MAX_MB * 1024 * 1024
@@ -4227,6 +4227,10 @@ class TTSAudioMixin(ArrangementAudioMixin, SharedSynthesisMixin):
 
 
     def _snapshot_tts_item(self, item: QueueItem) -> None:
+        if item.engine == "piper" and getattr(item, "piper_model", "") != TTS_PIPER_MODEL_NAME:
+            item.piper_model = TTS_PIPER_MODEL_NAME
+            item._cache_key_value = None
+            item._dedup_signature = None
         if getattr(item, "_tts_settings_frozen", False):
             _ttv_performance_payload(item)
             frozen_arrangement(item)
@@ -4278,8 +4282,7 @@ class TTSAudioMixin(ArrangementAudioMixin, SharedSynthesisMixin):
             voice = item.voice
             payload = f"edge|{voice}|{self._normalize_edge_rate(item.rate)}|{self._normalize_edge_pitch(item.pitch)}|{text}"
         elif engine == "piper":
-            model = str(getattr(item, "piper_model", "") or TTS_PIPER_MODEL_NAME).strip() or TTS_PIPER_MODEL_NAME
-            payload = f"piper|worker|{model}|{item.piper_speed}|{item.piper_pitch}|{text}"
+            payload = f"piper|worker|{item.piper_model}|{item.piper_speed}|{item.piper_pitch}|{text}"
         elif engine == "teto":
             preferences = _ttv_item_preferences(item)
             voice_state = worker_voice_details(self._tts_agent_route_state(), preferences["ttv_voice_id"])
@@ -5919,7 +5922,7 @@ class TTSAudioMixin(ArrangementAudioMixin, SharedSynthesisMixin):
             "max_audio_bytes": TTS_TURBO_WORKER_CACHE_MAX_AUDIO_MB * 1024 * 1024,
         }
         if engine == "piper":
-            payload["model_name"] = str(getattr(item, "piper_model", "") or TTS_PIPER_MODEL_NAME)
+            payload["model_name"] = TTS_PIPER_MODEL_NAME
         return payload
 
     def _path_audio_format(self, path: str) -> str:
@@ -5936,6 +5939,16 @@ class TTSAudioMixin(ArrangementAudioMixin, SharedSynthesisMixin):
     def _tts_ffmpeg_before_options(self, path: str) -> str:
         options = str(TTS_FFMPEG_BEFORE_OPTIONS or "").strip()
         handle = self._edge_stream_handle_for_path(path)
+        if handle is not None and handle.engine == "piper":
+            rate = getattr(getattr(handle, "shared_job", None), "piper_pcm_rate", 0)
+            if rate and not re.search(r"(?:^|\s)-(?:f|skip_initial_bytes)(?:\s|$)", options):
+                # Keep the WAV header in replay/cache. Only the live decoder skips it.
+                options += f" -f s16le -ar {rate} -ac 1 -skip_initial_bytes 44"
+                if "-probesize" not in options:
+                    options += " -probesize 32"
+                if "-analyzeduration" not in options:
+                    options += " -analyzeduration 1"
+                return options.strip()
         if (
             TTS_EDGE_FFMPEG_MP3_INPUT_HINT_ENABLED
             and handle is not None
@@ -6251,7 +6264,7 @@ class TTSAudioMixin(ArrangementAudioMixin, SharedSynthesisMixin):
             raise RuntimeError(f"texto grande demais para Piper experimental ({len(text)}/{TTS_PIPER_MAX_TEXT_LENGTH})")
         payload = {
             "text": text,
-            "model_name": str(getattr(item, "piper_model", "") or TTS_PIPER_MODEL_NAME),
+            "model_name": TTS_PIPER_MODEL_NAME,
             "speed": str(getattr(item, "piper_speed", "1.0")),
             "pitch_semitones": str(getattr(item, "piper_pitch", "0")),
             "timeout_seconds": max(1.0, TTS_PIPER_WORKER_TIMEOUT_SECONDS - 0.5),
@@ -6422,7 +6435,7 @@ class TTSAudioMixin(ArrangementAudioMixin, SharedSynthesisMixin):
             language=language,
             rate=rate,
             pitch=pitch,
-            piper_model=str(resolved.get("piper_model") or getattr(base_item, "piper_model", "") or TTS_PIPER_MODEL_NAME),
+            piper_model=TTS_PIPER_MODEL_NAME,
         )
 
     async def _tts_benchmark_local_engine(self, item: QueueItem) -> dict[str, Any]:
@@ -6492,7 +6505,7 @@ class TTSAudioMixin(ArrangementAudioMixin, SharedSynthesisMixin):
             "language": item.language,
             "rate": item.rate,
             "pitch": item.pitch,
-            "model_name": str(getattr(item, "piper_model", "") or TTS_PIPER_MODEL_NAME),
+            "model_name": TTS_PIPER_MODEL_NAME,
             "timeout_seconds": int(max(2.0, TTS_TURBO_BENCHMARK_TIMEOUT_SECONDS - 1.0)),
             "max_audio_bytes": TTS_TURBO_BENCHMARK_MAX_AUDIO_MB * 1024 * 1024,
         }
@@ -6965,7 +6978,7 @@ class TTSAudioMixin(ArrangementAudioMixin, SharedSynthesisMixin):
             "fallback_language": str(getattr(item, "piper_fallback_language", "") or item.language or GTTS_DEFAULT_LANGUAGE),
             "fallback_rate": str(getattr(item, "piper_fallback_rate", "") or item.rate or "+0%"),
             "fallback_pitch": str(getattr(item, "piper_fallback_pitch", "") or item.pitch or "+0Hz"),
-            "model_name": str(getattr(item, "piper_model", "") or TTS_PIPER_MODEL_NAME),
+            "model_name": TTS_PIPER_MODEL_NAME,
             "cache_key": self._cache_key(item),
             "cache_mode": "bypass" if bypass_cache else "prefer",
             "timeout_seconds": timeout_seconds,

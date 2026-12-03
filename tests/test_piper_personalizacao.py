@@ -75,3 +75,89 @@ def test_modal_piper_sem_campos_personalizados_ou_descricoes_redundantes():
     assert 'description="Ajuste' not in source
     assert '"1.0"' in source and '"0"' in source
     assert 'speed not in VELOCIDADES or pitch not in TONS' in source
+
+
+@pytest.mark.parametrize("speed,pitch", [(0.5, 4), (1.25, -2)])
+def test_ajustes_entregam_audio_antes_do_fim_da_sintese(tmp_path, monkeypatch, speed, pitch):
+    import array
+    import shutil
+    import threading
+    if not shutil.which("ffmpeg"):
+        pytest.skip("FFmpeg ausente")
+    module = _piper_module()
+    rate = 22050
+    samples = array.array("h", (int(9000 * math.sin(i * math.pi / 25)) for i in range(rate))).tobytes()
+    expected = tmp_path / "referencia.wav"
+    with wave.open(str(expected), "wb") as wav:
+        wav.setparams((1, 2, rate, 0, "NONE", ""))
+        wav.writeframes(samples * 2)
+    module.apply_audio_settings(expected, speed, pitch)
+    release_tail = threading.Event()
+
+    def synthesize(*args, **kwargs):
+        yield rate, samples
+        if not release_tail.wait(4):
+            raise AssertionError("o filtro esperou a última frase")
+        yield rate, samples
+
+    monkeypatch.setattr(module, "stream_pcm", synthesize)
+    source = module.stream_pcm_customized("Teste", "", "", speed=speed, pitch_semitones=pitch, timeout_seconds=7)
+    try:
+        first_rate, first = next(source)
+        assert first_rate == rate and len(first) >= 2 and len(first) % 2 == 0
+        release_tail.set()
+        actual = first + b"".join(pcm for _, pcm in source)
+    finally:
+        release_tail.set()
+        source.close()
+    with wave.open(str(expected), "rb") as wav:
+        assert actual == wav.readframes(wav.getnframes())
+
+
+def test_pcm16_em_blocos_preserva_amostras():
+    import array
+    import ctypes
+    import io
+    import struct
+    import sys
+    module = _piper_module()
+    values = [-2, -1, -0.5, 0, 0.5, 1, 2, math.nan, math.inf, -math.inf] * 2500
+    native = (ctypes.c_float * len(values))(*values)
+    chunk = module._AudioChunk(samples=native, num_samples=len(values), sample_rate=22050, is_last=True)
+    output = io.BytesIO()
+    module._send_pcm(output, chunk, 22050)
+    output.seek(0)
+    blocks = []
+    while tag := output.read(1):
+        assert tag == b"D"
+        size, = struct.unpack("!I", output.read(4))
+        blocks.append(output.read(size))
+    assert len(blocks[0]) == 4410 and len(blocks) > 1
+    expected = array.array("h", [-32767, -32767, -16383, 0, 16383, 32767, 32767, 0, 0, 0] * 2500)
+    if sys.byteorder != "little":
+        expected.byteswap()
+    assert b"".join(blocks) == expected.tobytes()
+
+
+def test_cancelar_stream_personalizado_libera_o_produtor(monkeypatch):
+    import shutil
+    import threading
+    if not shutil.which("ffmpeg"):
+        pytest.skip("FFmpeg ausente")
+    module = _piper_module()
+    finished = threading.Event()
+
+    def synthesize(*args, **kwargs):
+        try:
+            while True:
+                yield 22050, b"\x00\x10" * 8192
+        finally:
+            finished.set()
+
+    monkeypatch.setattr(module, "stream_pcm", synthesize)
+    stream = module.stream_pcm_customized("Teste", "", "", speed=1.25, pitch_semitones=2)
+    try:
+        assert next(stream)[1]
+    finally:
+        stream.close()
+    assert finished.wait(2)

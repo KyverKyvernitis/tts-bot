@@ -1,16 +1,9 @@
-# Piper: duas vozes residentes no Termux
+# Piper no Termux
 
-Os modelos são baixados pelo `start-phone-worker.sh` durante a manutenção,
-quando `PHONE_WORKER_PIPER_MODEL_AUTO_DOWNLOAD` não estiver desativado.
-Os arquivos ficam em `~/piper-termux-teste/voices`.
+O worker usa a voz feminina Dii Medium, do OpenVoiceOS. O modelo e a configuração ficam em `~/piper-termux-teste/voices/pt_BR-dii-medium.onnx` e `pt_BR-dii-medium.onnx.json`. Preferências antigas de Miro ou Faber passam a usar a Dii com o tom e a velocidade que já estavam salvos.
 
-- `pt_BR-miro-high.onnx` e `.onnx.json`: Voz masculina (Miro High)
-- `pt_BR-dii-medium.onnx` e `.onnx.json`: Voz feminina (Dii Medium OpenVoiceOS)
+A manutenção após o início do worker remove os arquivos `pt_BR-miro-high.onnx` e `pt_BR-miro-high.onnx.json`. No perfil turbo, a instalação automática verifica a Dii e baixa os arquivos que faltarem quando `PHONE_WORKER_PIPER_MODEL_AUTO_DOWNLOAD` e a instalação de dependências estiverem habilitadas.
 
-`PHONE_WORKER_PIPER_RESIDENT_ENABLED=true` mantém ambos carregados, com
-no máximo uma síntese simultânea. Na falta da biblioteca residente, o caminho
-CLI continua disponível. O modelo Faber antigo não é mais utilizado.
-O download não apaga arquivos antigos, para permitir rollback manual.
+Com `PHONE_WORKER_PIPER_RESIDENT_ENABLED=true`, o worker carrega uma cópia da Dii e a reutiliza entre falas. Ele envia as primeiras amostras enquanto converte o restante. Falas com ajustes de tom ou velocidade passam pelo FFmpeg em fluxo. O modo CLI continua disponível para recuperação.
 
-Licenças dos modelos: Miro High CC BY-NC-SA 4.0 e Dii CC BY-NC-ND 4.0.
-Consulte as condições de uso antes de distribuir o serviço comercialmente.
+A voz Dii Medium usa a licença CC BY-NC-ND 4.0. [Modelo OpenVoiceOS](https://huggingface.co/OpenVoiceOS/pipertts_pt-BR_dii)

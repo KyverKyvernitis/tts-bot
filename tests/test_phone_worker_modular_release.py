@@ -248,9 +248,8 @@ pathlib.Path(args[args.index("-f") + 1]).write_bytes(array.array("f", [0.15] * 2
     (tmp_path / (model.name + ".json")).write_text('{"audio":{"sample_rate":22050}}')
     voices = tmp_path / "piper-termux-teste" / "voices"
     voices.mkdir(parents=True)
-    for name in ("pt_BR-miro-high", "pt_BR-dii-medium"):
-        shutil.copyfile(model, voices / (name + ".onnx"))
-        shutil.copyfile(Path(str(model) + ".json"), voices / (name + ".onnx.json"))
+    shutil.copyfile(model, voices / "pt_BR-dii-medium.onnx")
+    shutil.copyfile(Path(str(model) + ".json"), voices / "pt_BR-dii-medium.onnx.json")
     monkeypatch.setenv("HOME", str(tmp_path))
     monkeypatch.setenv("PHONE_WORKER_PIPER_BIN", str(cli))
     monkeypatch.setenv("PHONE_WORKER_PIPER_MODEL", str(model))

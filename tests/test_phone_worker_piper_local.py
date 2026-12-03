@@ -1,4 +1,4 @@
-"""Piper phase 1: compatible with Termux CLI, no resident process or APK."""
+"""Piper no Termux, no transporte do worker e no player da VPS."""
 from __future__ import annotations
 
 import array
@@ -37,9 +37,8 @@ def _stage_current_voices(tmp_path, monkeypatch, model):
     import shutil
     directory = tmp_path / "piper-termux-teste" / "voices"
     directory.mkdir(parents=True, exist_ok=True)
-    for name in ("pt_BR-miro-high", "pt_BR-dii-medium"):
-        shutil.copyfile(model, directory / (name + ".onnx"))
-        shutil.copyfile(Path(str(model) + ".json"), directory / (name + ".onnx.json"))
+    shutil.copyfile(model, directory / "pt_BR-dii-medium.onnx")
+    shutil.copyfile(Path(str(model) + ".json"), directory / "pt_BR-dii-medium.onnx.json")
     monkeypatch.setenv("HOME", str(tmp_path))
 
 
@@ -66,13 +65,7 @@ def test_piper_task_runs_in_python_with_native_rust_enabled(tts, tmp_path, monke
     # The native Rust worker deliberately does not synthesize Piper.
     _fake_cli(tmp_path)
     model = _model(tmp_path)
-    import shutil
-    voices = tmp_path / "piper-termux-teste" / "voices"
-    voices.mkdir(parents=True)
-    for name in ("pt_BR-miro-high", "pt_BR-dii-medium"):
-        shutil.copyfile(model, voices / f"{name}.onnx")
-        shutil.copyfile(Path(str(model) + ".json"), voices / f"{name}.onnx.json")
-    monkeypatch.setenv("HOME", str(tmp_path))
+    _stage_current_voices(tmp_path, monkeypatch, model)
     monkeypatch.setenv("PHONE_WORKER_PIPER_BIN", str(tmp_path / "piper"))
     monkeypatch.setenv("PHONE_WORKER_PIPER_MODEL", str(model))
     monkeypatch.setenv("PHONE_WORKER_PIPER_CONFIG", str(model) + ".json")
@@ -370,7 +363,8 @@ def test_piper_stream_recovery_preserves_requested_engine():
     assert raised.value is error
 
 
-def test_vps_piper_worker_http_client_receives_valid_progressive_wav(tmp_path, monkeypatch):
+@pytest.mark.parametrize("legacy", [False, True])
+def test_vps_piper_worker_http_client_receives_valid_progressive_wav(tmp_path, monkeypatch, legacy):
     """Exercise the real VPS shared-stream HTTP method against the real worker handler."""
     import aiohttp
     import ast
@@ -413,12 +407,14 @@ def test_vps_piper_worker_http_client_receives_valid_progressive_wav(tmp_path, m
     audio_stub = types.ModuleType("piper_stream_client_test.audio")
     audio_stub.PHONE_WORKER_TOKEN = "secret"
     audio_stub.TTS_PIPER_WORKER_TIMEOUT_SECONDS = 20
-    audio_stub.TTS_PIPER_MODEL_NAME = "pt_BR-faber-medium"
+    audio_stub.TTS_PIPER_MODEL_NAME = "pt_BR-dii-medium"
     audio_stub.aiohttp = aiohttp
     monkeypatch.setitem(sys.modules, package.__name__, package)
     monkeypatch.setitem(sys.modules, audio_stub.__name__, audio_stub)
     package.audio = audio_stub
-    namespace = {"__package__": package.__name__, "time": time, "asyncio": asyncio}
+    from cogs.tts.streaming import _piper_stream_rate, _PIPER_WAV_HEADER
+    namespace = {"__package__": package.__name__, "time": time, "asyncio": asyncio,
+                 "_PIPER_WAV_HEADER": _PIPER_WAV_HEADER, "_piper_stream_rate": _piper_stream_rate}
     exec(compile(ast.Module(body=[method], type_ignores=[]), "<vps-piper-client>", "exec"), namespace)
 
     class Buffer:
@@ -454,6 +450,14 @@ def test_vps_piper_worker_http_client_receives_valid_progressive_wav(tmp_path, m
         def _mark_tts_agent_synth_failure(self, _error):
             pass
 
+    if legacy:
+        # Previous workers sent a single first chunk with header and samples.
+        serve = phone.WorkerHandler._serve_piper_stream
+        def legacy_stream(self, body):
+            body.pop("early_wav_header", None)
+            return serve(self, body)
+        monkeypatch.setattr(phone.WorkerHandler, "_serve_piper_stream", legacy_stream)
+
     with ThreadingHTTPServer(("127.0.0.1", 0), phone.WorkerHandler) as server:
         server.worker_token = "secret"
         server.max_body_bytes = 8192
@@ -465,10 +469,12 @@ def test_vps_piper_worker_http_client_receives_valid_progressive_wav(tmp_path, m
             async with aiohttp.ClientSession() as session:
                 target = Fixture(f"http://127.0.0.1:{server.server_address[1]}", session)
                 job = types.SimpleNamespace(item=types.SimpleNamespace(engine="piper", text="Teste do VPS"),
-                    buffer=Buffer(), deadline=time.monotonic() + 20, actual_engine="piper", route="")
+                    buffer=Buffer(), deadline=time.monotonic() + 20, actual_engine="piper", route="", piper_pcm_rate=0,
+                    piper_format_ready=asyncio.Event())
                 await namespace[method.name](target, job)
                 assert job.route == "worker"
                 assert job.actual_engine == "piper"
+                assert job.piper_pcm_rate == 22050 and job.piper_format_ready.is_set()
                 assert job.buffer.data[:4] == b"RIFF"
                 assert len(job.buffer.data) == 8044
                 assert target.success is not None
@@ -481,8 +487,8 @@ def test_vps_piper_worker_http_client_receives_valid_progressive_wav(tmp_path, m
             phone._phone_worker_tts_piper_module().stop_resident()
 
 
-def test_piper_two_resident_voices_and_reuse(tmp_path, monkeypatch):
-    """The two models stay loaded and switching does not recreate either process."""
+def test_piper_preloads_and_reuses_dii(tmp_path, monkeypatch):
+    """Warmup works with only Dii on disk."""
     library, counter = _fake_native_library(tmp_path)
     model = _model(tmp_path)
     _stage_current_voices(tmp_path, monkeypatch, model)
@@ -494,20 +500,87 @@ def test_piper_two_resident_voices_and_reuse(tmp_path, monkeypatch):
     voices = tmp_path / "piper-termux-teste" / "voices"
     try:
         assert module.warmup()
-        assert len(module._RESIDENTS) == 2
-        assert counter.read_text() == "LL"
-        for name in ("pt_BR-miro-high", "pt_BR-dii-medium", "pt_BR-miro-high"):
-            dest = tmp_path / (name + ".wav")
-            module.synthesize_to_wav("Olá", str(voices / (name + ".onnx")),
-                                     str(voices / (name + ".onnx.json")), dest)
+        assert len(module._RESIDENTS) == 1
+        for number in range(2):
+            dest = tmp_path / f"dii-{number}.wav"
+            module.synthesize_to_wav("Olá", str(voices / "pt_BR-dii-medium.onnx"), "", dest)
             assert dest.stat().st_size > 44
-        assert counter.read_text() == "LL"
+        assert counter.read_text() == "L"
     finally:
         module.stop_resident()
 
 
-def test_piper_modal_has_only_two_voices():
-    source = (Path(__file__).parents[1] / "cogs/tts/interface/modal_piper.py").read_text()
-    assert '"pt_BR-miro-high": "Voz masculina"' in source
-    assert '"pt_BR-dii-medium": "Voz feminina"' in source
-    assert 'VOZES_PIPER = {"pt_BR-faber-medium"' not in source
+def test_old_voice_uses_dii_and_its_cache_key(tts, tmp_path, monkeypatch):
+    model = _model(tmp_path)
+    _stage_current_voices(tmp_path, monkeypatch, model)
+    monkeypatch.setenv("PHONE_WORKER_PIPER_BIN", str(_fake_cli(tmp_path)))
+    monkeypatch.setenv("PHONE_WORKER_PIPER_CACHE_DIR", str(tmp_path / "piper-cache"))
+    monkeypatch.setenv("PHONE_WORKER_PIPER_OUTPUT_FORMAT", "wav")
+    tts.handler.server.max_output_bytes = 1024 * 1024
+    request = {"text": "Teste", "model_name": "pt_BR-miro-high"}
+    old = tts.handler._synthesize_piper_bytes(request, benchmark=False)
+    assert old["ok"] and not old["cache_hit"]
+    for name in ("pt_BR-dii-medium", "pt_BR-faber-medium"):
+        cached = tts.handler._synthesize_piper_bytes(dict(request, model_name=name, cache_mode="only"), benchmark=False)
+        assert cached["ok"] and cached["cache_hit"]
+    with pytest.raises(ValueError):
+        tts.handler._resolve_piper_model({"model_name": "../outra"})
+
+
+def test_manutencao_remove_so_os_arquivos_da_miro(tmp_path):
+    import subprocess
+    voices = tmp_path / "piper-termux-teste/voices"
+    voices.mkdir(parents=True)
+    for voice in ("pt_BR-miro-high", "pt_BR-dii-medium", "particular"):
+        for ext in (".onnx", ".onnx.json"):
+            (voices / (voice + ext)).write_bytes(b"controle")
+    start = (Path(__file__).parents[1] / "deploy/termux/phone-worker/start-phone-worker.sh").read_text()
+    maintenance = start.split("run_post_start_maintenance_async() {", 1)[1].split("\n}\n", 1)[0]
+    script = """
+set -eu
+acquire_maintenance_lock() { return 0; }
+release_maintenance_lock() { return 0; }
+is_turbo_profile() { return 1; }
+log() { echo "$*"; }
+musica_ensure_ytdlp_deps_if_needed() { return 0; }
+musica_ensure_agent_deps_if_needed() { return 0; }
+run_post_start_maintenance_async() {""" + maintenance + "\n}\nrun_post_start_maintenance_async\nwait"
+    env = dict(os.environ, HOME=str(tmp_path), MAINT_LOG_FILE=str(tmp_path / "maintenance.log"),
+               PHONE_WORKER_PIPER_MODEL_AUTO_DOWNLOAD="false")
+    for _ in range(2):
+        subprocess.run(["bash", "-c", script], env=env, check=True, timeout=5)
+    assert sorted(p.name for p in voices.iterdir()) == [
+        "particular.onnx", "particular.onnx.json", "pt_BR-dii-medium.onnx", "pt_BR-dii-medium.onnx.json"]
+    assert all(p.read_bytes() == b"controle" for p in voices.iterdir())
+
+
+def test_cabecalho_antecipado_e_falha_antes_do_primeiro_audio(tts, tmp_path, monkeypatch):
+    import io
+    from types import SimpleNamespace
+    from cogs.tts.streaming import _piper_stream_rate
+
+    _stage_current_voices(tmp_path, monkeypatch, _model(tmp_path))
+    handler = tts.handler
+    piper = tts.worker._phone_worker_tts_piper_module()
+    handler.connection = SimpleNamespace(settimeout=lambda value: None)
+    handler.wfile = io.BytesIO()
+    handler.send_response = lambda status: None
+    handler.send_header = lambda key, value: None
+    handler.end_headers = lambda: None
+
+    before_inference = []
+
+    def first_block():
+        before_inference.append(handler.wfile.getvalue())
+        raise RuntimeError("falha de síntese")
+
+    def broken(*args, **kwargs):
+        yield first_block()
+
+    monkeypatch.setattr(piper, "stream_pcm", broken)
+    handler._serve_piper_stream({"text": "Teste", "early_wav_header": True})
+    wire = handler.wfile.getvalue()
+    assert before_inference == [wire]
+    assert wire.startswith(b"2c\r\nRIFF") and len(wire) == 50
+    assert _piper_stream_rate(wire[4:48]) == 22050
+    assert handler.close_connection and not wire.endswith(b"0\r\n\r\n")
