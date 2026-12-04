@@ -301,7 +301,8 @@ class GincanaBase:
         self._gincana_timed_effects_rehydrated: bool = False
         self._roleta_last_used: dict[int, float] = {}
         self._roleta_running_guilds: set[int] = set()
-        self._buckshot_sessions: dict[int, dict] = {}
+        self._buckshot_sessions = {}
+        self._buckshot_recovery_task = None
         self._target_sessions: dict[int, dict] = {}
         self._target_last_used: dict[int, float] = {}
         self._buckshot_last_used: dict[int, float] = {}
@@ -4646,7 +4647,7 @@ class GincanaBase:
             return f"{hours}h {minutes:02d}min"
         return f"{minutes}min"
 
-    async def _try_consume_chips(self, guild_id: int, user_id: int, amount: int, *, reason: str | None = None) -> tuple[bool, int, str | None]:
+    async def _try_consume_chips(self, guild_id: int, user_id: int, amount: int, *, reason: str | None = None, spend_receipt: dict | None = None) -> tuple[bool, int, str | None]:
         spend = max(0, int(amount))
         history_normal = 0
         history_bonus = 0
@@ -4692,6 +4693,11 @@ class GincanaBase:
                     "race_skill_coinflip_temp_expires_at",
                 ),
             )
+            if spend_receipt is not None:
+                period, period_key = self._race_period_info()
+                spend_receipt.update(chips=remaining, bonus=use_bonus + use_temporary,
+                                     temporary_bonus=use_temporary, _temporary_bonus_expires_at=temporary_expires_at,
+                                     _race_period=period, _race_period_key=period_key)
             history_normal = int(remaining)
             history_bonus = int(use_bonus)
 

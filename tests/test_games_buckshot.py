@@ -1,0 +1,421 @@
+import asyncio
+from copy import deepcopy
+import time
+from types import SimpleNamespace
+from unittest import IsolatedAsyncioTestCase
+from unittest.mock import AsyncMock, Mock, patch
+
+import discord
+from pymongo.errors import DuplicateKeyError
+
+from cogs.games import GamesCog
+from cogs.games.games.alvo import _TargetJoinView
+from cogs.games.games.corrida import _RaceLobbyView
+from cogs.games.games.poker import PokerGame
+from cogs.games.games.truco import TrucoGame, TrucoChallengeView
+from cogs.games.services.buckshot_wallet import awards, paid_entries, split_entry
+from db import SettingsDB
+
+
+class Collection:
+    """Async in-memory Mongo operations used by the round and player receipts."""
+    def __init__(self):
+        self.documents = []
+        self.fail_after = None
+
+    def match(self, doc, query):
+        missing = object()
+        for key, expected in query.items():
+            value = doc
+            for part in key.split("."):
+                value = value.get(part, missing) if isinstance(value, dict) else missing
+            if isinstance(expected, dict) and "$exists" in expected:
+                if (value is not missing) != expected["$exists"]:
+                    return False
+            elif value != expected:
+                return False
+        return True
+
+    async def find_one(self, query, projection=None):
+        await asyncio.sleep(0)
+        return next((deepcopy(d) for d in self.documents if self.match(d, query)), None)
+
+    async def find(self, query, projection=None):
+        for doc in list(self.documents):
+            if self.match(doc, query):
+                yield deepcopy(doc)
+
+    async def insert_one(self, doc):
+        await asyncio.sleep(0)
+        if any(d.get("_id") == doc["_id"] for d in self.documents):
+            raise DuplicateKeyError("round exists")
+        self.documents.append(deepcopy(doc))
+
+    async def update_one(self, query, update, upsert=False):
+        await asyncio.sleep(0)
+        doc = next((d for d in self.documents if self.match(d, query)), None)
+        inserted = None
+        if doc is None and upsert:
+            doc = {k: v for k, v in query.items() if not isinstance(v, dict)}
+            inserted = doc.setdefault("_id", len(self.documents) + 1)
+            self.documents.append(doc)
+        if doc is not None:
+            doc.update(deepcopy(update.get("$set", {})))
+            for key in update.get("$unset", {}):
+                doc.pop(key, None)
+            if self.fail_after and self.fail_after(doc):
+                self.fail_after = None
+                raise ConnectionError("write committed but acknowledgement lost")
+        return SimpleNamespace(matched_count=int(doc is not None and inserted is None), upserted_id=inserted)
+
+    async def delete_one(self, query):
+        self.documents[:] = [d for d in self.documents if not self.match(d, query)]
+
+
+def missing():
+    return discord.NotFound(SimpleNamespace(status=404, reason="Not Found"), "Missing message")
+
+
+class Channel:
+    id = 10
+
+    def __init__(self):
+        self.posts = []
+        self.fail_panel = False
+
+    async def send(self, text="", **kwargs):
+        if self.fail_panel and "view" in kwargs:
+            self.fail_panel = False
+            raise missing()
+        post = SimpleNamespace(id=1000 + len(self.posts), text=text, view=kwargs.get("view"), channel=self)
+        async def edit(**kwargs):
+            post.view = kwargs.get("view")
+            return post
+        post.edit = AsyncMock(side_effect=edit)
+        self.posts.append(post)
+        return post
+
+    def get_partial_message(self, mid):
+        return next((p for p in self.posts if p.id == mid), SimpleNamespace(edit=AsyncMock(side_effect=missing())))
+
+
+def user(uid):
+    return SimpleNamespace(id=uid, display_name=f"Pessoa {uid}", mention=f"<@{uid}>", bot=False, voice=None)
+
+
+class BuckshotTests(IsolatedAsyncioTestCase):
+    async def asyncSetUp(self):
+        self.db = SettingsDB.__new__(SettingsDB)
+        self.db.user_cache = {}
+        self.db.guild_cache = {}
+        self.db._resolved_tts_cache = {}
+        self.db._chip_change_listeners = []
+        self.db.coll, self.db.buckshot_rounds = Collection(), Collection()
+        self.channel = Channel()
+        self.members = {i: user(i) for i in (1, 2, 3)}
+        self.guild = SimpleNamespace(id=44, get_member=self.members.get, fetch_member=AsyncMock(side_effect=missing()))
+        self.channel.guild = self.guild
+        self.bot = SimpleNamespace(get_guild=lambda _: self.guild, get_channel=lambda _: self.channel, is_ready=lambda: True)
+        self.cogs = []
+        self.cog = self.make_cog()
+
+    def make_cog(self):
+        cog = GamesCog(self.bot, self.db)
+        cog._special_variant_chance_for_user = lambda *args: 0
+        cog._send_first_game_notices = AsyncMock()
+        self.cogs.append(cog)
+        return cog
+
+    async def asyncTearDown(self):
+        for cog in self.cogs:
+            await cog._close_buckshot_tasks()
+            await cog._chip_rank_cache.close()
+
+    def message(self, uid=1, mid=100):
+        return SimpleNamespace(id=mid, author=self.members[uid], guild=self.guild, channel=self.channel, content="buckshot")
+
+    def interact(self, uid):
+        return SimpleNamespace(user=self.members[uid], guild=self.guild,
+                               response=SimpleNamespace(defer=AsyncMock(), is_done=lambda: True),
+                               followup=SimpleNamespace(send=AsyncMock()))
+
+    def seed(self, uid, **fields):
+        doc = {"type": "user", "guild_id": 44, "user_id": uid, **fields}
+        self.db.user_cache[44, uid] = deepcopy(doc)
+        self.db.coll.documents.append(deepcopy(doc))
+
+    async def open(self):
+        self.assertTrue(await self.cog._handle_buckshot_trigger(self.message()))
+        return self.cog._buckshot_sessions[44]
+
+    async def finish(self, game, reason="deadline"):
+        self.cog._begin_buckshot_finish(game, reason)
+        await asyncio.wait_for(asyncio.shield(game.finish), 1)
+        self.assertNotIn(44, self.cog._buckshot_sessions)
+
+    async def test_simultaneous_open_and_stale_buttons(self):
+        await asyncio.gather(*(self.cog._handle_buckshot_trigger(self.message(uid, uid + 100)) for uid in (1, 2)))
+        game = self.cog._buckshot_sessions[44]
+        self.assertEqual(len(await paid_entries(self.db, game)), 1)
+        original = game.closes_at
+        await game.view.join_round(self.interact(3))
+        self.assertEqual(game.closes_at, original)
+        await self.finish(game)
+        again = self.interact(2)
+        await game.view.join_round(again)
+        self.assertIn("fecharam", again.followup.send.await_args.args[0])
+
+    async def test_duplicate_join_cache_miss_and_deleted_panel(self):
+        game = await self.open()
+        first, second = self.interact(2), self.interact(2)
+        await asyncio.gather(game.view.join_round(first), game.view.join_round(second))
+        self.assertEqual(self.db.get_user_chips(44, 2), 75)
+        self.assertEqual(len(await paid_entries(self.db, game)), 2)
+        self.members.pop(2)
+        game.message.edit = AsyncMock(side_effect=missing())
+        with patch("cogs.games.games.buckshot.random.choice", return_value=1):
+            await self.finish(game)
+        self.assertEqual((self.db.get_user_chips(44, 2), self.db.get_user_bonus_chips(44, 2)), (125, 10))
+        report = str(self.channel.posts[-1].view.to_components())
+        self.assertIn("Resultado do Buckshot", report)
+        self.assertIn("<@1>", report)
+        self.assertNotIn("saiu da call", report)
+        self.assertEqual(self.db.get_user_game_stats(44, 2)["games_played"], 1)
+
+    async def test_private_ack_and_reply_precede_slow_panel_edit(self):
+        game = await self.open()
+        clicked = self.interact(2)
+        wait, release = asyncio.Event(), asyncio.Event()
+        async def slow(**kwargs):
+            wait.set()
+            await release.wait()
+        game.message.edit = slow
+        task = asyncio.create_task(game.view.join_round(clicked))
+        await asyncio.wait_for(wait.wait(), 1)
+        clicked.response.defer.assert_awaited_once_with(ephemeral=True, thinking=True)
+        self.assertIn("Vaga confirmada", clicked.followup.send.await_args.args[0])
+        release.set()
+        await task
+
+    async def test_negative_confirmation_does_not_block_or_charge_late_join(self):
+        self.seed(3, chips=0)
+        game = await self.open()
+        await game.view.join_round(self.interact(2))
+        waiting, release = asyncio.Event(), asyncio.Event()
+        async def confirm(*args, **kwargs):
+            waiting.set()
+            await release.wait()
+            return True
+        self.cog._confirm_negative_ephemeral = confirm
+        clicked = self.interact(3)
+        join = asyncio.create_task(game.view.join_round(clicked))
+        await asyncio.wait_for(waiting.wait(), 1)
+        await asyncio.wait_for(game.view.start_round(self.interact(1)), 1)
+        self.assertLessEqual(game.closes_at, time.time() + 3)
+        await self.finish(game)
+        release.set()
+        await join
+        self.assertEqual(self.db.get_user_chips(44, 3), 0)
+        self.assertIn("não foi cobrada", clicked.followup.send.await_args.args[0])
+
+    async def test_uncertain_settlement_resumed_after_restart_once(self):
+        game = await self.open()
+        await game.view.join_round(self.interact(2))
+        await self.db.buckshot_rounds.update_one(game.identity, {"$set": {"phase": "draw", "eliminated": 1}})
+        record = await self.db.buckshot_rounds.find_one(game.identity)
+        self.db.coll.fail_after = lambda d: d["user_id"] == 2 and "settled" in d["buckshot_receipt"]
+        with self.assertRaises(ConnectionError):
+            await self.cog._settle_buckshot(game, record)
+        await self.db.set_user_tts(44, 2, speaker_name="Nina")
+        await self.cog._close_buckshot_tasks()
+        other = self.make_cog()
+        await other.cog_load()
+        await other._buckshot_recovery_task
+        await asyncio.wait_for(asyncio.shield(other._buckshot_sessions[44].finish), 1)
+        self.assertEqual(self.db.buckshot_rounds.documents, [])
+        self.assertEqual(self.db.get_user_chips(44, 2), 125)
+        self.assertEqual(self.db.get_user_game_stats(44, 2)["buckshot_survivals"], 1)
+        self.assertEqual(self.db.get_user_bonus_chips(44, 2), 10)
+        self.assertEqual(self.db.get_user_tts(44, 2)["speaker_name"], "Nina")
+        self.guild.fetch_member.assert_not_awaited()
+
+    async def test_restart_before_draw_refunds_sources_and_keeps_changefate(self):
+        expiry = time.time() + 300
+        self.seed(1, chips=50, bonus_chips=7, race_key="sortudo", race_skill_changefate_golden_until=expiry,
+                  race_skill_coinflip_temp_bonus=11, race_skill_coinflip_temp_expires_at=expiry)
+        game = await self.open()
+        self.assertEqual(game.stake, 30)
+        self.assertEqual(self.db.get_user_chips(44, 1), 38)
+        await self.cog._close_buckshot_tasks()
+        other = self.make_cog()
+        await other._recover_buckshot_rounds()
+        await asyncio.wait_for(asyncio.shield(other._buckshot_sessions[44].finish), 1)
+        doc = self.db._get_user_doc(44, 1)
+        self.assertEqual((doc["chips"], doc["bonus_chips"], doc["race_skill_coinflip_temp_bonus"]), (50, 7, 11))
+        self.assertEqual(doc["race_skill_coinflip_temp_expires_at"], expiry)
+        self.assertEqual(doc["race_skill_changefate_golden_until"], expiry)
+        self.assertIn("reiniciou", str(self.channel.posts[0].view.to_components()))
+
+    async def test_expired_changefate_charges_normal_price(self):
+        self.seed(1, chips=100, race_key="sortudo", race_skill_changefate_golden_until=time.time()+200)
+        game = await self.open()
+        await game.view.join_round(self.interact(2))
+        doc = self.db._get_user_doc(44, 1)
+        doc["race_skill_changefate_golden_until"] = time.time()-1
+        await self.db._save_user_doc(44, 1, doc)
+        with patch("cogs.games.games.buckshot.random.choice", return_value=1):
+            await self.finish(game)
+        self.assertEqual(self.db.get_user_chips(44, 1), 75)
+        self.assertEqual((self.db.get_user_chips(44, 2), self.db.get_user_bonus_chips(44, 2)), (125, 10))
+        self.assertIn("caiu de 30 para 25", str(game.message.view.to_components()))
+
+    async def test_valid_changefate_and_joker(self):
+        self.seed(1, chips=100, race_key="sortudo", race_skill_changefate_golden_until=time.time()+100)
+        self.seed(2, chips=100, race_key="coringa", race_skill_joker_until=time.time()+100)
+        game = await self.open()
+        await game.view.join_round(self.interact(2))
+        with patch("cogs.games.games.buckshot.random.choice", return_value=2):
+            await self.finish(game)
+        self.assertNotIn("race_skill_changefate_golden_until", self.db._get_user_doc(44, 1))
+        self.assertNotIn("race_skill_joker_until", self.db._get_user_doc(44, 2))
+        self.assertGreater(self.db.get_user_bonus_chips(44, 2), 0)
+        self.assertEqual(self.db.get_user_bonus_chips(44, 1), 25)
+        self.assertEqual(self.db.get_user_game_stats(44, 1)["buckshot_golden_survivals"], 1)
+
+    async def test_failed_open_does_not_lose_entry(self):
+        self.channel.fail_panel = True
+        game = await self.open()
+        await asyncio.wait_for(asyncio.shield(game.finish), 1)
+        self.assertEqual(self.db.get_user_chips(44, 1), 100)
+        self.assertEqual(self.db.buckshot_rounds.documents, [])
+        self.assertIn("devolvidas", str(self.channel.posts[-1].view.to_components()))
+
+    async def test_prefix_and_automatic_deadline_and_replayed_message(self):
+        message = self.message()
+        message.content = "_buckshot"
+        ctx = SimpleNamespace(message=message, guild=self.guild, channel=self.channel, author=message.author, reply=AsyncMock())
+        with patch("cogs.games.games.buckshot.LOBBY_SECONDS", 0.04):
+            await GamesCog.buckshot_command.callback(self.cog, ctx)
+        game = self.cog._buckshot_sessions[44]
+        ctx.reply.assert_not_awaited()
+        await asyncio.wait_for(asyncio.shield(game.timer), 1)
+        await asyncio.wait_for(asyncio.shield(game.finish), 1)
+        self.assertEqual(self.db.get_user_chips(44, 1), 100)
+        self.cog._buckshot_last_used.clear()
+        await GamesCog.buckshot_command.callback(self.cog, ctx)
+        self.assertFalse(self.cog._buckshot_sessions)
+
+    async def test_stale_profile_and_failed_discord_ack(self):
+        self.seed(1, chips=100, bonus_chips=0)
+        earlier = self.db._get_user_doc(44, 1)
+        game = await self.open()
+        earlier["test_preference"] = 7
+        await self.db._save_user_doc(44, 1, earlier)
+        clicked = self.interact(3)
+        clicked.response.defer.side_effect = missing()
+        await game.view.join_round(clicked)
+        self.assertEqual(self.db.get_user_chips(44, 1), 75)
+        self.assertEqual(set(await paid_entries(self.db, game)), {1})
+        self.assertEqual(self.db._get_user_doc(44, 1)["test_preference"], 7)
+
+    async def test_sfx_does_not_interrupt_busy_voice(self):
+        channel = Mock()
+        vc = Mock()
+        vc.is_connected.return_value = True
+        vc.channel = channel
+        vc.is_playing.return_value = True
+        guild = SimpleNamespace(voice_client=vc)
+        self.assertTrue(self.cog._buckshot_sfx_path().is_file())
+        self.assertFalse(await self.cog._play_buckshot_sfx(guild, channel))
+        vc.stop.assert_not_called()
+        vc.move_to.assert_not_called()
+
+    async def test_other_game_panels_and_private_turns(self):
+        stake_info = {"locked_participants": {1, 2}}
+        target = str(_TargetJoinView(self.cog, 44, stake_info, self.guild).to_components())
+        self.assertEqual(target.count("Pote atual"), 1)
+        self.assertIn("Começar", target)
+        race = str(_RaceLobbyView(self.cog, 44, stake_info, self.guild).to_components())
+        self.assertIn("Dar a largada", race)
+        for builder in (self.cog._make_carta_result_view, self.cog._make_roleta_result_view):
+            rendered = str(builder("Fim", "Resultado", "Grade", balance_text="91", paid_entry=0, success=True).to_components())
+            for word in ("Jogada grátis", "Ganho ou perda", "Saldo final", "91"):
+                self.assertIn(word, rendered)
+        slots = self.cog._make_roleta2_result_view(title="Fim", title_emoji="", color_theme=None, summary="", board="Grade",
+                                                   balance_text="90", success=False, premium=False, footer_text="",
+                                                   normal_delta=-10, bonus_delta=0, paid_entry=10)
+        self.assertIn("Saldo final", str(slots.to_components()))
+        poker = PokerGame(44, 10, 1, 2, hands={1: [], 2: []}, phase="pre_draw_bet", turn_id=1)
+        hand = self.cog._make_poker_dm_embed(self.members[2], poker, set(), False)
+        self.assertIn("vez do adversário", str(hand.to_dict()))
+        truco = TrucoGame("test", 44, 10, 1, [1,2], [(1,), (2,)], status="awaiting_raise_response",
+                          pending_raise_by=1, pending_raise_to=12)
+        self.assertIn("no privado", str(TrucoChallengeView(self.cog, truco).to_components()))
+        self.assertIn("Aceite ou corra", str(self.cog._truco_hand_lines(truco, 2)))
+
+
+    async def test_return_and_round_reward_keep_types_and_remainders(self):
+        spend = {"chips": 2, "bonus": 28, "temporary_bonus": 27, "_temporary_bonus_expires_at": 1000}
+        used, refunded = split_entry(spend, 5)
+        self.assertEqual((used["chips"], used["bonus"], used["temporary_bonus"]), (0, 25, 25))
+        self.assertEqual((refunded["chips"], refunded["bonus"], refunded["temporary_bonus"]), (2, 3, 2))
+        self.assertEqual(refunded["_temporary_bonus_expires_at"], 1000)
+        entries = {uid: {"chips": 20, "bonus": 5} for uid in (3, 1, 5, 2, 4)}
+        paid = awards(entries, 1, False)
+        self.assertEqual(sorted(paid), [2, 3, 4, 5])
+        self.assertEqual(sum(n for n, b in paid.values()), 100)
+        self.assertEqual(sum(b for n, b in paid.values()), 25 + 10 + 4*10)
+        self.assertGreater(paid[2][1], paid[5][1])
+
+    async def test_race_effects_correct_for_each_player(self):
+        self.seed(1, chips=35, race_key="fenix")
+        self.seed(2, chips=100, race_key="glitch", race_state={"glitch": {"fragments": 2}})
+        with patch("cogs.games.services.base.GincanaBase._race_period_info", return_value=("day", "test-day")):
+            game = await self.open()
+            await game.view.join_round(self.interact(2))
+            with patch("cogs.games.games.buckshot.random.choice", return_value=1):
+                await self.finish(game)
+        self.assertEqual(self.db._get_user_doc(44, 1)["race_state"]["fenix"]["embers"], 1)
+        self.assertEqual(self.db.get_user_bonus_chips(44, 1), 30)
+        self.assertGreater(self.db.get_user_bonus_chips(44, 2), 10)
+
+    async def test_voice_failure_does_not_block_payout_and_remote_audio_stays_in_place(self):
+        game = await self.open()
+        await game.view.join_round(self.interact(2))
+        voice = Mock()
+        voice.connect = AsyncMock()
+        self.guild.voice_client = None
+        self.guild.me = SimpleNamespace(voice=SimpleNamespace(channel=voice))
+        self.members[1].voice = SimpleNamespace(channel=voice)
+        self.members[1].move_to = AsyncMock(side_effect=missing())
+        with patch("cogs.games.games.buckshot.random.choice", return_value=1):
+            await self.finish(game)
+        voice.connect.assert_not_awaited()
+        self.assertEqual(self.db.get_user_chips(44, 2), 125)
+        self.assertNotIn("saiu da call", str(game.message.view.to_components()))
+
+    async def test_other_games_cannot_overwrite_history_during_payout(self):
+        self.seed(1, chips=100, game_stats={"games_played": 1})
+        game = await self.open()
+        await game.view.join_round(self.interact(2))
+        old = self.db._get_user_doc(44, 1)
+        old["game_stats"].update(games_played=2, alvo_games=1)
+        old["chip_history"] = [*old["chip_history"], {"entry_id": "other", "delta": 1}]
+        with patch("cogs.games.games.buckshot.random.choice", return_value=2):
+            await self.finish(game)
+        await self.db._save_user_doc(44, 1, old)
+        doc = self.db._get_user_doc(44, 1)
+        self.assertEqual(doc["game_stats"]["games_played"], 3)
+        self.assertEqual(doc["game_stats"]["buckshot_survivals"], 1)
+        self.assertEqual(doc["game_stats"]["alvo_games"], 1)
+        self.assertTrue(any(e.get("entry_id") == "other" for e in doc["chip_history"]))
+        self.assertTrue(any(e.get("reason") == "Vitória no buckshot" for e in doc["chip_history"]))
+
+    async def test_lost_entry_ack_confirms_the_original_debit(self):
+        game = await self.open()
+        self.db.coll.fail_after = lambda d: d["user_id"] == 2 and "entry" in d["buckshot_receipt"]
+        clicked = self.interact(2)
+        await game.view.join_round(clicked)
+        self.assertIn("Vaga confirmada", clicked.followup.send.await_args.args[0])
+        self.assertEqual(self.db.get_user_chips(44, 2), 75)
+        self.assertEqual(game.players, {1, 2})

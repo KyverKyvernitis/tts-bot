@@ -336,7 +336,7 @@ class GincanaAlvoMixin:
             locked = session.setdefault("locked_participants", set())
             if user.id in locked:
                 try:
-                    await interaction.response.send_message("Você já entrou nessa rodada e sua entrada ficou travada até o fim", ephemeral=True)
+                    await interaction.response.send_message("Sua vaga no Alvo já está confirmada.", ephemeral=True)
                 except Exception:
                     pass
                 return
@@ -584,21 +584,17 @@ class _TargetJoinView(discord.ui.LayoutView):
         pot_total = len(self.session.get("locked_participants", set())) * ALVO_STAKE
         bonus_total = int(self.session.get("bonus_chips") or 0) + int(modifier.get("pot_bonus", 0) or 0)
         countdown = int(self.session.get("start_countdown") or 0)
-        if countdown > 0:
-            self.start_button.label = f"🏁 Iniciar ({countdown})"
-            self.start_button.disabled = True
-        else:
-            self.start_button.label = "🏁 Iniciar"
-            self.start_button.disabled = False
-        self.join_button.label = f"🎯 Entrar ({len(participants)})"
+        self.start_button.label = f"Começa em {countdown} s" if countdown else "Começar"
+        self.start_button.disabled = countdown > 0 or len(participants) < 2
+        self.join_button.label = f"Entrar por {ALVO_STAKE} fichas"
 
         header = [
             "# 🎯 Tiro ao alvo",
             f"**Entrada:** {self.cog._chip_amount(ALVO_STAKE)}",
             f"**Pote atual:** {self.cog._chip_amount(pot_total)}" + (f" • Bônus: {self.cog._bonus_chip_amount(bonus_total)}" if bonus_total > 0 else ""),
-            "**Inscrições:** 30s",
+            "As inscrições fecham após 30 s sem interação.",
         ]
-        info = [f"**Condição:** {modifier.get('name','Alvo padrão')}", f"**Pote base:** {self.cog._chip_amount(pot_total)}" + (f" • Bônus: {self.cog._bonus_chip_amount(bonus_total)}" if bonus_total > 0 else "")]
+        info = [f"**Condição da rodada:** {modifier.get('name', 'Alvo padrão')}"]
         desc = str(modifier.get('description') or '').strip()
         if desc:
             info.append(desc)
@@ -607,9 +603,12 @@ class _TargetJoinView(discord.ui.LayoutView):
             plist.extend(f"• {m.mention}" for m in participants)
         else:
             plist.append("• Ninguém entrou ainda")
-        foot = ["Use o botão verde para entrar", "O criador da rodada ou a staff pode iniciar com 🏁 quando houver pelo menos 2 participantes"]
-        if countdown > 0:
-            foot.append("A contagem começou e ainda dá tempo de entrar")
+        if countdown:
+            foot = ["A contagem começou. Ainda dá para entrar."]
+        elif len(participants) < 2:
+            foot = ["Falta uma pessoa para começar. Se ninguém entrar, a entrada volta."]
+        else:
+            foot = ["Quem abriu a rodada ou a equipe do servidor já pode começar."]
         row = discord.ui.ActionRow(self.join_button, self.start_button)
         self.add_item(discord.ui.Container(
             discord.ui.TextDisplay("\n".join(header)),
@@ -773,7 +772,7 @@ class GincanaAlvoMixin(GincanaAlvoMixin):
             return
         locked = session.setdefault('locked_participants', set())
         if user.id in locked:
-            try: await interaction.response.send_message('Você já entrou nessa rodada e sua entrada ficou travada até o fim', ephemeral=True)
+            try: await interaction.response.send_message('Sua vaga no Alvo já está confirmada.', ephemeral=True)
             except Exception: pass
             return
         needs_negative_confirm = self._needs_negative_confirmation(guild.id, user.id, ALVO_STAKE)
@@ -877,7 +876,7 @@ class GincanaAlvoMixin(GincanaAlvoMixin):
             await self._refund_target_entry(guild.id, session, only_id)
             if lobby_message is not None:
                 try:
-                    await lobby_message.edit(view=_TargetLobbyClosedView(session, guild, '🎯 Rodada cancelada', 'A rodada precisa de pelo menos **2 participantes**\nA entrada foi devolvida'))
+                    await lobby_message.edit(view=_TargetLobbyClosedView(session, guild, '🎯 Rodada cancelada', 'Faltou mais uma pessoa para a disputa. A entrada foi devolvida.'))
                 except Exception: pass
             self._target_sessions.pop(guild_id, None)
             return True
@@ -886,7 +885,7 @@ class GincanaAlvoMixin(GincanaAlvoMixin):
                 await self._refund_target_entry(guild.id, session, user_id)
             if lobby_message is not None:
                 try:
-                    await lobby_message.edit(view=_TargetLobbyClosedView(session, guild, '🎯 Rodada cancelada', 'Não restaram participantes suficientes\nTodas as entradas foram devolvidas'))
+                    await lobby_message.edit(view=_TargetLobbyClosedView(session, guild, '🎯 Rodada cancelada', 'A disputa terminou sem jogadores suficientes. As entradas foram devolvidas.'))
                 except Exception: pass
             self._target_sessions.pop(guild_id, None)
             return True

@@ -130,9 +130,9 @@ class _RaceLobbyView(discord.ui.LayoutView):
         self.session = session
         self.guild = guild
         self.view_token = str(self.session.setdefault("_view_token", f"race:{guild_id}:{random.getrandbits(32):08x}"))
-        self.join_button = discord.ui.Button(style=discord.ButtonStyle.success, label="Entrar", emoji="🐎", custom_id=f"{self.view_token}:join")
+        self.join_button = discord.ui.Button(style=discord.ButtonStyle.success, label=f"Entrar por {CORRIDA_STAKE} fichas", emoji="🐎", custom_id=f"{self.view_token}:join")
         self.join_button.callback = self._join_race
-        self.start_button = discord.ui.Button(style=discord.ButtonStyle.secondary, label="Iniciar", emoji="🏁", custom_id=f"{self.view_token}:start")
+        self.start_button = discord.ui.Button(style=discord.ButtonStyle.secondary, label="Dar a largada", emoji="🏁", custom_id=f"{self.view_token}:start")
         self.start_button.callback = self._start_race
         self._build_layout()
 
@@ -147,7 +147,7 @@ class _RaceLobbyView(discord.ui.LayoutView):
         lines = ["# 🐎 Corrida de cavalos"]
         if self.cog._race_condition_is_wet(self.session):
             lines.extend([
-                "🌧️ **Pista molhada** — maior chance de tropeço",
+                "🌧️ **Pista molhada.** Os cavalos têm mais chance de tropeçar.",
                 "",
             ])
         lines.extend([
@@ -157,7 +157,9 @@ class _RaceLobbyView(discord.ui.LayoutView):
             *self.cog._race_lobby_prize_lines(self.session),
             "",
             "### Corredores",
-            " • ".join(member.mention for member in participants),
+            " · ".join(member.mention for member in participants) or "As vagas estão abertas.",
+            ("Falta um corredor para dar a largada." if participant_count < 2
+             else "Quem abriu a corrida ou a equipe do servidor pode dar a largada."),
         ])
 
         row = discord.ui.ActionRow(self.join_button, self.start_button)
@@ -751,11 +753,11 @@ class GincanaCorridaMixin:
                 interaction,
                 guild.id,
                 user.id,
-                f"Você já está participando desta corrida\n\n{self._race_plan_identity_text(plan)}",
+                f"Sua vaga nesta corrida já está confirmada.\n\n{self._race_plan_identity_text(plan)}",
             )
             return
         if len(locked) >= CORRIDA_MAX_PARTICIPANTS:
-            await self._send_component_feedback(interaction, "Essa corrida já atingiu o limite de 6 participantes")
+            await self._send_component_feedback(interaction, "As seis vagas desta corrida já foram preenchidas.")
             return
         if await self._game_sessions.is_user_busy(user.id, except_session_id=str(session.get("registry_session_id") or "")):
             await self._send_component_feedback(interaction, "Você já está participando de outro jogo")
@@ -803,11 +805,11 @@ class GincanaCorridaMixin:
                     interaction,
                     guild.id,
                     user.id,
-                    f"Você já está participando desta corrida\n\n{self._race_plan_identity_text(plan)}",
+                    f"Sua vaga nesta corrida já está confirmada.\n\n{self._race_plan_identity_text(plan)}",
                 )
                 return
             if len(locked) >= CORRIDA_MAX_PARTICIPANTS:
-                await self._send_component_feedback(interaction, "Essa corrida já atingiu o limite de 6 participantes")
+                await self._send_component_feedback(interaction, "As seis vagas desta corrida já foram preenchidas.")
                 return
             registry_session_id = str(session.get("registry_session_id") or "")
             if await self._game_sessions.is_user_busy(user.id, except_session_id=registry_session_id):
@@ -1261,7 +1263,7 @@ class GincanaCorridaMixin:
             session["starting"] = False
             session["ended"] = True
             await self._release_race_registry(session)
-            await self._close_lobby_message(session, guild, title="🐎 Corrida cancelada", detail="A corrida precisa de pelo menos **2 participantes**\nA entrada foi devolvida")
+            await self._close_lobby_message(session, guild, title="🐎 Corrida cancelada", detail="Faltou um segundo corredor para a largada. A entrada foi devolvida.")
             self._race_sessions.pop(guild_id, None)
             return True
         if len(participants) < 2:
@@ -1270,7 +1272,7 @@ class GincanaCorridaMixin:
             session["starting"] = False
             session["ended"] = True
             await self._release_race_registry(session)
-            detail = "O lobby foi encerrado sem participantes" if not locked_ids else "Não restaram participantes suficientes\nTodas as entradas foram devolvidas"
+            detail = "O lobby foi encerrado sem participantes" if not locked_ids else "A corrida terminou sem corredores suficientes. As entradas foram devolvidas."
             await self._close_lobby_message(session, guild, title="🐎 Corrida cancelada", detail=detail)
             self._race_sessions.pop(guild_id, None)
             return True

@@ -24,11 +24,30 @@ def _tts_effect_level(value: object) -> int:
         return 0
 
 
+class _UserProfile(dict):
+    """Remember the source so concurrent edits to different fields can be merged."""
+
+    def __init__(self, source):
+        super().__init__(source)
+        self.source = source
+
+    def __getitem__(self, key):
+        value = super().__getitem__(key)
+        if isinstance(value, (list, dict)) and self.source.get(key) is value:
+            value = deepcopy(value)
+            self[key] = value
+        return value
+
+    def get(self, key, default=None):
+        return self[key] if key in self else default
+
+
 class SettingsDB:
     def __init__(self, uri: str, db_name: str, coll_name: str):
         self.client = AsyncIOMotorClient(uri)
         self.db = self.client[db_name]
         self.coll = self.db[coll_name]
+        self.buckshot_rounds = self.db[f"{coll_name}_buckshot"]
         self.truco_history_coll = self.db[f"{coll_name}_truco_history"]
         self.guild_cache: Dict[int, Dict[str, Any]] = {}
         self.user_cache: Dict[tuple[int, int], Dict[str, Any]] = {}
@@ -165,6 +184,7 @@ class SettingsDB:
             await self.coll.create_index([("type", 1), ("guild_id", 1), ("user_id", 1)], name="birthday_entry_user")
             await self.coll.create_index([("type", 1), ("guild_id", 1), ("month", 1), ("day", 1)], name="birthday_entry_date")
 
+            await self.coll.create_index("buckshot_receipt.round_id", sparse=True, name="buckshot_entries")
             await self.truco_history_coll.create_index(
                 [("guild_id", 1), ("player_low_id", 1), ("player_high_id", 1)],
                 unique=True,
@@ -183,7 +203,7 @@ class SettingsDB:
         if not hasattr(self, "_resolved_tts_cache"):
             self._resolved_tts_cache = {}
         self._resolved_tts_cache.clear()
-        cursor = self.coll.find({}, {"_id": 0})
+        cursor = self.coll.find({}, {"_id": 0, "buckshot_receipt": 0})
         async for doc in cursor:
             doc_type = doc.get("type")
             gid = int(doc.get("guild_id", 0) or 0)
@@ -1026,40 +1046,59 @@ class SettingsDB:
 
 
     def _get_user_doc(self, guild_id: int, user_id: int) -> Dict[str, Any]:
-        return dict(self.user_cache.get((guild_id, user_id), {"type": "user", "guild_id": guild_id, "user_id": user_id}))
+        return _UserProfile(self.user_cache.get((guild_id, user_id), {"type": "user", "guild_id": guild_id, "user_id": user_id}))
+
+    def _cache_user_profile(self, guild_id, user_id, doc):
+        key = (guild_id, user_id)
+        previous = self._chip_rank_doc_signature(self.user_cache.get(key))
+        self.user_cache[key] = dict(doc)
+        self._invalidate_resolved_tts_cache(guild_id=guild_id, user_id=user_id)
+        if previous != self._chip_rank_doc_signature(doc):
+            self._notify_chip_change(guild_id, user_id)
 
     async def _save_user_doc(
-        self,
-        guild_id: int,
-        user_id: int,
-        doc: Dict[str, Any],
-        *,
-        unset_fields: tuple[str, ...] = (),
+        self, guild_id: int, user_id: int, doc: Dict[str, Any], *, unset_fields: tuple[str, ...] = (),
     ):
-        key = (guild_id, user_id)
-        previous_signature = self._chip_rank_doc_signature(self.user_cache.get(key))
-        doc["type"] = "user"
-        doc["guild_id"] = guild_id
-        doc["user_id"] = user_id
-        clean_unsets = tuple(
-            dict.fromkeys(
-                str(field).strip()
-                for field in unset_fields
-                if str(field).strip() and str(field).strip() not in doc
-            )
-        )
-        self.user_cache[key] = doc
-        self._invalidate_resolved_tts_cache(guild_id=guild_id, user_id=user_id)
-        update = {"$set": doc}
-        if clean_unsets:
-            update["$unset"] = {field: "" for field in clean_unsets}
-        await self.coll.update_one(
-            {"type": "user", "guild_id": guild_id, "user_id": user_id},
-            update,
-            upsert=True,
-        )
-        if previous_signature != self._chip_rank_doc_signature(doc):
-            self._notify_chip_change(guild_id, user_id)
+        identity = {"type": "user", "guild_id": guild_id, "user_id": user_id}
+        async with self._user_tts_write_lock(guild_id, user_id):
+            latest = self.user_cache.get((guild_id, user_id), {})
+            source = getattr(doc, "source", None)
+            merged = dict(doc)
+            if source is not None and source is not latest:
+                changes = {k: v for k, v in doc.items() if k not in source or source[k] != v}
+                fields = ("chips", "bonus_chips", "race_skill_coinflip_temp_bonus", "race_skill_coinflip_temp_expires_at")
+                if any(k in changes and source.get(k) != latest.get(k) for k in fields):
+                    raise RuntimeError("O saldo mudou durante a operação.")
+                # Game counters and the chip ledger can be appended by other commands
+                # while a Buckshot receipt is being committed for the same player.
+                if "game_stats" in changes and latest.get("game_stats") != source.get("game_stats"):
+                    stats = dict(latest.get("game_stats") or {})
+                    before = source.get("game_stats") or {}
+                    for name, value in changes["game_stats"].items():
+                        delta = int(value) - int(before.get(name, 0) or 0)
+                        if delta:
+                            stats[name] = max(0, int(stats.get(name, 0) or 0) + delta)
+                    changes["game_stats"] = stats
+                if "chip_history" in changes and latest.get("chip_history") != source.get("chip_history"):
+                    before = source.get("chip_history") or []
+                    history = list(latest.get("chip_history") or [])
+                    history.extend(entry for entry in changes["chip_history"] if entry not in before and entry not in history)
+                    changes["chip_history"] = history[-CHIP_HISTORY_MAX_ENTRIES:]
+                for name, week in (("chip_week_delta", "chip_week_key"), ("weekly_points", "weekly_points_week")):
+                    if name in changes and doc.get(week) == latest.get(week):
+                        previous = source.get(name, 0) if source.get(week) == doc.get(week) else 0
+                        changes[name] += int(latest.get(name, 0) or 0) - int(previous or 0)
+                merged = {**latest, **changes}
+            clean_unsets = {k: "" for k in unset_fields if k not in doc and k != "buckshot_receipt"}
+            for key in clean_unsets:
+                merged.pop(key, None)
+            merged.update(identity)
+            merged.pop("buckshot_receipt", None)
+            update = {"$set": merged}
+            if clean_unsets:
+                update["$unset"] = clean_unsets
+            await self.coll.update_one(identity, update, upsert=True)
+            self._cache_user_profile(guild_id, user_id, merged)
 
     async def clear_user_game_achievements(self, guild_id: int, user_id: int) -> None:
         key = (int(guild_id), int(user_id))
@@ -1124,6 +1163,15 @@ class SettingsDB:
         users[key] = users.get(key, 0) + 1
         try:
             async with lock:
+                uncertain = getattr(self, "_uncertain_profiles", None)
+                if uncertain is None:
+                    uncertain = self._uncertain_profiles = set()
+                if key in uncertain:
+                    identity = {"type": "user", "guild_id": guild_id, "user_id": user_id}
+                    stored = await self.coll.find_one(identity, {"_id": 0, "buckshot_receipt": 0})
+                    if stored is not None:
+                        self._cache_user_profile(guild_id, user_id, {k: v for k, v in stored.items() if k not in {"_id", "buckshot_receipt"}})
+                    uncertain.discard(key)
                 yield
         finally:
             remaining = users[key] - 1
@@ -1589,6 +1637,9 @@ def get_weekly_points_leaderboard(self, guild_id: int, *, limit: int = 10) -> li
             "poker_rounds": _int("poker_rounds"),
             "buckshot_survivals": _int("buckshot_survivals"),
             "buckshot_eliminations": _int("buckshot_eliminations"),
+            "buckshot_golden_games": _int("buckshot_golden_games"),
+            "buckshot_golden_survivals": _int("buckshot_golden_survivals"),
+            "buckshot_golden_eliminations": _int("buckshot_golden_eliminations"),
             "roleta_spins": _int("roleta_spins"),
             "carta_spins": _int("carta_spins"),
             "roleta2_spins": _int("roleta2_spins"),
@@ -1790,6 +1841,9 @@ def _settingsdb_get_user_game_stats(self, guild_id: int, user_id: int) -> Dict[s
         "poker_rounds": _int("poker_rounds"),
         "buckshot_survivals": _int("buckshot_survivals"),
         "buckshot_eliminations": _int("buckshot_eliminations"),
+        "buckshot_golden_games": _int("buckshot_golden_games"),
+        "buckshot_golden_survivals": _int("buckshot_golden_survivals"),
+        "buckshot_golden_eliminations": _int("buckshot_golden_eliminations"),
         "roleta_spins": _int("roleta_spins"),
         "carta_spins": _int("carta_spins"),
         "roleta2_spins": _int("roleta2_spins"),

@@ -1843,8 +1843,13 @@ class GamesCog(dcommands.Cog, GamesCore):
             return
         await self._run_robbery(ctx.channel, ctx.guild, ctx.author, target)
 
+    async def cog_load(self):
+        if self.bot.is_ready():
+            self._start_buckshot_recovery()
+
     @dcommands.Cog.listener()
     async def on_ready(self):
+        self._start_buckshot_recovery()
         try:
             self._chip_rank_cache.start()
         except Exception as e:
@@ -1898,6 +1903,7 @@ class GamesCog(dcommands.Cog, GamesCore):
         self._forget_guild_achievement_notice_groups(guild.id)
 
     async def cog_unload(self):
+        await self._close_buckshot_tasks()
         await self._close_achievement_notice_groups()
         await asyncio.gather(
             self._chip_profile_cache.close(),

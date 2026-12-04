@@ -77,7 +77,7 @@ class TrucoChallengeView(discord.ui.LayoutView):
         super().__init__(timeout=_TRUCO_INVITE_TIMEOUT)
         self.cog = cog
         self.game = game
-        self.accept_button = discord.ui.Button(label="Aceitar", style=discord.ButtonStyle.success)
+        self.accept_button = discord.ui.Button(label="Aceitar duelo", style=discord.ButtonStyle.success)
         self.decline_button = discord.ui.Button(label="Recusar", style=discord.ButtonStyle.danger)
         self.accept_button.callback = self._accept
         self.decline_button.callback = self._decline
@@ -636,7 +636,8 @@ class GincanaTrucoMixin:
         if marker:
             lines.extend(["", marker])
         else:
-            lines.extend(["", "Vença duas vazas para ficar com o pote"])
+            lines.extend(["", "Vença duas vazas para ficar com o pote."])
+        lines.append(f"{self._truco_member_mention(guild, game.players_order[1])}, aceite o duelo para receber suas cartas no privado.")
         return lines
 
     def _truco_status_lines(self, game: TrucoGame, *, title: str = "🃏 Truco") -> dict[str, list[str]]:
@@ -662,11 +663,13 @@ class GincanaTrucoMixin:
         history = self._truco_round_history_lines(game, guild)
         if history:
             mesa.extend(["", "## Vazas", *history])
-        status = [
-            "## Agora",
-            game.status_text,
-            "Jogue pela mensagem direta enviada pelo bot",
-        ]
+        status = ["## Agora", game.status_text]
+        if game.status == "awaiting_raise_response":
+            responder = next((uid for uid in game.players_order if self._truco_can_answer_raise(game, uid)), None)
+            if responder:
+                status.append(f"{self._truco_member_mention(guild, responder)} responde ao aumento no privado.")
+        elif game.turn_id and not game.finished:
+            status.append(f"{self._truco_member_mention(guild, game.turn_id)} escolhe a próxima carta no privado.")
         return {"header": duel, "meta": meta, "mesa": mesa, "status": status}
 
     def _truco_hand_lines(self, game: TrucoGame, player_id: int, *, dm_ok: bool = True) -> dict[str, list[str]]:
@@ -709,24 +712,25 @@ class GincanaTrucoMixin:
                 result_lines = [
                     "## Recompensa",
                     f"Você recebeu **{game.pot}** {self._CHIP_GAIN_EMOJI} e **+{self._truco_bonus_reward_value(game)}** {self._CHIP_BONUS_EMOJI}",
-                    f"**Saldo:** **{current_chips}** {self._CHIP_EMOJI} · **{current_bonus}** {self._CHIP_BONUS_EMOJI}",
+                    f"**Saldo final:** **{current_chips}** {self._CHIP_EMOJI} · **{current_bonus}** {self._CHIP_BONUS_EMOJI}",
                 ]
             else:
                 result_lines = [
                     "## Resultado",
                     f"Você perdeu **{contribution}** {self._CHIP_LOSS_EMOJI}",
-                    f"**Saldo:** **{current_chips}** {self._CHIP_EMOJI} · **{current_bonus}** {self._CHIP_BONUS_EMOJI}",
+                    f"**Saldo final:** **{current_chips}** {self._CHIP_EMOJI} · **{current_bonus}** {self._CHIP_BONUS_EMOJI}",
                 ]
             match_history = self._truco_match_history_lines(game, guild, viewer_id=pid)
             return {"header": header, "meta": meta, "mesa": rounds, "cards": result_lines, "status": match_history}
 
         if game.status == "awaiting_raise_response" and self._truco_can_answer_raise(game, pid):
             raise_name = _TRUCO_RAISE_NAMES.get(game.pending_raise_to, "aumento")
-            status = f"{self._truco_member_name(guild, game.pending_raise_by or 0)} pediu **{raise_name}**\nAceite, aumente ou corra"
+            options = "Aceite, aumente ou corra." if self._truco_next_raise_level(game.pending_raise_to) else "Aceite ou corra."
+            status = f"{self._truco_member_name(guild, game.pending_raise_by or 0)} pediu **{raise_name}**. {options}"
         elif game.status == "awaiting_raise_response":
             status = "Aguardando o adversário responder ao aumento"
         elif pid == game.turn_id:
-            status = "Escolha uma carta para jogar"
+            status = "Sua vez. Escolha uma das suas cartas abaixo."
         else:
             status = f"Aguardando **{self._truco_member_name(guild, game.turn_id or 0)}** jogar"
 

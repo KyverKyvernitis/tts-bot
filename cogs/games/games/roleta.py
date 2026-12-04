@@ -213,6 +213,11 @@ class GincanaRoletaMixin:
             return " • ".join(parts)
 
 
+        def _game_result_amounts(self, paid_entry, net_result, balance):
+            return [f"**Entrada:** {self._format_game_entry_value(paid_entry)}",
+                    f"**Ganho ou perda na rodada:** {net_result}",
+                    f"**Saldo final:** {balance}"]
+
         def _current_game_chip_balances(self, guild_id: int, user_id: int) -> tuple[int, int]:
             normal = int(self.db.get_user_chips(guild_id, user_id, default=CHIPS_INITIAL) or 0)
             bonus = int(self._get_user_bonus_chips(guild_id, user_id) or 0)
@@ -494,14 +499,10 @@ class GincanaRoletaMixin:
             result_delta: int | None = None,
             bonus_result_delta: int = 0,
         ) -> discord.ui.LayoutView:
-            details: list[str] = []
             effective_result = int(gross_payout) - int(paid_entry) if result_delta is None else int(result_delta)
-            details.append(
-                f"**Resultado:** {self._format_game_result_breakdown(effective_result, bonus_result_delta)}"
-            )
+            details = self._game_result_amounts(paid_entry, self._format_game_result_breakdown(effective_result, bonus_result_delta), balance_text)
             if int(current_jackpot) > ROLETA_DYNAMIC_JACKPOT_BASE:
                 details.append(f"**Jackpot:** {self._chip_text(current_jackpot, kind='gain')}")
-            details.append(f"**Saldo atual:** {balance_text}")
             color = discord.Color.green() if success else (discord.Color.gold() if near else discord.Color(OFF_COLOR))
             return self._make_game_layout_view(
                 title,
@@ -602,12 +603,12 @@ class GincanaRoletaMixin:
                 return "Seus giros acabaram, mas como você é staff você ainda pode girar"
             giro_text = "giro" if available == 1 else "giros"
             verb = "Resta" if available == 1 else "Restam"
-            return f"{verb} {available} {giro_text} • Reset em {self._format_roleta_reset_time(float(state.get('reset_in', 0.0) or 0.0))}"
+            return f"{verb} {available} {giro_text} · Novos giros em {self._format_roleta_reset_time(float(state.get('reset_in', 0.0) or 0.0))}"
 
         def _roleta_spin_message_text(self, state: dict[str, float | int]) -> tuple[str, str]:
             total = max(ROLETA_SPIN_LIMIT, int(state.get("total", ROLETA_SPIN_LIMIT) or ROLETA_SPIN_LIMIT))
             wait_text = self._format_roleta_reset_time(float(state.get("reset_in", 0.0) or 0.0))
-            return "🎰 Sem giros por agora", f"Seus {total} giros acabaram\nReset em **{wait_text}**"
+            return "🎰 Sem giros por agora", f"Seus {total} giros acabaram\nVocê poderá girar de novo em **{wait_text}**."
 
         async def _reserve_roleta_spin_state(self, guild_id: int, user_id: int, *, is_staff: bool) -> tuple[bool, dict[str, float | int]]:
             state = await self._sync_roleta_spin_window(guild_id, user_id)
@@ -1358,12 +1359,12 @@ class GincanaRoletaMixin:
                 return "Seus giros de cartas acabaram, mas como você é staff você ainda pode girar"
             giro_text = "giro de cartas" if available == 1 else "giros de cartas"
             verb = "Resta" if available == 1 else "Restam"
-            return f"{verb} {available} {giro_text} • Reset em {self._format_roleta_reset_time(float(state.get('reset_in', 0.0) or 0.0))}"
+            return f"{verb} {available} {giro_text} · Novos giros em {self._format_roleta_reset_time(float(state.get('reset_in', 0.0) or 0.0))}"
 
         def _carta_spin_message_text(self, state: dict[str, float | int]) -> tuple[str, str]:
             total = max(CARTA_SPIN_LIMIT, int(state.get("total", CARTA_SPIN_LIMIT) or CARTA_SPIN_LIMIT))
             wait_text = self._format_roleta_reset_time(float(state.get("reset_in", 0.0) or 0.0))
-            return "🎴 Sem giros por agora", f"Seus {total} giros de cartas acabaram\nReset em **{wait_text}**"
+            return "🎴 Sem giros por agora", f"Seus {total} giros de cartas acabaram\nVocê poderá girar de novo em **{wait_text}**."
 
         async def _reserve_carta_spin_state(self, guild_id: int, user_id: int, *, is_staff: bool) -> tuple[bool, dict[str, float | int]]:
             state = await self._sync_carta_spin_window(guild_id, user_id)
@@ -1481,12 +1482,8 @@ class GincanaRoletaMixin:
             result_delta: int | None = None,
             bonus_result_delta: int = 0,
         ) -> discord.ui.LayoutView:
-            details: list[str] = []
             effective_result = int(gross_payout) - int(paid_entry) if result_delta is None else int(result_delta)
-            details.extend([
-                f"**Resultado:** {self._format_game_result_breakdown(effective_result, bonus_result_delta)}",
-                f"**Saldo atual:** {balance_text}",
-            ])
+            details = self._game_result_amounts(paid_entry, self._format_game_result_breakdown(effective_result, bonus_result_delta), balance_text)
             color = discord.Color.from_rgb(255, 201, 74) if premium else (discord.Color.green() if success else discord.Color(OFF_COLOR))
             return self._make_game_layout_view(
                 title,

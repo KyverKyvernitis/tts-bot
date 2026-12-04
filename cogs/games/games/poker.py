@@ -425,17 +425,21 @@ class GincanaPokerMixin:
         current_bet = max(game.round_bets.values(), default=0)
         own_bet = game.round_bets.get(member.id, 0)
         to_call = max(0, current_bet - own_bet)
-        turn_text = "É a sua vez" if game.turn_id == member.id else "Aguarde a jogada do adversário"
 
         if game.phase == "invite":
-            status_text = "Aceite o duelo para iniciar a rodada"
+            status_text = ("Você já aceitou. Falta a resposta do adversário." if game.accepted.get(member.id)
+                           else "Aceite o duelo para começar.")
         elif game.phase == "draw_select":
-            status_text = "Marque até 3 cartas e confirme a troca" if not confirmed else "Troca confirmada\nAguardando o adversário"
+            status_text = "Marque até 3 cartas e confirme. Para manter a mão, confirme sem marcar nenhuma." if not confirmed else "Sua escolha está confirmada. Falta a do adversário."
         elif game.phase in {"pre_draw_bet", "post_draw_bet"}:
-            if to_call > 0:
-                status_text = f"Você precisa pagar {self._chip_amount(to_call)}, aumentar ou desistir\n{turn_text}"
+            if game.turn_id != member.id:
+                status_text = "Agora é a vez do adversário."
+            elif game.stacks.get(member.id, 0) <= 0:
+                status_text = "Sua vez. Confira a mesa e escolha uma das ações disponíveis abaixo."
+            elif to_call > 0:
+                status_text = f"Sua vez. Pague {self._chip_amount(to_call)}, aumente a aposta ou desista."
             else:
-                status_text = f"Você pode dar check, apostar {self._chip_amount(_BET_SIZE)} ou desistir\n{turn_text}"
+                status_text = f"Sua vez. Passe (check), aposte {self._chip_amount(_BET_SIZE)} ou desista."
         else:
             status_text = "Rodada encerrada"
 
@@ -445,7 +449,7 @@ class GincanaPokerMixin:
             color=discord.Color.blurple(),
         )
         embed.add_field(name="Fase", value=phase_text, inline=True)
-        embed.add_field(name="Seu stack", value=self._poker_stack_text(game, member.id), inline=True)
+        embed.add_field(name="Suas fichas na mesa", value=self._poker_stack_text(game, member.id), inline=True)
         embed.add_field(name="Pote", value=f"{self._CHIP_EMOJI} **{game.pot}**", inline=True)
         if game.phase in {"pre_draw_bet", "post_draw_bet"}:
             embed.add_field(name="Sua aposta", value=f"{self._CHIP_LOSS_EMOJI} **{own_bet}**", inline=True)
@@ -469,7 +473,7 @@ class GincanaPokerMixin:
             inline=False,
         )
         embed.add_field(name="Pote final", value=f"{self._CHIP_EMOJI} **{game.pot}**", inline=True)
-        embed.add_field(name="Seu stack", value=self._poker_stack_text(game, player.id), inline=True)
+        embed.add_field(name="Suas fichas na mesa", value=self._poker_stack_text(game, player.id), inline=True)
         embed.add_field(name="Stack rival", value=self._poker_stack_text(game, opponent.id), inline=True)
         return embed
 
@@ -626,7 +630,7 @@ class GincanaPokerMixin:
                 await dm_message.edit(
                     embed=self._make_poker_status_embed(
                         "🃏 Rodada encerrada",
-                        f"{result}\nPote: {self._chip_amount(game.pot)}\nSeu stack: {self._chip_amount(game.stacks.get(player_id, 0))}",
+                        f"{result}\nPote: {self._chip_amount(game.pot)}\nSuas fichas na mesa: {self._chip_amount(game.stacks.get(player_id, 0))}",
                         ok=player_id == winner_id,
                     ),
                     view=None,
@@ -826,19 +830,20 @@ class GincanaPokerMixin:
             description = (
                 f"Duelo entre {host.mention} e {opponent.mention}\n"
                 f"Aceites: {host.display_name} {accepted_host} | {opponent.display_name} {accepted_opponent}\n\n"
-                "As DMs foram enviadas\nQuando os dois aceitarem, a rodada começa"
+                "O convite está nas mensagens privadas. A partida começa quando os dois aceitarem."
             )
         elif game.phase in {"pre_draw_bet", "post_draw_bet"}:
             current = guild.get_member(game.turn_id) if game.turn_id else None
             stage_name = "Apostas antes da troca" if game.phase == "pre_draw_bet" else "Apostas finais"
-            pending = current.mention if current else "Ninguém"
+            pending = current.mention if current else (f"<@{game.turn_id}>" if game.turn_id else "")
+            turn_line = f"{pending} joga agora pela mensagem privada." if pending else "A mesa está fechando as apostas."
             log_text = "\n".join(f"• {entry}" for entry in game.action_log[-5:]) or "Nenhuma ação ainda"
             description = (
                 f"{stage_name}\n"
                 f"Pote: {self._chip_amount(game.pot)}\n"
                 f"{host.display_name}: {self._CHIP_EMOJI} **{game.stacks.get(host.id, 0)}**\n"
                 f"{opponent.display_name}: {self._CHIP_EMOJI} **{game.stacks.get(opponent.id, 0)}**\n"
-                f"Vez de: {pending}\n\n"
+                f"{turn_line}\n\n"
                 f"Ações recentes:\n{log_text}"
             )
         elif game.phase == "draw_select":
@@ -1038,7 +1043,7 @@ class GincanaPokerMixin:
         if opponent is None:
             embed = self._make_poker_status_embed(
                 "🃏 Duelo inválido",
-                "Use a trigger como **poker @usuário** para iniciar uma partida interativa",
+                "Marque quem você quer desafiar para o duelo de poker.",
                 ok=False,
             )
             try:
@@ -1164,7 +1169,7 @@ class GincanaPokerMixin:
                 embed=self._make_poker_status_embed(
                     "🃏 Convite para o Poker",
                     (
-                        f"**Duelo:** {message.author.mention} × {opponent.mention}\nAs mãos privadas e o convite estão sendo enviados por DM"
+                        f"**Duelo:** {message.author.mention} × {opponent.mention}\nCada jogador recebe a própria mão e o convite por mensagem privada."
                         + (f"\n{host_note}" if host_note else "")
                         + (f"\n{opponent.mention}: {opp_note}" if opp_note else "")
                     ),

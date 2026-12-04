@@ -1305,14 +1305,14 @@ class GincanaSlotsMixin:
         giro_text = "giro da roleta2" if available == 1 else "giros da roleta2"
         verb = "Resta" if available == 1 else "Restam"
         reset = self._format_roleta_reset_time(float(state.get("reset_in", 0.0) or 0.0))
-        return f"{verb} {available} {giro_text} • Reset em {reset}"
+        return f"{verb} {available} {giro_text} · Novos giros em {reset}"
 
     def _roleta2_spin_message_text(self, state: dict[str, float | int]) -> tuple[str, str]:
         total = max(ROLETA2_SPIN_LIMIT, int(state.get("total", ROLETA2_SPIN_LIMIT) or ROLETA2_SPIN_LIMIT))
         wait_text = self._format_roleta_reset_time(float(state.get("reset_in", 0.0) or 0.0))
         return (
             "🎰 Sem giros por agora",
-            f"Seus {total} giros da roleta2 acabaram\nReset em **{wait_text}**",
+            f"Seus {total} giros da roleta2 acabaram\nVocê poderá girar de novo em **{wait_text}**.",
         )
 
     def _make_roleta2_spin_view(
@@ -1349,8 +1349,8 @@ class GincanaSlotsMixin:
             "🔁 Déjà vu...",
             summary=summary,
             details=[
-                f"**Resultado:** {self._format_game_result_breakdown(normal_delta, bonus_delta)}",
-                f"**Saldo atual:** {balance_text}",
+                f"**Resultado:** {self._format_game_result_breakdown(normal_delta, bonus_delta)} até aqui",
+                f"**Saldo projetado:** {balance_text}",
             ],
             board=board,
             footer_text=footer_text,
@@ -1374,8 +1374,8 @@ class GincanaSlotsMixin:
             f"{title_emoji} {title}",
             summary=summary,
             details=[
-                f"**Resultado:** {self._format_game_result_breakdown(normal_delta, bonus_delta)}",
-                f"**Saldo atual:** {balance_text}",
+                f"**Resultado parcial:** {self._format_game_result_breakdown(normal_delta, bonus_delta)}",
+                f"**Saldo projetado:** {balance_text}",
             ],
             board=board,
             footer_text=footer_text,
@@ -1499,6 +1499,7 @@ class GincanaSlotsMixin:
         footer_text: str,
         normal_delta: int,
         bonus_delta: int,
+        paid_entry: int = ROLETA2_COST,
         free_spins: int = 0,
     ) -> discord.ui.LayoutView:
         # success/premium continuam na assinatura para preservar compatibilidade
@@ -1518,10 +1519,9 @@ class GincanaSlotsMixin:
         return self._make_game_layout_view(
             f"{title_emoji or '🎰'} {title}",
             summary=summary,
-            details=[
-                f"**Resultado:** {self._format_roleta2_result_value(normal_delta, bonus_delta, free_spins)}",
-                f"**Saldo atual:** {balance_text}",
-            ],
+            details=self._game_result_amounts(
+                paid_entry, self._format_roleta2_result_value(normal_delta, bonus_delta, free_spins), balance_text
+            ),
             board=board,
             footer_text=footer_text,
             color=color,
@@ -2797,6 +2797,7 @@ class GincanaSlotsMixin:
                     is_staff=is_staff,
                 )
             result_view = self._make_roleta2_result_view(
+                paid_entry=paid_entry,
                 title=str(display_outcome.get("title") or "Roleta 2"),
                 title_emoji=str(display_outcome.get("title_emoji") or "🎰"),
                 color_theme=display_color_theme,

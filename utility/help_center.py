@@ -616,6 +616,12 @@ def _render_entry(
     title = _entry_display_title(entry, prefixes, games_context)
     blocks = [f"**Como usar**\n{usage}"]
 
+    if entry.category == "games" and entry.key in {"alvo", "corrida", "buckshot", "poker", "truco", "roleta", "roleta2", "carta"}:
+        if games_context.get("mode") == "triggers":
+            command = _plain_usage(entry, prefixes, {"mode": "commands"})
+            blocks.append(f"**Com prefixo**\n`{command}`")
+        if games_context.get("channel_mention"):
+            blocks.append(f"**Canal de jogos**\n{games_context['channel_mention']}")
     aliases = _aliases_line(entry, prefixes, games_context)
     if aliases:
         blocks.append(f"**Também funciona com**\n{aliases}")
