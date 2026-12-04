@@ -130,9 +130,9 @@ class _RaceLobbyView(discord.ui.LayoutView):
         self.session = session
         self.guild = guild
         self.view_token = str(self.session.setdefault("_view_token", f"race:{guild_id}:{random.getrandbits(32):08x}"))
-        self.join_button = discord.ui.Button(style=discord.ButtonStyle.success, label=f"Entrar por {CORRIDA_STAKE} fichas", emoji="🐎", custom_id=f"{self.view_token}:join")
+        self.join_button = discord.ui.Button(style=discord.ButtonStyle.success, label="Entrar", emoji="🐎", custom_id=f"{self.view_token}:join")
         self.join_button.callback = self._join_race
-        self.start_button = discord.ui.Button(style=discord.ButtonStyle.secondary, label="Dar a largada", emoji="🏁", custom_id=f"{self.view_token}:start")
+        self.start_button = discord.ui.Button(style=discord.ButtonStyle.secondary, label="Largar", emoji="🏁", custom_id=f"{self.view_token}:start")
         self.start_button.callback = self._start_race
         self._build_layout()
 
@@ -144,23 +144,15 @@ class _RaceLobbyView(discord.ui.LayoutView):
         self.join_button.disabled = is_closed or participant_count >= CORRIDA_MAX_PARTICIPANTS
         self.start_button.disabled = is_closed or participant_count < 2
 
-        lines = ["# 🐎 Corrida de cavalos"]
+        people = " · ".join(member.mention for member in participants) or "Aguardando"
+        lines = [
+            "## 🐎 Corrida de cavalos",
+            f"**Entrada** {self.cog._chip_amount(CORRIDA_STAKE)}",
+            f"**Corredores ({participant_count}/{CORRIDA_MAX_PARTICIPANTS})** {people}",
+        ]
         if self.cog._race_condition_is_wet(self.session):
-            lines.extend([
-                "🌧️ **Pista molhada.** Os cavalos têm mais chance de tropeçar.",
-                "",
-            ])
-        lines.extend([
-            f"**Entrada:** {self.cog._chip_amount(CORRIDA_STAKE)}",
-            f"**Participantes:** {participant_count}/{CORRIDA_MAX_PARTICIPANTS}",
-            "",
-            *self.cog._race_lobby_prize_lines(self.session),
-            "",
-            "### Corredores",
-            " · ".join(member.mention for member in participants) or "As vagas estão abertas.",
-            ("Falta um corredor para dar a largada." if participant_count < 2
-             else "Quem abriu a corrida ou a equipe do servidor pode dar a largada."),
-        ])
+            lines.append("-# 🌧️ Pista molhada · mais tropeços")
+        lines.extend(self.cog._race_lobby_prize_lines(self.session))
 
         row = discord.ui.ActionRow(self.join_button, self.start_button)
         container = discord.ui.Container(
@@ -1263,7 +1255,7 @@ class GincanaCorridaMixin:
             session["starting"] = False
             session["ended"] = True
             await self._release_race_registry(session)
-            await self._close_lobby_message(session, guild, title="🐎 Corrida cancelada", detail="Faltou um segundo corredor para a largada. A entrada foi devolvida.")
+            await self._close_lobby_message(session, guild, title="🐎 Corrida cancelada", detail="Faltou gente. Entrada devolvida.")
             self._race_sessions.pop(guild_id, None)
             return True
         if len(participants) < 2:

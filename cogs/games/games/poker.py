@@ -160,7 +160,7 @@ class PokerSelectionView(discord.ui.View):
             button.disabled = phase != "draw_select" or confirmed
         self.clear_button.disabled = phase != "draw_select" or confirmed or not selected
         self.confirm_button.disabled = phase != "draw_select" or confirmed
-        self.confirm_button.label = "Troca confirmada" if confirmed else "Confirmar troca"
+        self.confirm_button.label = "Confirmado" if confirmed else ("Trocar cartas" if selected else "Manter a mão")
 
         self.accept_button.disabled = phase != "invite" or accepted
         self.accept_button.label = "Duelo aceito" if accepted else "Aceitar duelo"
@@ -427,19 +427,11 @@ class GincanaPokerMixin:
         to_call = max(0, current_bet - own_bet)
 
         if game.phase == "invite":
-            status_text = ("Você já aceitou. Falta a resposta do adversário." if game.accepted.get(member.id)
-                           else "Aceite o duelo para começar.")
+            status_text = "Esperando o adversário." if game.accepted.get(member.id) else "Aceite o duelo."
         elif game.phase == "draw_select":
-            status_text = "Marque até 3 cartas e confirme. Para manter a mão, confirme sem marcar nenhuma." if not confirmed else "Sua escolha está confirmada. Falta a do adversário."
+            status_text = "Esperando o adversário." if confirmed else f"Troque até {_MAX_SWAP} cartas."
         elif game.phase in {"pre_draw_bet", "post_draw_bet"}:
-            if game.turn_id != member.id:
-                status_text = "Agora é a vez do adversário."
-            elif game.stacks.get(member.id, 0) <= 0:
-                status_text = "Sua vez. Confira a mesa e escolha uma das ações disponíveis abaixo."
-            elif to_call > 0:
-                status_text = f"Sua vez. Pague {self._chip_amount(to_call)}, aumente a aposta ou desista."
-            else:
-                status_text = f"Sua vez. Passe (check), aposte {self._chip_amount(_BET_SIZE)} ou desista."
+            status_text = "Sua vez." if game.turn_id == member.id else "Vez do adversário."
         else:
             status_text = "Rodada encerrada"
 
@@ -828,33 +820,32 @@ class GincanaPokerMixin:
             accepted_host = "✅" if game.accepted.get(game.host_id, False) else "⌛"
             accepted_opponent = "✅" if game.accepted.get(game.opponent_id, False) else "⌛"
             description = (
-                f"Duelo entre {host.mention} e {opponent.mention}\n"
-                f"Aceites: {host.display_name} {accepted_host} | {opponent.display_name} {accepted_opponent}\n\n"
-                "O convite está nas mensagens privadas. A partida começa quando os dois aceitarem."
+                f"{accepted_host} {host.mention} × {accepted_opponent} {opponent.mention}\n"
+                "Convite no privado."
             )
         elif game.phase in {"pre_draw_bet", "post_draw_bet"}:
             current = guild.get_member(game.turn_id) if game.turn_id else None
             stage_name = "Apostas antes da troca" if game.phase == "pre_draw_bet" else "Apostas finais"
             pending = current.mention if current else (f"<@{game.turn_id}>" if game.turn_id else "")
-            turn_line = f"{pending} joga agora pela mensagem privada." if pending else "A mesa está fechando as apostas."
-            log_text = "\n".join(f"• {entry}" for entry in game.action_log[-5:]) or "Nenhuma ação ainda"
+            turn_line = f"**Vez de** {pending}" if pending else "Fechando as apostas."
+            log_text = "\n".join(f"• {entry}" for entry in game.action_log[-3:])
             description = (
                 f"{stage_name}\n"
                 f"Pote: {self._chip_amount(game.pot)}\n"
                 f"{host.display_name}: {self._CHIP_EMOJI} **{game.stacks.get(host.id, 0)}**\n"
                 f"{opponent.display_name}: {self._CHIP_EMOJI} **{game.stacks.get(opponent.id, 0)}**\n"
-                f"{turn_line}\n\n"
-                f"Ações recentes:\n{log_text}"
+                f"{turn_line}"
             )
+            if log_text:
+                description += f"\n\n{log_text}"
         elif game.phase == "draw_select":
             host_status = "✅ pronto" if game.confirmed.get(game.host_id, False) else "⌛ escolhendo"
             opp_status = "✅ pronto" if game.confirmed.get(game.opponent_id, False) else "⌛ escolhendo"
             description = (
-                f"Troca de cartas em segredo\n"
+                "Troca de cartas\n"
                 f"Pote: {self._chip_amount(game.pot)}\n"
                 f"{host.display_name}: {host_status}\n"
-                f"{opponent.display_name}: {opp_status}\n\n"
-                "As mãos continuam privadas\nA quantidade trocada por cada jogador será mostrada no resultado final"
+                f"{opponent.display_name}: {opp_status}"
             )
         else:
             description = "Rodada encerrada"
@@ -1169,7 +1160,7 @@ class GincanaPokerMixin:
                 embed=self._make_poker_status_embed(
                     "🃏 Convite para o Poker",
                     (
-                        f"**Duelo:** {message.author.mention} × {opponent.mention}\nCada jogador recebe a própria mão e o convite por mensagem privada."
+                        f"{message.author.mention} × {opponent.mention}\nConvite no privado."
                         + (f"\n{host_note}" if host_note else "")
                         + (f"\n{opponent.mention}: {opp_note}" if opp_note else "")
                     ),

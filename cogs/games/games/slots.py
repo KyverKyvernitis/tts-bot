@@ -1301,18 +1301,17 @@ class GincanaSlotsMixin:
     def _roleta2_footer_text(self, *, state: dict[str, float | int], is_staff: bool) -> str:
         available = max(0, int(state.get("available", 0) or 0))
         if is_staff and available <= 0:
-            return "Seus giros da roleta2 acabaram, mas como você é staff ainda pode girar"
-        giro_text = "giro da roleta2" if available == 1 else "giros da roleta2"
+            return "Giros liberados pra staff"
+        giro_text = "giro" if available == 1 else "giros"
         verb = "Resta" if available == 1 else "Restam"
         reset = self._format_roleta_reset_time(float(state.get("reset_in", 0.0) or 0.0))
-        return f"{verb} {available} {giro_text} · Novos giros em {reset}"
+        return f"{verb} {available} {giro_text} · Mais em {reset}"
 
     def _roleta2_spin_message_text(self, state: dict[str, float | int]) -> tuple[str, str]:
-        total = max(ROLETA2_SPIN_LIMIT, int(state.get("total", ROLETA2_SPIN_LIMIT) or ROLETA2_SPIN_LIMIT))
         wait_text = self._format_roleta_reset_time(float(state.get("reset_in", 0.0) or 0.0))
         return (
-            "🎰 Sem giros por agora",
-            f"Seus {total} giros da roleta2 acabaram\nVocê poderá girar de novo em **{wait_text}**.",
+            "🎰 Sem giros",
+            f"Volta em **{wait_text}**.",
         )
 
     def _make_roleta2_spin_view(

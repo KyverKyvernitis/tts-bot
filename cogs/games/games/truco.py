@@ -625,19 +625,15 @@ class GincanaTrucoMixin:
         reward_bonus = self._truco_bonus_reward_value(game)
         bonus_label = "Bônus dourado" if self._truco_is_golden(game) else "Bônus do vencedor"
         lines = [
-            f"# {title}",
-            f"{self._truco_member_mention(guild, game.players_order[0])} desafiou {self._truco_member_mention(guild, game.players_order[1])}",
-            "",
-            f"**Entrada:** {self._chip_amount(TRUCO_ENTRY)} por jogador",
-            f"**Valendo:** {self._chip_amount(game.pot)}",
-            f"**{bonus_label}:** **+{reward_bonus}** {self._CHIP_BONUS_EMOJI}",
+            f"## {title}",
+            f"{self._truco_member_mention(guild, game.players_order[0])} × {self._truco_member_mention(guild, game.players_order[1])}",
+            f"**Entrada** {self._chip_amount(TRUCO_ENTRY)} · **Pote** {self._chip_amount(game.pot)}",
+            f"**{bonus_label}** **+{reward_bonus}** {self._CHIP_BONUS_EMOJI}",
+            "-# Cartas no privado.",
         ]
         marker = str(getattr(game, "race_effect_marker", "") or "").strip()
         if marker:
-            lines.extend(["", marker])
-        else:
-            lines.extend(["", "Vença duas vazas para ficar com o pote."])
-        lines.append(f"{self._truco_member_mention(guild, game.players_order[1])}, aceite o duelo para receber suas cartas no privado.")
+            lines.append(marker)
         return lines
 
     def _truco_status_lines(self, game: TrucoGame, *, title: str = "🃏 Truco") -> dict[str, list[str]]:
@@ -667,9 +663,7 @@ class GincanaTrucoMixin:
         if game.status == "awaiting_raise_response":
             responder = next((uid for uid in game.players_order if self._truco_can_answer_raise(game, uid)), None)
             if responder:
-                status.append(f"{self._truco_member_mention(guild, responder)} responde ao aumento no privado.")
-        elif game.turn_id and not game.finished:
-            status.append(f"{self._truco_member_mention(guild, game.turn_id)} escolhe a próxima carta no privado.")
+                status.append(f"**Aguardando** {self._truco_member_mention(guild, responder)}")
         return {"header": duel, "meta": meta, "mesa": mesa, "status": status}
 
     def _truco_hand_lines(self, game: TrucoGame, player_id: int, *, dm_ok: bool = True) -> dict[str, list[str]]:
@@ -725,12 +719,11 @@ class GincanaTrucoMixin:
 
         if game.status == "awaiting_raise_response" and self._truco_can_answer_raise(game, pid):
             raise_name = _TRUCO_RAISE_NAMES.get(game.pending_raise_to, "aumento")
-            options = "Aceite, aumente ou corra." if self._truco_next_raise_level(game.pending_raise_to) else "Aceite ou corra."
-            status = f"{self._truco_member_name(guild, game.pending_raise_by or 0)} pediu **{raise_name}**. {options}"
+            status = f"{self._truco_member_name(guild, game.pending_raise_by or 0)} pediu **{raise_name}**."
         elif game.status == "awaiting_raise_response":
-            status = "Aguardando o adversário responder ao aumento"
+            status = "Esperando a resposta."
         elif pid == game.turn_id:
-            status = "Sua vez. Escolha uma das suas cartas abaixo."
+            status = "Sua vez."
         else:
             status = f"Aguardando **{self._truco_member_name(guild, game.turn_id or 0)}** jogar"
 

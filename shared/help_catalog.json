@@ -806,7 +806,7 @@
       "key": "roleta",
       "category": "games",
       "group": "Jogos",
-      "description": "Gira a roleta. O resultado mostra a entrada, o ganho ou a perda e o saldo final.",
+      "description": "Gira a roleta. Três 7 dão jackpot.",
       "usage": "roleta",
       "search_terms": [
         "roulette"
@@ -816,7 +816,7 @@
       "key": "carta",
       "category": "games",
       "group": "Jogos",
-      "description": "Vira as cartas. A combinação da linha central decide o prêmio.",
+      "description": "Vale a combinação da linha do meio.",
       "usage": "carta",
       "search_terms": [
         "cartas"
@@ -829,7 +829,7 @@
       "key": "roleta2",
       "category": "games",
       "group": "Jogos",
-      "description": "Gira o caça-níquel de 3×3. O painel acompanha as combinações e os giros extras.",
+      "description": "Caça-níquel 3×3 com giros extras.",
       "usage": "roleta2",
       "search_terms": [
         "slots",
@@ -841,7 +841,7 @@
       "key": "buckshot",
       "category": "games",
       "group": "Jogos",
-      "description": "Abre as inscrições do Buckshot por até 30 segundos. Com dois ou mais jogadores, um é eliminado e os demais dividem a entrada dele.",
+      "description": "Abre o Buckshot. Mín. 2 jogadores.",
       "usage": "buckshot",
       "search_terms": [
         "buckshot roulette"
@@ -851,7 +851,7 @@
       "key": "alvo",
       "category": "games",
       "group": "Jogos",
-      "description": "Abre uma disputa de mira. Confira a condição da rodada e entre pelo botão.",
+      "description": "Abre uma disputa de mira.",
       "usage": "alvo",
       "search_terms": [
         "mira"
@@ -861,7 +861,7 @@
       "key": "corrida",
       "category": "games",
       "group": "Jogos",
-      "description": "Abre uma corrida para dois a seis jogadores. O painel mostra a pista e os prêmios.",
+      "description": "Corrida de cavalos para 2 a 6 jogadores.",
       "usage": "corrida",
       "search_terms": [
         "cavalos",
@@ -872,7 +872,7 @@
       "key": "poker",
       "category": "games",
       "group": "Jogos",
-      "description": "Desafia outro jogador para o poker. Vocês apostam e escolhem as cartas no privado.",
+      "description": "Desafia alguém para uma mão de poker no privado.",
       "usage": "poker @usuário",
       "search_terms": [
         "pôquer"
@@ -882,7 +882,7 @@
       "key": "truco",
       "category": "games",
       "group": "Jogos",
-      "description": "Convida outro jogador para o truco. A mesa fica no canal e cada um recebe suas cartas no privado.",
+      "description": "Desafia alguém para o truco. Cartas no privado.",
       "usage": "truco @usuário",
       "search_terms": [
         "truco 1v1"

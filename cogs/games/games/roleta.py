@@ -215,7 +215,7 @@ class GincanaRoletaMixin:
 
         def _game_result_amounts(self, paid_entry, net_result, balance):
             return [f"**Entrada:** {self._format_game_entry_value(paid_entry)}",
-                    f"**Ganho ou perda na rodada:** {net_result}",
+                    f"**Resultado:** {net_result}",
                     f"**Saldo final:** {balance}"]
 
         def _current_game_chip_balances(self, guild_id: int, user_id: int) -> tuple[int, int]:
@@ -600,15 +600,14 @@ class GincanaRoletaMixin:
         def _roleta_footer_text(self, *, state: dict[str, float | int], is_staff: bool) -> str:
             available = int(state.get("available", 0) or 0)
             if available <= 0 and is_staff:
-                return "Seus giros acabaram, mas como você é staff você ainda pode girar"
+                return "Giros liberados pra staff"
             giro_text = "giro" if available == 1 else "giros"
             verb = "Resta" if available == 1 else "Restam"
-            return f"{verb} {available} {giro_text} · Novos giros em {self._format_roleta_reset_time(float(state.get('reset_in', 0.0) or 0.0))}"
+            return f"{verb} {available} {giro_text} · Mais em {self._format_roleta_reset_time(float(state.get('reset_in', 0.0) or 0.0))}"
 
         def _roleta_spin_message_text(self, state: dict[str, float | int]) -> tuple[str, str]:
-            total = max(ROLETA_SPIN_LIMIT, int(state.get("total", ROLETA_SPIN_LIMIT) or ROLETA_SPIN_LIMIT))
             wait_text = self._format_roleta_reset_time(float(state.get("reset_in", 0.0) or 0.0))
-            return "🎰 Sem giros por agora", f"Seus {total} giros acabaram\nVocê poderá girar de novo em **{wait_text}**."
+            return "🎰 Sem giros", f"Volta em **{wait_text}**."
 
         async def _reserve_roleta_spin_state(self, guild_id: int, user_id: int, *, is_staff: bool) -> tuple[bool, dict[str, float | int]]:
             state = await self._sync_roleta_spin_window(guild_id, user_id)
@@ -1354,17 +1353,11 @@ class GincanaRoletaMixin:
             return True, await self._sync_carta_spin_window(guild_id, user_id)
 
         def _carta_footer_text(self, *, state: dict[str, float | int], is_staff: bool) -> str:
-            available = int(state.get("available", 0) or 0)
-            if available <= 0 and is_staff:
-                return "Seus giros de cartas acabaram, mas como você é staff você ainda pode girar"
-            giro_text = "giro de cartas" if available == 1 else "giros de cartas"
-            verb = "Resta" if available == 1 else "Restam"
-            return f"{verb} {available} {giro_text} · Novos giros em {self._format_roleta_reset_time(float(state.get('reset_in', 0.0) or 0.0))}"
+            return self._roleta_footer_text(state=state, is_staff=is_staff)
 
         def _carta_spin_message_text(self, state: dict[str, float | int]) -> tuple[str, str]:
-            total = max(CARTA_SPIN_LIMIT, int(state.get("total", CARTA_SPIN_LIMIT) or CARTA_SPIN_LIMIT))
             wait_text = self._format_roleta_reset_time(float(state.get("reset_in", 0.0) or 0.0))
-            return "🎴 Sem giros por agora", f"Seus {total} giros de cartas acabaram\nVocê poderá girar de novo em **{wait_text}**."
+            return "🎴 Sem giros", f"Volta em **{wait_text}**."
 
         async def _reserve_carta_spin_state(self, guild_id: int, user_id: int, *, is_staff: bool) -> tuple[bool, dict[str, float | int]]:
             state = await self._sync_carta_spin_window(guild_id, user_id)

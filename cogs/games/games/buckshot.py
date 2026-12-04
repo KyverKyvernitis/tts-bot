@@ -16,6 +16,10 @@ from ..services.buckshot_wallet import apply_step, awards, paid_entries, split_e
 log = logging.getLogger(__name__)
 LOBBY_SECONDS = 30
 NO_MENTIONS = discord.AllowedMentions.none()
+RED_REVOLVER = "<:armavermelha:1578513777492492308>"
+SPINNING_REVOLVER = "<a:r_gun01:1484661880323838002>"
+GOLD_UZI = "<a:uzi:1487936659692458054>"
+GOLD_GUN = "<:gold:1487936417790431433>"
 
 
 @dataclass
@@ -61,14 +65,28 @@ class _Round:
     def color(self):
         return discord.Color.gold() if self.golden else discord.Color.blurple()
 
+    @property
+    def icon(self):
+        return GOLD_UZI if self.golden else RED_REVOLVER
+
+    @property
+    def shot_icon(self):
+        return GOLD_UZI if self.golden else SPINNING_REVOLVER
+
 
 class _Lobby(discord.ui.LayoutView):
     def __init__(self, cog, game):
         super().__init__(timeout=None)
         self.game = game
         self.cog = cog
-        self.join = discord.ui.Button(style=discord.ButtonStyle.success, custom_id=f"buckshot:{game.round_id}:join")
-        self.start = discord.ui.Button(style=discord.ButtonStyle.secondary, custom_id=f"buckshot:{game.round_id}:start")
+        self.join = discord.ui.Button(
+            label="Entrar", style=discord.ButtonStyle.success, custom_id=f"buckshot:{game.round_id}:join",
+            emoji=discord.PartialEmoji.from_str(GOLD_GUN if game.golden else cog._CHIP_EMOJI),
+        )
+        self.start = discord.ui.Button(
+            label="Atirar", style=discord.ButtonStyle.secondary, custom_id=f"buckshot:{game.round_id}:start",
+            emoji=discord.PartialEmoji.from_str(cog._EFFECT_EMOJI if game.golden else RED_REVOLVER),
+        )
         self.join.callback = self.join_round
         self.start.callback = self.start_round
         self.render()
@@ -77,22 +95,32 @@ class _Lobby(discord.ui.LayoutView):
         game = self.game
         self.clear_items()
         count = len(game.players)
-        self.join.label = f"Entrar por {game.stake} fichas"
-        self.start.label = "Contagem iniciada" if game.phase == "countdown" else "Começar"
         self.start.disabled = count < 2 or game.phase != "open"
         people = " · ".join(f"<@{uid}>" for uid in sorted(game.players)[:16])
         if count > 16:
             people += f" e mais {count - 16}"
-        if game.phase == "countdown":
-            hint = "A contagem começou. Ainda dá para entrar até o sorteio."
-        elif count < 2:
-            hint = "Falta uma pessoa para a rodada valer. Se ninguém entrar, a entrada volta."
-        else:
-            hint = "Quem abriu a rodada ou a equipe do servidor já pode começar."
-        lines = [f"## {game.title}", f"Entrada de **{game.stake} fichas** por pessoa · Pote de **{count * game.stake}**",
-                 f"Sorteio <t:{math.ceil(game.closes_at)}:R>", f"**Na rodada ({count})**\n{people}", hint]
+        clock = "Mín. 2 · Fecha" if count < 2 else "Disparo"
+        lines = [
+            f"## {game.icon} {game.title}",
+            f"**Entrada** {self.cog._chip_amount(game.stake)} · **Pote** {self.cog._chip_amount(count * game.stake)}",
+            f"**Na rodada ({count})** {people}",
+            f"-# {clock} <t:{math.ceil(game.closes_at)}:R>",
+        ]
         self.add_item(discord.ui.Container(discord.ui.TextDisplay("\n".join(lines)),
                                            discord.ui.ActionRow(self.join, self.start), accent_color=game.color))
+
+    async def publish(self, send):
+        try:
+            return await send(view=self, allowed_mentions=NO_MENTIONS)
+        except discord.HTTPException as error:
+            invalid_emoji = error.code == 10014 or (
+                error.status == 400 and error.code == 50035 and "emoji" in error.text.casefold()
+            )
+            if not invalid_emoji or not self.join.emoji.id:
+                raise
+            self.join.emoji = "🎟️"
+            self.start.emoji = "🌠" if self.game.golden else "💥"
+            return await send(view=self, allowed_mentions=NO_MENTIONS)
 
     async def join_round(self, interaction):
         await self.cog._buckshot_click(interaction, self.game, start=False)
@@ -135,14 +163,14 @@ class GincanaBuckshotMixin:
             return True
         active = self._buckshot_sessions.get(guild.id)
         if active:
-            text = "Já tem um Buckshot em andamento neste servidor."
+            text = "Já tem um Buckshot aberto."
             if active.panel_id and active.channel_id == message.channel.id and self._admitting(active):
                 text += f" [Entrar na rodada](https://discord.com/channels/{guild.id}/{active.channel_id}/{active.panel_id})"
             await message.channel.send(text, allowed_mentions=NO_MENTIONS)
             return True
         remaining = self._buckshot_last_used.get(guild.id, 0) + 6 - time.time()
         if remaining > 0:
-            await message.channel.send(f"O próximo Buckshot abre em **{math.ceil(remaining)} s**.")
+            await message.channel.send(f"Outro Buckshot em **{math.ceil(remaining)} s**.")
             return True
         game = _Round(guild.id, message.id, message.author.id, message.channel.id, channel=message.channel)
         self._buckshot_sessions[guild.id] = game
@@ -154,7 +182,7 @@ class GincanaBuckshotMixin:
             if existing:
                 self._forget_buckshot(game)
                 self._restore_round(existing)
-                await message.channel.send("Estou fechando o Buckshot anterior. As fichas estão sendo conferidas.")
+                await message.channel.send("Fechando a rodada anterior…")
                 return True
             if await self.db.coll.find_one({"type": "user", "guild_id": guild.id, "user_id": game.owner_id,
                                             "buckshot_receipt.round_id": game.round_id,
@@ -172,14 +200,14 @@ class GincanaBuckshotMixin:
             if not entry["paid"]:
                 await collection.delete_one(game.identity)
                 journal_attempted = False
-                await message.channel.send(entry["note"] or "Faltaram fichas para abrir a rodada.")
+                await message.channel.send(entry["note"] or f"{self._CHIP_LOSS_EMOJI} Faltam fichas.")
                 return True
             game.players.add(game.owner_id)
             game.closes_at = time.time() + LOBBY_SECONDS
             game.phase = "open"
             game.view = _Lobby(self, game)
             async with game.lock:
-                game.message = await message.channel.send(view=game.view, allowed_mentions=NO_MENTIONS)
+                game.message = await game.view.publish(message.channel.send)
                 game.panel_id = game.message.id
                 delivered_deadline = time.time() + LOBBY_SECONDS
                 update_clock = delivered_deadline - game.closes_at >= 1
@@ -188,8 +216,7 @@ class GincanaBuckshotMixin:
                 self._arm_buckshot_timer(game)
             if update_clock:
                 await self._refresh_buckshot_panel(game)
-            reaction = "<a:uzi:1487936659692458054>" if game.golden else "<a:r_gun01:1484661880323838002>"
-            await self._react_with_emoji(message, reaction, keep=True)
+            await self._react_with_emoji(message, game.shot_icon, keep=True)
         except DuplicateKeyError:
             self._begin_buckshot_finish(game, "opening")
             log.warning("Buckshot %s: conflito ao abrir a rodada", game.round_id, exc_info=True)
@@ -198,7 +225,7 @@ class GincanaBuckshotMixin:
             if journal_attempted:
                 self._begin_buckshot_finish(game, "opening")
             else:
-                await message.channel.send("Não consegui abrir o Buckshot. Tente de novo em instantes.")
+                await message.channel.send("O Buckshot não abriu. Tenta de novo.")
         finally:
             game.opening = None
             if not game.timer and not game.finish:
@@ -221,29 +248,29 @@ class GincanaBuckshotMixin:
         try:
             uid = interaction.user.id
             if getattr(interaction.guild, "id", None) != game.guild_id or not self._admitting(game):
-                reply = "As inscrições desta rodada já fecharam."
+                reply = "As inscrições fecharam."
             elif interaction.user.bot:
-                reply = "Só jogadores podem entrar nesta rodada."
+                reply = "Bots ficam de fora."
             elif start:
                 async with game.lock:
                     if not self._admitting(game):
-                        reply = "As inscrições desta rodada já fecharam."
+                        reply = "As inscrições fecharam."
                     elif uid != game.owner_id and not self._is_staff_member(interaction.user):
-                        reply = "Só quem abriu a rodada ou a equipe do servidor pode começar."
+                        reply = "Só quem abriu ou a staff pode atirar."
                     elif game.phase == "countdown":
                         reply = "A contagem já começou."
                     elif len(game.players) < 2:
-                        reply = "Falta mais uma pessoa para começar."
+                        reply = "Precisa de 2 jogadores."
                     else:
                         game.phase = "countdown"
                         game.closes_at = min(game.closes_at, time.time() + 3)
                         self._arm_buckshot_timer(game)
-                        reply = "Contagem iniciada. As entradas fecham no sorteio."
+                        reply = f"{game.shot_icon} Disparo <t:{math.ceil(game.closes_at)}:R>."
             else:
                 reply = await self._join_buckshot(interaction, game)
         except Exception:
             log.exception("Buckshot %s: falha ao processar o botão", game.round_id)
-            reply = "Não consegui confirmar a ação. Você pode tocar de novo para conferir sua vaga."
+            reply = "Não deu pra confirmar. Tenta de novo."
         try:
             await interaction.followup.send(reply, ephemeral=True, allowed_mentions=NO_MENTIONS)
         except discord.HTTPException:
@@ -255,34 +282,37 @@ class GincanaBuckshotMixin:
             if self._admitting(game) and game.message:
                 game.view.render()
                 try:
-                    await game.message.edit(view=game.view, allowed_mentions=NO_MENTIONS)
+                    await game.view.publish(game.message.edit)
                 except discord.HTTPException:
                     pass
 
     async def _join_buckshot(self, interaction, game):
         uid = interaction.user.id
         if uid in game.players:
-            return "Sua vaga já está confirmada."
+            return "Você já entrou."
         if self._needs_negative_confirmation(game.guild_id, uid, game.stake):
             if not await self._confirm_negative_ephemeral(interaction, game.guild_id, uid, game.stake):
                 return "Entrada cancelada."
         async with game.lock:
             if not self._admitting(game):
-                return "As inscrições fecharam enquanto você confirmava. Sua entrada não foi cobrada."
+                return "As inscrições fecharam. Sem cobrança."
             if uid in game.players:
-                return "Sua vaga já está confirmada."
+                return "Você já entrou."
             entry = await self._entry(game, uid)
             if not entry["paid"]:
-                return entry["note"] or "Faltaram fichas para entrar nesta rodada."
+                return entry["note"] or f"{self._CHIP_LOSS_EMOJI} Faltam fichas."
             game.players.add(uid)
             game.interactions[uid] = interaction
             spend = entry["spend"]
             parts = []
-            for amount, kind in ((spend["chips"], "comuns"), (spend["bonus"] - spend["temporary_bonus"], "de bônus"),
-                                 (spend["temporary_bonus"], "de bônus temporário")):
-                if amount:
-                    parts.append(f"{amount} {kind}")
-            return "Vaga confirmada. Fichas usadas na entrada: " + " e ".join(parts) + "."
+            temporary = spend["temporary_bonus"]
+            if spend["chips"]:
+                parts.append(f"**−{spend['chips']}** {self._CHIP_LOSS_EMOJI}")
+            if spend["bonus"] > temporary:
+                parts.append(f"**−{spend['bonus'] - temporary}** {self._CHIP_BONUS_EMOJI}")
+            if temporary:
+                parts.append(f"**−{temporary}** {self._CHIP_BONUS_EMOJI} temp.")
+            return "Você entrou! " + " · ".join(parts)
 
     def _begin_buckshot_finish(self, game, reason):
         if self._buckshot_sessions.get(game.guild_id) is not game or game.finish:
@@ -301,7 +331,7 @@ class GincanaBuckshotMixin:
                     if doc is None:
                         self._forget_buckshot(game)
                         if reason == "opening" and game.channel:
-                            await game.channel.send("O Buckshot não abriu. Você pode tentar de novo.")
+                            await game.channel.send("O Buckshot não abriu. Tenta de novo.")
                         return
                     if doc["phase"] == "open":
                         entries = await paid_entries(self.db, game)
@@ -348,13 +378,15 @@ class GincanaBuckshotMixin:
         payouts = {} if cancelled else awards({uid: pair[0] for uid, pair in costs.items()}, eliminated, golden)
         unlocked = []
         notices = {}
+        refunds = []
         for uid, (spent, difference) in costs.items():
             async def settle(wallet):
                 if cancelled:
-                    await wallet._refund_entry_spend(gid, uid, spent, reason="Devolução do buckshot")
-                    return {}
+                    refunded = await wallet._refund_entry_spend(gid, uid, spent, reason="Devolução do buckshot")
+                    return {"refunded": refunded}
+                refunded = 0
                 if reduced:
-                    await wallet._refund_entry_spend(gid, uid, difference, reason="Ajuste do Buckshot dourado")
+                    refunded = await wallet._refund_entry_spend(gid, uid, difference, reason="Ajuste do Buckshot dourado")
                 won = uid != eliminated
                 normal, bonus = payouts.get(uid, (0, 0))
                 if normal:
@@ -378,33 +410,50 @@ class GincanaBuckshotMixin:
                         notes.append(wallet._race_effect_message(gid, uid, "joker" if mode == "joker" else "as", detail))
                 notes.extend(await wallet._apply_new_race_result(gid, uid, won=won, entry_spend=spent,
                                                                    payout=normal + bonus, valid=True))
-                return {"first": await wallet._unlock_achievement(gid, uid, "first_game"), "notes": notes}
+                return {"first": await wallet._unlock_achievement(gid, uid, "first_game"),
+                        "notes": notes, "refunded": refunded}
             result = await apply_step(self, game, uid, "settled", settle)
+            if cancelled or reduced:
+                expected = spent if cancelled else difference
+                amount = expected["chips"] + expected["bonus"]
+                refunds.append((result.get("refunded", amount), amount))
             if result.get("first"):
                 unlocked.append(uid)
             if result.get("notes"):
                 notices[uid] = result["notes"]
+        expired_bonus = any(actual < amount for actual, amount in refunds)
         if cancelled:
-            reason = {"deadline": "Faltou mais uma pessoa para o sorteio.",
-                      "opening": "O painel não chegou a abrir.", "restart": "O bot reiniciou antes do sorteio."}
-            report = [f"{game.title} cancelado", reason.get(doc.get("reason"), "As inscrições foram interrompidas.")]
-            if entries:
-                report.append("As entradas foram devolvidas. Bônus temporários mantêm a validade original.")
+            reason = {"deadline": "Faltou gente.", "opening": "O painel não abriu.", "restart": "O bot reiniciou."}
+            report = [f"{game.icon} {game.title} cancelado", reason.get(doc.get("reason"), "Rodada interrompida.")]
+            if any(actual > 0 for actual, _ in refunds):
+                refund_text = "Fichas devolvidas." if expired_bonus else "Entrada devolvida."
+                report.append(f"{self._CHIP_GAIN_EMOJI} {refund_text}")
         else:
             game.golden = bool(golden)
-            report = [f"Resultado do {game.title}", f"**Eliminado:** <@{eliminated}>"]
-            totals = [sum(payouts[uid]) - (costs[uid][0]["chips"] + costs[uid][0]["bonus"]) for uid in payouts]
-            prize = str(min(totals)) if min(totals) == max(totals) else f"{min(totals)} a {max(totals)}"
-            report.append(f"Cada sobrevivente recuperou a entrada e ganhou **{prize} fichas** entre comuns e bônus.")
+            normal_gains = [normal - costs[uid][0]["chips"] for uid, (normal, _) in payouts.items()]
+            bonus_gains = [bonus - costs[uid][0]["bonus"] for uid, (_, bonus) in payouts.items()]
+            prizes = []
+            for gains, emoji in ((normal_gains, self._CHIP_GAIN_EMOJI), (bonus_gains, self._CHIP_BONUS_EMOJI)):
+                low, high = min(gains), max(gains)
+                if high > 0:
+                    shown = f"+{low}" if low == high else f"{low:+d} a +{high}"
+                    prizes.append(f"**{shown}** {emoji}")
+            report = [f"{game.shot_icon} {game.title}", f"**Eliminado** <@{eliminated}>",
+                      "**Por sobrevivente** " + " · ".join(prizes) + " · entrada de volta"]
             if reduced:
-                report.append("O efeito dourado venceu. A entrada caiu de 30 para 25 e a diferença foi devolvida com a validade original.")
+                adjustment = f"-# Dourado encerrou · Entrada {self._chip_amount(game.stake)}"
+                if not expired_bonus:
+                    adjustment += f" · {self._chip_amount(30 - game.stake)} de volta"
+                report.append(adjustment)
             if not doc.get("voice_checked") and not game.recovered:
                 await self.db.buckshot_rounds.update_one(game.identity, {"$set": {"voice_checked": True}})
                 if await self._buckshot_voice(game, eliminated):
                     await self.db.buckshot_rounds.update_one(game.identity, {"$set": {"voice_done": True}})
                     doc["voice_done"] = True
             if doc.get("voice_done"):
-                report.append("O jogador eliminado saiu da call.")
+                report[1] += " · saiu da call"
+        if expired_bonus:
+            report.append(f"-# {self._CHIP_BONUS_EMOJI} Bônus temporário expirou.")
         return report, unlocked, notices
 
     async def _buckshot_voice(self, game, uid):
@@ -434,7 +483,9 @@ class GincanaBuckshotMixin:
             if getattr(getattr(channel, "guild", None), "id", game.guild_id) != game.guild_id:
                 return False
             game.channel = channel
-            view = self._make_v2_notice(report[0], report[1:], accent_color=game.color)
+            view = discord.ui.LayoutView(timeout=None)
+            body = "\n".join([f"## {report[0]}", *report[1:]])
+            view.add_item(discord.ui.Container(discord.ui.TextDisplay(body), accent_color=game.color))
             async with game.edit_lock:
                 message = game.message or (channel.get_partial_message(game.panel_id) if game.panel_id else None)
                 if message:

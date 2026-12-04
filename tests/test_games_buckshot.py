@@ -11,8 +11,8 @@ from pymongo.errors import DuplicateKeyError
 from cogs.games import GamesCog
 from cogs.games.games.alvo import _TargetJoinView
 from cogs.games.games.corrida import _RaceLobbyView
-from cogs.games.games.poker import PokerGame
-from cogs.games.games.truco import TrucoGame, TrucoChallengeView
+from cogs.games.games.poker import PokerGame, PokerSelectionView
+from cogs.games.games.truco import TrucoGame, TrucoChallengeView, TrucoHandView
 from cogs.games.services.buckshot_wallet import awards, paid_entries, split_entry
 from db import SettingsDB
 
@@ -177,8 +177,11 @@ class BuckshotTests(IsolatedAsyncioTestCase):
             await self.finish(game)
         self.assertEqual((self.db.get_user_chips(44, 2), self.db.get_user_bonus_chips(44, 2)), (125, 10))
         report = str(self.channel.posts[-1].view.to_components())
-        self.assertIn("Resultado do Buckshot", report)
+        self.assertIn("<a:r_gun01:1484661880323838002> Buckshot", report)
         self.assertIn("<@1>", report)
+        self.assertIn("**+25** <:emoji_64:1485043651292827788>", report)
+        self.assertIn("**+10** <:laranja:1487076933819830443>", report)
+        self.assertIn("entrada de volta", report)
         self.assertNotIn("saiu da call", report)
         self.assertEqual(self.db.get_user_game_stats(44, 2)["games_played"], 1)
 
@@ -193,7 +196,7 @@ class BuckshotTests(IsolatedAsyncioTestCase):
         task = asyncio.create_task(game.view.join_round(clicked))
         await asyncio.wait_for(wait.wait(), 1)
         clicked.response.defer.assert_awaited_once_with(ephemeral=True, thinking=True)
-        self.assertIn("Vaga confirmada", clicked.followup.send.await_args.args[0])
+        self.assertEqual(clicked.followup.send.await_args.args[0], "Você entrou! **−25** <:emoji_65:1485043671077228786>")
         release.set()
         await task
 
@@ -216,7 +219,7 @@ class BuckshotTests(IsolatedAsyncioTestCase):
         release.set()
         await join
         self.assertEqual(self.db.get_user_chips(44, 3), 0)
-        self.assertIn("não foi cobrada", clicked.followup.send.await_args.args[0])
+        self.assertIn("Sem cobrança", clicked.followup.send.await_args.args[0])
 
     async def test_uncertain_settlement_resumed_after_restart_once(self):
         game = await self.open()
@@ -267,12 +270,17 @@ class BuckshotTests(IsolatedAsyncioTestCase):
             await self.finish(game)
         self.assertEqual(self.db.get_user_chips(44, 1), 75)
         self.assertEqual((self.db.get_user_chips(44, 2), self.db.get_user_bonus_chips(44, 2)), (125, 10))
-        self.assertIn("caiu de 30 para 25", str(game.message.view.to_components()))
+        result = str(game.message.view.to_components())
+        self.assertIn("Dourado encerrou · Entrada **25", result)
+        self.assertIn("**5 <:emoji_63:1485041721573249135>** de volta", result)
 
     async def test_valid_changefate_and_joker(self):
         self.seed(1, chips=100, race_key="sortudo", race_skill_changefate_golden_until=time.time()+100)
         self.seed(2, chips=100, race_key="coringa", race_skill_joker_until=time.time()+100)
         game = await self.open()
+        self.assertIn("<a:uzi:1487936659692458054> Buckshot dourado", str(game.view.to_components()))
+        self.assertEqual(game.view.join.emoji.id, 1487936417790431433)
+        self.assertEqual(game.view.start.emoji.id, 1487936913431072780)
         await game.view.join_round(self.interact(2))
         with patch("cogs.games.games.buckshot.random.choice", return_value=2):
             await self.finish(game)
@@ -288,7 +296,7 @@ class BuckshotTests(IsolatedAsyncioTestCase):
         await asyncio.wait_for(asyncio.shield(game.finish), 1)
         self.assertEqual(self.db.get_user_chips(44, 1), 100)
         self.assertEqual(self.db.buckshot_rounds.documents, [])
-        self.assertIn("devolvidas", str(self.channel.posts[-1].view.to_components()))
+        self.assertIn("Entrada devolvida", str(self.channel.posts[-1].view.to_components()))
 
     async def test_prefix_and_automatic_deadline_and_replayed_message(self):
         message = self.message()
@@ -301,6 +309,10 @@ class BuckshotTests(IsolatedAsyncioTestCase):
         await asyncio.wait_for(asyncio.shield(game.timer), 1)
         await asyncio.wait_for(asyncio.shield(game.finish), 1)
         self.assertEqual(self.db.get_user_chips(44, 1), 100)
+        result = str(game.message.view.to_components())
+        self.assertIn("<:armavermelha:1578513777492492308> Buckshot cancelado", result)
+        self.assertIn("Faltou gente", result)
+        self.assertNotIn("temporário", result)
         self.cog._buckshot_last_used.clear()
         await GamesCog.buckshot_command.callback(self.cog, ctx)
         self.assertFalse(self.cog._buckshot_sessions)
@@ -332,14 +344,15 @@ class BuckshotTests(IsolatedAsyncioTestCase):
 
     async def test_other_game_panels_and_private_turns(self):
         stake_info = {"locked_participants": {1, 2}}
-        target = str(_TargetJoinView(self.cog, 44, stake_info, self.guild).to_components())
-        self.assertEqual(target.count("Pote atual"), 1)
-        self.assertIn("Começar", target)
+        alvo = _TargetJoinView(self.cog, 44, stake_info, self.guild)
+        self.assertEqual(str(alvo.to_components()).count("**Pote**"), 1)
+        self.assertEqual((alvo.join_button.emoji.name, alvo.start_button.emoji.name), ("🎯", "🏁"))
         race = str(_RaceLobbyView(self.cog, 44, stake_info, self.guild).to_components())
-        self.assertIn("Dar a largada", race)
+        self.assertIn("Largar", race)
+        self.assertIn("Corredores (2/6)", race)
         for builder in (self.cog._make_carta_result_view, self.cog._make_roleta_result_view):
-            rendered = str(builder("Fim", "Resultado", "Grade", balance_text="91", paid_entry=0, success=True).to_components())
-            for word in ("Jogada grátis", "Ganho ou perda", "Saldo final", "91"):
+            rendered = str(builder("Fim", "", "Grade", balance_text="91", paid_entry=0, success=True).to_components())
+            for word in ("Jogada grátis", "**Resultado:**", "Saldo final", "91"):
                 self.assertIn(word, rendered)
         slots = self.cog._make_roleta2_result_view(title="Fim", title_emoji="", color_theme=None, summary="", board="Grade",
                                                    balance_text="90", success=False, premium=False, footer_text="",
@@ -347,11 +360,21 @@ class BuckshotTests(IsolatedAsyncioTestCase):
         self.assertIn("Saldo final", str(slots.to_components()))
         poker = PokerGame(44, 10, 1, 2, hands={1: [], 2: []}, phase="pre_draw_bet", turn_id=1)
         hand = self.cog._make_poker_dm_embed(self.members[2], poker, set(), False)
-        self.assertIn("vez do adversário", str(hand.to_dict()))
+        self.assertIn("Vez do adversário", str(hand.to_dict()))
+        poker.phase = "draw_select"
+        buttons = PokerSelectionView(self.cog, poker, 1)
+        self.assertEqual(buttons.confirm_button.label, "Manter a mão")
+        poker.selected[1] = {0}
+        buttons.refresh_buttons()
+        self.assertEqual(buttons.confirm_button.label, "Trocar cartas")
         truco = TrucoGame("test", 44, 10, 1, [1,2], [(1,), (2,)], status="awaiting_raise_response",
                           pending_raise_by=1, pending_raise_to=12)
         self.assertIn("no privado", str(TrucoChallengeView(self.cog, truco).to_components()))
-        self.assertIn("Aceite ou corra", str(self.cog._truco_hand_lines(truco, 2)))
+        self.assertIn("pediu **doze**", str(self.cog._truco_hand_lines(truco, 2)))
+        truco_hand = str(TrucoHandView(self.cog, truco, 2).to_components())
+        self.assertIn("'label': 'Aceitar'", truco_hand)
+        self.assertIn("'label': 'Correr'", truco_hand)
+        self.assertNotIn("'label': 'Pedir", truco_hand)
 
 
     async def test_return_and_round_reward_keep_types_and_remainders(self):
@@ -416,6 +439,66 @@ class BuckshotTests(IsolatedAsyncioTestCase):
         self.db.coll.fail_after = lambda d: d["user_id"] == 2 and "entry" in d["buckshot_receipt"]
         clicked = self.interact(2)
         await game.view.join_round(clicked)
-        self.assertIn("Vaga confirmada", clicked.followup.send.await_args.args[0])
+        self.assertIn("Você entrou!", clicked.followup.send.await_args.args[0])
         self.assertEqual(self.db.get_user_chips(44, 2), 75)
         self.assertEqual(game.players, {1, 2})
+
+    async def test_lobby_and_mixed_entry_use_custom_emojis(self):
+        self.seed(1, chips=100, bonus_chips=12)
+        self.seed(2, chips=100, bonus_chips=3, race_skill_coinflip_temp_bonus=7,
+                  race_skill_coinflip_temp_expires_at=time.time()+100)
+        game = await self.open()
+        panel = str(game.view.to_components())
+        self.assertIn("<:armavermelha:1578513777492492308> Buckshot", panel)
+        self.assertIn("**Entrada** **25 <:emoji_63:1485041721573249135>**", panel)
+        self.assertIn("Mín. 2", panel)
+        self.assertEqual((game.view.join.label, game.view.start.label), ("Entrar", "Atirar"))
+        self.assertEqual((game.view.join.emoji.id, game.view.start.emoji.id), (1485041721573249135, 1578513777492492308))
+        clicked = self.interact(2)
+        await game.view.join_round(clicked)
+        self.assertEqual(
+            clicked.followup.send.await_args.args[0],
+            "Você entrou! **−15** <:emoji_65:1485043671077228786> · **−3** <:laranja:1487076933819830443>"
+            " · **−7** <:laranja:1487076933819830443> temp.",
+        )
+        await game.view.join_round(self.interact(3))
+        with patch("cogs.games.games.buckshot.random.choice", return_value=1):
+            await self.finish(game)
+        result = str(game.message.view.to_components())
+        self.assertIn("**+6 a +7** <:emoji_64:1485043651292827788>", result)
+        self.assertIn("**+18 a +19** <:laranja:1487076933819830443>", result)
+
+    async def test_unknown_button_emoji_uses_fallback_and_keeps_entry(self):
+        send = self.channel.send
+        sent_emojis = []
+
+        async def reject_custom_buttons(**kwargs):
+            view = kwargs["view"]
+            sent_emojis.append(view.join.emoji.id)
+            if view.join.emoji.id:
+                raise discord.HTTPException(
+                    SimpleNamespace(status=400, reason="Bad Request"),
+                    {"code": 50035, "message": "Invalid emoji in component"},
+                )
+            return await send(**kwargs)
+
+        with patch.object(self.channel, "send", reject_custom_buttons):
+            game = await self.open()
+        self.assertEqual(sent_emojis, [1485041721573249135, None])
+        self.assertEqual(game.view.start.emoji.name, "💥")
+        await game.view.join_round(self.interact(2))
+        self.assertEqual(set(await paid_entries(self.db, game)), {1, 2})
+        self.assertEqual(self.db.get_user_chips(44, 1), 75)
+
+    async def test_cancel_shows_expired_bonus_only_when_refund_lost_it(self):
+        expiry = time.time()+100
+        self.seed(1, chips=100, race_skill_coinflip_temp_bonus=25,
+                  race_skill_coinflip_temp_expires_at=expiry)
+        game = await self.open()
+        with patch("cogs.games.services.base.time.time", return_value=expiry+1):
+            await self.finish(game)
+        result = str(game.message.view.to_components())
+        self.assertIn("Bônus temporário expirou", result)
+        self.assertNotIn("devolvida", result)
+        self.assertEqual(self.db.get_user_chips(44, 1), 100)
+        self.assertEqual(self.db.get_user_bonus_chips(44, 1), 0)

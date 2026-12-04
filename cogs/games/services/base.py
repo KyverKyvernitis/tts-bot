@@ -3782,7 +3782,8 @@ class GincanaBase:
         entry_spend: dict | None,
         *,
         reason: str,
-    ) -> None:
+    ) -> int:
+        """Return the amount actually refunded, including any still-valid temporary bonus."""
         raw = dict(entry_spend or {})
         spend = self._normalize_entry_spend(raw)
         temporary = min(spend["bonus"], spend["temporary_bonus"])
@@ -3802,12 +3803,13 @@ class GincanaBase:
                 reason=reason,
             )
         if temporary > 0:
-            await self._restore_coinflip_temporary_amount(
+            temporary = await self._restore_coinflip_temporary_amount(
                 guild_id,
                 user_id,
                 temporary,
                 expires_at=float(raw.get("_temporary_bonus_expires_at", 0.0) or 0.0),
             )
+        return spend["chips"] + persistent_bonus + temporary
 
     def _split_refund_by_entry(self, entry_spend: dict[str, int], amount: int) -> dict[str, int]:
         spend = self._normalize_entry_spend(entry_spend)

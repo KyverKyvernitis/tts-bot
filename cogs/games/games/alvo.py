@@ -69,33 +69,33 @@ class GincanaAlvoMixin:
                 return {
                     "key": "small",
                     "name": "Alvo pequeno",
-                    "description": "Centro mais raro, mas cada bullseye rende bônus extra",
+                    "description": "Centro mais difícil · bônus por bullseye",
                     "bullseye_bonus": 4,
                 }
             if roll < 0.16:
                 return {
                     "key": "unstable",
                     "name": "Alvo instável",
-                    "description": "O alvo balança mais e aumenta a chance de erro",
+                    "description": "Mais chance de errar",
                 }
             if roll < 0.24:
                 return {
                     "key": "generous",
                     "name": "Alvo generoso",
-                    "description": "Fica mais fácil acertar os anéis internos",
+                    "description": "Anéis internos mais fáceis",
                 }
             if roll < 0.32:
                 return {
                     "key": "windy",
                     "name": "Vento forte",
-                    "description": "Rajadas atrapalham a precisão, mas o prêmio sobe",
+                    "description": "Menos precisão · pote maior",
                     "pot_bonus": 6,
                 }
             if roll < 0.40:
                 return {
                     "key": "golden",
                     "name": "Alvo dourado",
-                    "description": "Bullseyes valem mais e a rodada fica brilhando",
+                    "description": "Bullseyes valem mais",
                     "pot_bonus": 8,
                     "bullseye_bonus": 6,
                 }
@@ -571,53 +571,38 @@ class _TargetJoinView(discord.ui.LayoutView):
         self.guild_id = guild_id
         self.session = session
         self.guild = guild
-        self.join_button = discord.ui.Button(style=discord.ButtonStyle.success, label="🎯 Entrar (0)")
+        self.join_button = discord.ui.Button(style=discord.ButtonStyle.success, label="Entrar", emoji="🎯")
         self.join_button.callback = self._join_round
-        self.start_button = discord.ui.Button(style=discord.ButtonStyle.secondary, label="🏁 Iniciar")
+        self.start_button = discord.ui.Button(style=discord.ButtonStyle.secondary, label="Começar", emoji="🏁")
         self.start_button.callback = self._start_round
         self._build_layout()
 
     def _build_layout(self):
         self.clear_items()
         participants = self.cog._get_target_participants(self.guild, self.session)
-        modifier = self.session.get("modifier") or {"name": "Alvo padrão", "description": "Rodada normal"}
+        modifier = self.session.get("modifier") or {}
         pot_total = len(self.session.get("locked_participants", set())) * ALVO_STAKE
         bonus_total = int(self.session.get("bonus_chips") or 0) + int(modifier.get("pot_bonus", 0) or 0)
         countdown = int(self.session.get("start_countdown") or 0)
-        self.start_button.label = f"Começa em {countdown} s" if countdown else "Começar"
+        self.start_button.label = f"{countdown} s" if countdown else "Começar"
         self.start_button.disabled = countdown > 0 or len(participants) < 2
-        self.join_button.label = f"Entrar por {ALVO_STAKE} fichas"
 
-        header = [
-            "# 🎯 Tiro ao alvo",
-            f"**Entrada:** {self.cog._chip_amount(ALVO_STAKE)}",
-            f"**Pote atual:** {self.cog._chip_amount(pot_total)}" + (f" • Bônus: {self.cog._bonus_chip_amount(bonus_total)}" if bonus_total > 0 else ""),
-            "As inscrições fecham após 30 s sem interação.",
+        pot = self.cog._chip_amount(pot_total)
+        if bonus_total:
+            pot += f" + {self.cog._bonus_chip_amount(bonus_total)}"
+        people = " · ".join(m.mention for m in participants) or "Aguardando"
+        lines = [
+            "## 🎯 Tiro ao alvo",
+            f"**Entrada** {self.cog._chip_amount(ALVO_STAKE)} · **Pote** {pot}",
+            f"**Na rodada ({len(participants)})** {people}",
         ]
-        info = [f"**Condição da rodada:** {modifier.get('name', 'Alvo padrão')}"]
-        desc = str(modifier.get('description') or '').strip()
-        if desc:
-            info.append(desc)
-        plist = [f"### Participantes ({len(participants)})"]
-        if participants:
-            plist.extend(f"• {m.mention}" for m in participants)
-        else:
-            plist.append("• Ninguém entrou ainda")
-        if countdown:
-            foot = ["A contagem começou. Ainda dá para entrar."]
-        elif len(participants) < 2:
-            foot = ["Falta uma pessoa para começar. Se ninguém entrar, a entrada volta."]
-        else:
-            foot = ["Quem abriu a rodada ou a equipe do servidor já pode começar."]
+        if modifier.get("key", "normal") != "normal":
+            lines.append("-# " + " · ".join(filter(None, (modifier.get("name"), modifier.get("description")))))
+        if not countdown and len(participants) < 2:
+            lines.append("-# Mín. 2")
         row = discord.ui.ActionRow(self.join_button, self.start_button)
         self.add_item(discord.ui.Container(
-            discord.ui.TextDisplay("\n".join(header)),
-            discord.ui.Separator(),
-            discord.ui.TextDisplay("\n".join(info)),
-            discord.ui.Separator(),
-            discord.ui.TextDisplay("\n".join(plist)),
-            discord.ui.Separator(),
-            discord.ui.TextDisplay("\n".join(foot)),
+            discord.ui.TextDisplay("\n".join(lines)),
             row,
             accent_color=discord.Color.blurple(),
         ))
@@ -876,7 +861,7 @@ class GincanaAlvoMixin(GincanaAlvoMixin):
             await self._refund_target_entry(guild.id, session, only_id)
             if lobby_message is not None:
                 try:
-                    await lobby_message.edit(view=_TargetLobbyClosedView(session, guild, '🎯 Rodada cancelada', 'Faltou mais uma pessoa para a disputa. A entrada foi devolvida.'))
+                    await lobby_message.edit(view=_TargetLobbyClosedView(session, guild, '🎯 Rodada cancelada', 'Faltou gente. Entrada devolvida.'))
                 except Exception: pass
             self._target_sessions.pop(guild_id, None)
             return True
