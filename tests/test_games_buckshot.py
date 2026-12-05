@@ -17,7 +17,7 @@ from cogs.games.games.alvo import _TargetJoinView
 from cogs.games.games.corrida import _RaceLobbyView
 from cogs.games.games.poker import PokerGame, PokerSelectionView
 from cogs.games.games.truco import TrucoGame, TrucoChallengeView, TrucoHandView
-from cogs.games.services.audio import _BuckshotLobbySound
+from cogs.games.services.audio import BUCKSHOT_SHOT_VARIANTS, _BuckshotLobbySound
 from cogs.games.services.buckshot_wallet import awards, paid_entries, split_entry
 from db import SettingsDB
 
@@ -502,6 +502,43 @@ class BuckshotTests(IsolatedAsyncioTestCase):
         vc.stop.assert_not_called()
         vc.move_to.assert_not_called()
 
+    async def test_shot_can_play_the_original_or_any_opus_variant(self):
+        channel = SimpleNamespace(id=10)
+        voice, _ = self.lobby_voice(channel)
+        self.guild.voice_client = voice
+        original = self.cog._buckshot_sfx_path()
+        sounds = [original, *(self.cog._sfx_path(name) for name in BUCKSHOT_SHOT_VARIANTS)]
+
+        with patch("discord.FFmpegPCMAudio") as decoder:
+            for sound in sounds:
+                with patch("cogs.games.services.audio.choice", return_value=sound) as pick:
+                    self.assertTrue(await self.cog._play_buckshot_sfx(self.guild, channel))
+                    pick.assert_called_once_with(sounds)
+                if sound == original:
+                    self.assertIs(voice.source, decoder.return_value)
+                else:
+                    self.assertTrue(voice.source.is_opus())
+                    self.assertTrue(voice.source.read())
+                    self.assertNotIsInstance(voice.source, _BuckshotLobbySound)
+
+        decoder.assert_called_once_with(str(original))
+        voice.disconnect.assert_not_awaited()
+
+    async def test_shot_keeps_the_new_voice_connection_after_playback(self):
+        channel = SimpleNamespace(id=10)
+        voice, _ = self.lobby_voice(channel)
+        channel.connect = AsyncMock(return_value=voice)
+        original = self.cog._buckshot_sfx_path()
+        variant = self.cog._sfx_path("buckshot-disparo-distante-4.ogg")
+        with patch("discord.FFmpegPCMAudio"):
+            for sound in (original, variant):
+                with patch("cogs.games.services.audio.choice", return_value=sound):
+                    self.assertTrue(await self.cog._play_buckshot_sfx(self.guild, channel))
+                self.assertFalse(voice.is_playing())
+        await asyncio.sleep(2.05)
+        voice.disconnect.assert_not_awaited()
+        self.assertEqual(channel.connect.await_count, 2)
+
     async def test_opening_spin_then_reload_for_later_hosts_in_the_same_call(self):
         channel = SimpleNamespace(id=10)
         voice, tts = self.lobby_voice(channel)
@@ -601,7 +638,8 @@ class BuckshotTests(IsolatedAsyncioTestCase):
         self.guild.voice_client = voice
         voice.source = _BuckshotLobbySound(self.cog._sfx_path("buckshot-reload.ogg"))
         voice.is_playing.return_value = True
-        with patch("discord.FFmpegPCMAudio") as shot:
+        with (patch("discord.FFmpegPCMAudio") as shot,
+              patch("cogs.games.services.audio.choice", return_value=self.cog._buckshot_sfx_path())):
             self.assertFalse(await self.cog._play_buckshot_sfx(self.guild, SimpleNamespace(id=11)))
             voice.stop.assert_not_called()
             self.assertTrue(await self.cog._play_buckshot_sfx(self.guild, channel))

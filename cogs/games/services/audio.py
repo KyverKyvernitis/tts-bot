@@ -1,9 +1,9 @@
 import asyncio
 import logging
-import random
 import time
 from dataclasses import dataclass
 from pathlib import Path
+from random import choice
 
 import discord
 from discord.oggparse import OggStream
@@ -28,9 +28,16 @@ from ..constants import (
 
 
 log = logging.getLogger(__name__)
+BUCKSHOT_SHOT_VARIANTS = (
+    "buckshot-disparo-distante-20.ogg",
+    "buckshot-disparo-distante-4.ogg",
+    "buckshot-disparo-espingarda-3.ogg",
+    "buckshot-disparo-espingarda-4.ogg",
+    "buckshot-disparo-sniper.ogg",
+)
 
 
-class _BuckshotLobbySound(discord.AudioSource):
+class _OpusSound(discord.AudioSource):
     def __init__(self, path: Path):
         with path.open("rb") as stream:
             packets = list(OggStream(stream).iter_packets())
@@ -47,6 +54,10 @@ class _BuckshotLobbySound(discord.AudioSource):
 
     def is_opus(self) -> bool:
         return True
+
+
+class _BuckshotLobbySound(_OpusSound):
+    """Som de abertura ou recarga que pode ceder ao disparo."""
 
 
 @dataclass
@@ -71,7 +82,15 @@ class GincanaAudioMixin:
             return self._sfx_path("machine_gun.mp3")
         def _roleta_sfx_path(self) -> Path:
             return self._sfx_path("roleta777.mp3")
-        async def _play_sfx_file(self, guild: discord.Guild, voice_channel: discord.VoiceChannel, sfx_path: Path, *, only_if_idle: bool = False) -> bool:
+        async def _play_sfx_file(
+            self,
+            guild: discord.Guild,
+            voice_channel: discord.VoiceChannel,
+            sfx_path: Path,
+            *,
+            only_if_idle: bool = False,
+            keep_connected: bool = False,
+        ) -> bool:
             if not sfx_path.exists():
                 return False
 
@@ -104,13 +123,13 @@ class GincanaAudioMixin:
                 except Exception:
                     pass
 
-                source = discord.FFmpegPCMAudio(str(sfx_path))
+                source = _OpusSound(sfx_path) if sfx_path.suffix == ".ogg" else discord.FFmpegPCMAudio(str(sfx_path))
                 voice_client.play(source)
                 return True
             except Exception:
                 return False
             finally:
-                if connected_here and voice_client is not None:
+                if connected_here and voice_client is not None and not keep_connected:
                     async def _delayed_disconnect(vc: discord.VoiceClient):
                         await asyncio.sleep(2.0)
                         try:
@@ -165,11 +184,18 @@ class GincanaAudioMixin:
                 log.debug("Buckshot %s: som de abertura indisponível", game.round_id, exc_info=True)
 
         async def _play_buckshot_sfx(self, guild: discord.Guild, voice_channel: discord.VoiceChannel) -> bool:
+            sounds = [self._buckshot_sfx_path()]
+            sounds.extend(self._sfx_path(name) for name in BUCKSHOT_SHOT_VARIANTS)
+            available = [path for path in sounds if path.is_file()]
+            if not available:
+                return False
             voice = guild.voice_client
             if (voice is not None and voice.channel == voice_channel
                 and isinstance(getattr(voice, "source", None), _BuckshotLobbySound)):
                 voice.stop()
-            return await self._play_sfx_file(guild, voice_channel, self._buckshot_sfx_path(), only_if_idle=True)
+            return await self._play_sfx_file(
+                guild, voice_channel, choice(available), only_if_idle=True, keep_connected=True,
+            )
         async def _play_pinto_sfx(self, guild: discord.Guild, voice_channel: discord.VoiceChannel) -> bool:
             return await self._play_sfx_file(guild, voice_channel, self._pinto_sfx_path())
         async def _play_disconnect_trigger_sfx(self, guild: discord.Guild, voice_channel: discord.VoiceChannel, *, target_count: int = 1) -> bool:
