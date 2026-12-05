@@ -825,6 +825,14 @@
       ]
     },
     {
+      "key": "atirar",
+      "category": "games",
+      "group": "Jogos",
+      "description": "Dispara direto no Buckshot.",
+      "usage": "atirar",
+      "detail_note": "Quem abriu ou a staff pode atirar com 2 jogadores na rodada."
+    },
+    {
       "key": "alvo",
       "category": "games",
       "group": "Jogos",

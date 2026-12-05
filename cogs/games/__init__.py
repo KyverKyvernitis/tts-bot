@@ -28,7 +28,7 @@ from .constants import (
 _CALL_COMMAND_NAME = str(TRIGGER_WORD or "pinto").strip().casefold()
 if not re.fullmatch(r"[a-z0-9_-]{1,32}", _CALL_COMMAND_NAME) or _CALL_COMMAND_NAME in {
     "ficha", "fichas", "perfil", "saldo", "daily", "recarga", "economia", "rank", "poker", "truco", "roubar",
-    "pay", "race", "habilidades", "roleta", "corrida", "alvo", "buckshot", "mendigar",
+    "pay", "race", "habilidades", "roleta", "corrida", "alvo", "buckshot", "atirar", "mendigar",
     "focus", "pica", "rola", "dj", "coinflip", "0to1", "reborn", "re", "changefate",
     "forcerob", "joker",
 }:
@@ -1614,6 +1614,10 @@ class GamesCog(dcommands.Cog, GamesCore):
             trigger_hint="buckshot",
             failure_title="🔫 Buckshot",
         )
+
+    @dcommands.command(name="atirar")
+    async def atirar_command(self, ctx: dcommands.Context):
+        await self._shoot_buckshot(ctx.message)
 
     @dcommands.command(name="poker")
     async def poker_command(self, ctx: dcommands.Context, opponent: discord.Member | None = None):

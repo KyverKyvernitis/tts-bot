@@ -119,6 +119,8 @@ class BuckshotTests(IsolatedAsyncioTestCase):
         self.members = {i: user(i) for i in (1, 2, 3)}
         self.guild = SimpleNamespace(id=44, get_member=self.members.get, fetch_member=AsyncMock(side_effect=missing()),
                                      voice_client=None, me=SimpleNamespace(voice=None))
+        for member in self.members.values():
+            member.guild = self.guild
         self.channel.guild = self.guild
         self.bot = SimpleNamespace(get_guild=lambda _: self.guild, get_channel=lambda _: self.channel, is_ready=lambda: True)
         self.cogs = []
@@ -737,31 +739,22 @@ class BuckshotTests(IsolatedAsyncioTestCase):
         self.assertEqual(set(await paid_entries(self.db, game)), {1, 2})
         self.assertEqual(self.db.get_user_chips(44, 1), 75)
 
-    async def test_button_falls_back_to_target_emoji_without_changing_join_button(self):
-        game = await self.open()
-        await game.view.join_round(self.interact(2))
         seen = []
         edit = game.message.edit
 
-        async def reject_custom_target(**kwargs):
+        async def record_fallback(**kwargs):
             view = kwargs["view"]
             if hasattr(view, "start"):
-                seen.append((view.start.emoji.id, view.start.emoji.name, view.join.emoji.id))
-                if view.start.emoji.id == 1578513340802670733:
-                    raise discord.HTTPException(
-                        SimpleNamespace(status=400, reason="Bad Request"),
-                        {"code": 50035, "message": "Invalid emoji in component"},
-                    )
+                seen.append(view.start.emoji.name)
             return await edit(**kwargs)
 
-        game.message.edit = reject_custom_target
+        game.message.edit = record_fallback
         with (patch("cogs.games.games.buckshot.BUTTON_FRAME_SECONDS", 0.04),
               patch("cogs.games.games.buckshot.SHOT_ANIMATION_SECONDS", 0.04)):
             await game.view.start_round(self.interact(1))
             await asyncio.wait_for(asyncio.shield(game.timer), 1)
             await asyncio.wait_for(asyncio.shield(game.finish), 1)
-        self.assertEqual(seen[0], (1578513340802670733, "alvovermelho", 1485041721573249135))
-        self.assertEqual(seen[1:], [(None, "🎯", 1485041721573249135)] * 3)
+        self.assertEqual(seen, ["💥"] * 3)
 
     @patch("config.GAMES_RACES_ENABLED", True)
     async def test_cancel_shows_expired_bonus_only_when_refund_lost_it(self):
@@ -794,6 +787,9 @@ class BuckshotTests(IsolatedAsyncioTestCase):
             await game.view.start_round(clicked)
             button_task = game.timer
             self.cog._begin_buckshot_finish(game, "deadline")
+            shortcut = self.message(mid=101)
+            shortcut.content = "atirar"
+            await self.cog._handle_gincana_message(shortcut)
             late = self.interact(1)
             await game.view.start_round(late)
             self.assertIs(game.timer, button_task)
@@ -813,7 +809,7 @@ class BuckshotTests(IsolatedAsyncioTestCase):
             join_button, fire_button = card["components"][1]["components"]
             self.assertFalse(join_button["disabled"])
             self.assertEqual((fire_button["label"], fire_button["style"]), ("Escolhendo alvo" + "." * dots, 4))
-            self.assertEqual(int(fire_button["emoji"]["id"]), 1578513340802670733)
+            self.assertEqual(int(fire_button["emoji"]["id"]), 1578513777492492308)
             self.assertEqual(mentions["parse"], [])
             self.assertEqual((record["phase"], record["fired_by"]), ("arming", 3))
         for _, card, record, mentions in frames[3:]:
@@ -833,6 +829,112 @@ class BuckshotTests(IsolatedAsyncioTestCase):
         self.assertEqual(self.db.get_user_chips(44, 2), 125)
         self.assertEqual(self.db.get_user_bonus_chips(44, 2), 10)
         self.assertEqual(self.db.get_user_game_stats(44, 2)["buckshot_survivals"], 1)
+
+    async def test_atirar_goes_straight_to_shot_with_sound_and_result(self):
+        game = await self.open()
+        await game.view.join_round(self.interact(2))
+        call = SimpleNamespace(id=11)
+        self.members[2].voice = SimpleNamespace(channel=call)
+        self.members[2].move_to = AsyncMock()
+        shortcut = self.message(mid=101)
+        shortcut.content = "Atirar"
+        played, settle_now = asyncio.Event(), asyncio.Event()
+        frames = []
+        edit = game.message.edit
+        settle = self.cog._settle_buckshot
+
+        async def record(**kwargs):
+            frames.append(kwargs["view"].to_components()[0])
+            return await edit(**kwargs)
+
+        async def sound(guild, channel):
+            self.assertEqual((guild, channel), (self.guild, call))
+            self.assertIn("💥<:armavermelha:1578513777492492308> <@1> disparou!", frames[-1]["components"][0]["content"])
+            played.set()
+            return True
+
+        async def delayed_settlement(*args):
+            await settle_now.wait()
+            return await settle(*args)
+
+        self.cog._play_buckshot_sfx = AsyncMock(side_effect=sound)
+        self.cog._settle_buckshot = delayed_settlement
+        game.message.edit = record
+        with (patch("cogs.games.games.buckshot.SHOT_ANIMATION_SECONDS", 0.6),
+              patch("cogs.games.games.buckshot.random.choice", return_value=2) as draw):
+            try:
+                await self.cog._handle_gincana_message(shortcut)
+                await asyncio.wait_for(played.wait(), 1)
+                active_finish = game.finish
+                await self.cog._handle_gincana_message(shortcut)
+                self.assertIs(game.finish, active_finish)
+                await game.view.join_round(self.interact(3))
+            finally:
+                settle_now.set()
+            await asyncio.wait_for(asyncio.shield(game.finish), 2)
+
+        draw.assert_called_once_with([1, 2])
+        self.cog._play_buckshot_sfx.assert_awaited_once_with(self.guild, call)
+        self.members[2].move_to.assert_awaited_once_with(None, reason="Buckshot")
+        self.assertEqual([frame["accent_color"] for frame in frames], [0xED4245, 0x992D22])
+        self.assertIn("**Eliminado** <@2>", frames[1]["components"][0]["content"])
+        self.assertEqual(game.button_dots, 0)
+        self.assertEqual(len(self.channel.posts), 1)
+        self.assertEqual(self.db.get_user_chips(44, 1), 125)
+        self.assertEqual(self.db.get_user_chips(44, 3), 100)
+
+    async def test_atirar_stays_silent_without_a_round_or_permission(self):
+        shortcut = self.message(mid=101)
+        shortcut.content = "atirar"
+        ctx = SimpleNamespace(message=shortcut, reply=AsyncMock())
+        await self.cog._handle_gincana_message(shortcut)
+        await GamesCog.atirar_command.callback(self.cog, ctx)
+        self.assertEqual(self.channel.posts, [])
+
+        game = await self.open()
+        await self.cog._handle_gincana_message(shortcut)
+        self.assertIsNone(game.finish)
+        await game.view.join_round(self.interact(2))
+        shortcut.author = self.members[2]
+        await self.cog._handle_gincana_message(shortcut)
+        await GamesCog.atirar_command.callback(self.cog, ctx)
+        self.assertIsNone(game.finish)
+
+        shortcut.author = self.members[1]
+        other_channel = Channel()
+        other_channel.id = 11
+        other_channel.guild = self.guild
+        shortcut.channel = other_channel
+        await self.cog._handle_gincana_message(shortcut)
+        await GamesCog.atirar_command.callback(self.cog, ctx)
+        self.assertEqual(other_channel.posts, [])
+        self.assertIsNone(game.finish)
+
+        shortcut.channel = self.channel
+        game.closes_at = time.time() - 1
+        await self.cog._handle_gincana_message(shortcut)
+        self.assertIsNone(game.finish)
+        self.assertEqual(len(self.channel.posts), 1)
+        ctx.reply.assert_not_awaited()
+
+    async def test_atirar_prefix_allows_staff_in_commands_mode(self):
+        game = await self.open()
+        await game.view.join_round(self.interact(2))
+        self.members[3].guild_permissions = SimpleNamespace(kick_members=True)
+        shortcut = self.message(uid=3, mid=101)
+        shortcut.content = "atirar"
+        with (patch.object(self.cog, "_gincana_input_mode", return_value="commands"),
+              patch("cogs.games.games.buckshot.SHOT_ANIMATION_SECONDS", 0.08),
+              patch("cogs.games.games.buckshot.random.choice", return_value=2)):
+            await self.cog._handle_gincana_message(shortcut)
+            self.assertIsNone(game.finish)
+            shortcut.content = "_atirar"
+            with patch.object(game.message, "edit", wraps=game.message.edit) as edit:
+                await GamesCog.atirar_command.callback(self.cog, SimpleNamespace(message=shortcut))
+                await asyncio.wait_for(asyncio.shield(game.finish), 1)
+            self.assertEqual(edit.await_count, 2)
+        first = edit.await_args_list[0].kwargs["view"].to_components()[0]["components"][0]["content"]
+        self.assertIn("<@3> disparou!", first)
 
     async def test_deadline_closes_before_late_manual_click(self):
         game = await self.open()

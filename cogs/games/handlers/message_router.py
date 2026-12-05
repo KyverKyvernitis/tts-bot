@@ -209,6 +209,10 @@ class GincanaMessageRouterMixin:
         if await self._safe_route_call("_handle_buckshot_trigger", message):
             return
 
+        if self._matches_exact_trigger(message.content, "atirar"):
+            await self._safe_route_call("_shoot_buckshot", message)
+            return
+
         if await self._safe_route_call("_handle_target_trigger", message):
             return
 

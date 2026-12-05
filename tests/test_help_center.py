@@ -271,6 +271,7 @@ def test_text_prefix_can_match_the_first_letter_of_an_area_or_command():
 def test_full_games_list_uses_correct_prefix_for_each_command(mode, ficha):
     body = _copy(_view(initial_category="games", games_context={"mode": mode, "channel_mention": "<#42>"}))
     assert f"`{ficha}`" in body
+    assert ("`!atirar`" if mode == "commands" else "`atirar`") in body
     assert "`!coinflip`" not in body and "`!re`" not in body
     assert "Skills de raça" not in body
     assert "`!perfil`" in body and "`!saldo`" in body

@@ -21,7 +21,6 @@ SHOT_COLOR = discord.Color(0xED4245)
 RESULT_COLOR = discord.Color(0x992D22)
 NO_MENTIONS = discord.AllowedMentions.none()
 RED_REVOLVER = "<:armavermelha:1578513777492492308>"
-RED_TARGET = "<:alvovermelho:1578513340802670733>"
 SPINNING_REVOLVER = "<a:r_gun01:1484661880323838002>"
 GOLD_UZI = "<a:uzi:1487936659692458054>"
 GOLD_GUN = "<:gold:1487936417790431433>"
@@ -106,11 +105,9 @@ class _Lobby(discord.ui.LayoutView):
             label="Entrar", style=discord.ButtonStyle.success, custom_id=f"buckshot:{game.round_id}:join",
             emoji=discord.PartialEmoji.from_str(GOLD_GUN if game.golden else cog._CHIP_EMOJI),
         )
-        self._fire_emoji = discord.PartialEmoji.from_str(cog._EFFECT_EMOJI if game.golden else RED_REVOLVER)
-        self._target_emoji = discord.PartialEmoji.from_str(RED_TARGET)
         self.start = discord.ui.Button(
             label="Atirar", style=discord.ButtonStyle.secondary, custom_id=f"buckshot:{game.round_id}:start",
-            emoji=self._fire_emoji,
+            emoji=discord.PartialEmoji.from_str(cog._EFFECT_EMOJI if game.golden else RED_REVOLVER),
         )
         self.join.callback = self.join_round
         self.start.callback = self.start_round
@@ -122,7 +119,6 @@ class _Lobby(discord.ui.LayoutView):
         count = len(game.players)
         self.start.disabled = count < 2 or game.phase != "open"
         self.start.label = f"Escolhendo alvo{'.' * game.button_dots}" if game.button_dots else "Atirar"
-        self.start.emoji = self._target_emoji if game.button_dots else self._fire_emoji
         self.start.style = discord.ButtonStyle.danger if game.button_dots else discord.ButtonStyle.secondary
         people = " · ".join(f"<@{uid}>" for uid in sorted(game.players)[:16])
         if count > 16:
@@ -144,16 +140,10 @@ class _Lobby(discord.ui.LayoutView):
             invalid_emoji = error.code == 10014 or (
                 error.status == 400 and error.code == 50035 and "emoji" in error.text.casefold()
             )
-            if not invalid_emoji:
+            if not invalid_emoji or not (self.join.emoji.id or self.start.emoji.id):
                 raise
-            if self.game.button_dots and self.start.emoji.id:
-                self._target_emoji = self.start.emoji = "🎯"
-            elif self.join.emoji.id or self.start.emoji.id:
-                self.join.emoji = "🎟️"
-                if not self.game.button_dots:
-                    self._fire_emoji = self.start.emoji = "🌠" if self.game.golden else "💥"
-            else:
-                raise
+            self.join.emoji = "🎟️"
+            self.start.emoji = "🌠" if self.game.golden else "💥"
             return await send(view=self, allowed_mentions=NO_MENTIONS)
 
     async def join_round(self, interaction):
@@ -279,6 +269,34 @@ class GincanaBuckshotMixin:
             self._begin_buckshot_finish(game, "deadline")
         game.timer = asyncio.create_task(wait())
 
+    def _buckshot_shot_error(self, game, member):
+        if not self._admitting(game):
+            return "As inscrições fecharam."
+        if member.bot:
+            return "Bots ficam de fora."
+        if game.phase == "arming":
+            return "O disparo já começou."
+        if member.id != game.owner_id and not self._is_staff_member(member):
+            return "Só quem abriu ou a staff pode atirar."
+        if len(game.players) < 2:
+            return "Precisa de 2 jogadores."
+        return None
+
+    async def _shoot_buckshot(self, message):
+        guild = message.guild
+        if guild is None:
+            return
+        game = self._buckshot_sessions.get(guild.id)
+        if game is None or game.phase != "open" or game.channel_id != message.channel.id:
+            return
+        if not self.db.gincana_enabled(guild.id) or not self._gincana_channel_matches(guild, message.channel):
+            return
+        async with game.lock:
+            if game.message is None or self._buckshot_shot_error(game, message.author) is not None:
+                return
+            self._begin_buckshot_finish(game, "manual", fired_by=message.author.id, direct=True)
+        remember_help_category(self.bot, message, "games")
+
     async def _buckshot_click(self, interaction, game, *, start):
         try:
             await interaction.response.defer(ephemeral=True, thinking=not start)
@@ -287,23 +305,18 @@ class GincanaBuckshotMixin:
         refresh = False
         try:
             uid = interaction.user.id
-            if getattr(interaction.guild, "id", None) != game.guild_id or not self._admitting(game):
+            if getattr(interaction.guild, "id", None) != game.guild_id:
+                reply = "As inscrições fecharam."
+            elif start:
+                async with game.lock:
+                    reply = self._buckshot_shot_error(game, interaction.user)
+                    if reply is None:
+                        self._start_buckshot_button(game, uid)
+                        return
+            elif not self._admitting(game):
                 reply = "As inscrições fecharam."
             elif interaction.user.bot:
                 reply = "Bots ficam de fora."
-            elif start:
-                async with game.lock:
-                    if not self._admitting(game):
-                        reply = "As inscrições fecharam."
-                    elif game.phase == "arming":
-                        reply = "O disparo já começou."
-                    elif uid != game.owner_id and not self._is_staff_member(interaction.user):
-                        reply = "Só quem abriu ou a staff pode atirar."
-                    elif len(game.players) < 2:
-                        reply = "Precisa de 2 jogadores."
-                    else:
-                        self._start_buckshot_button(game, uid)
-                        return
             else:
                 already_joined = uid in game.players
                 reply = await self._join_buckshot(interaction, game)
@@ -396,7 +409,7 @@ class GincanaBuckshotMixin:
             if game.phase == "arming":
                 self._begin_buckshot_finish(game, "manual", fired_by=uid)
 
-    def _begin_buckshot_finish(self, game, reason, *, fired_by=None):
+    def _begin_buckshot_finish(self, game, reason, *, fired_by=None, direct=False):
         if self._buckshot_sessions.get(game.guild_id) is not game or game.finish:
             return
         if reason == "deadline" and game.phase == "arming":
@@ -407,9 +420,9 @@ class GincanaBuckshotMixin:
             game.timer.cancel()
         if game.lobby_sound and not game.lobby_sound.done():
             game.lobby_sound.cancel()
-        game.finish = asyncio.create_task(self._finish_buckshot(game, reason, fired_by=fired_by))
+        game.finish = asyncio.create_task(self._finish_buckshot(game, reason, fired_by=fired_by, direct=direct))
 
-    async def _finish_buckshot(self, game, reason, *, fired_by=None):
+    async def _finish_buckshot(self, game, reason, *, fired_by=None, direct=False):
         delay = 2
         animation = voice = shot_frame = None
         try:
@@ -437,15 +450,21 @@ class GincanaBuckshotMixin:
                             )
                             doc = await self.db.buckshot_rounds.find_one(game.identity)
 
-                        trigger_user = doc.get("fired_by")
-                        if trigger_user and not game.recovered and animation is None:
-                            shot_frame = asyncio.Event()
-                            animation = asyncio.create_task(self._animate_buckshot_shot(game, trigger_user, shot_frame))
-
-                        report, unlocked, notices = await self._settle_buckshot(game, doc)
                         cancelled = doc["phase"] == "refund"
+                        trigger_user = doc.get("fired_by")
+                        if trigger_user and not cancelled and not game.recovered and animation is None:
+                            shot_frame = asyncio.Event()
+                            animation = asyncio.create_task(
+                                self._animate_buckshot_shot(game, trigger_user, shot_frame, direct=direct)
+                            )
+
                         if not cancelled and not game.recovered and not doc.get("voice_checked") and voice is None:
+                            if shot_frame is None:
+                                shot_frame = asyncio.Event()
                             voice = asyncio.create_task(self._apply_buckshot_voice_effect(game, doc["eliminated"], shot_frame))
+                        report, unlocked, notices = await self._settle_buckshot(game, doc)
+                        if animation is None and shot_frame is not None:
+                            shot_frame.set()
                         if animation is not None:
                             await animation
                         left_call = bool(doc.get("voice_done"))
@@ -574,27 +593,32 @@ class GincanaBuckshotMixin:
             report.append(f"-# {self._CHIP_BONUS_EMOJI} Bônus temporário expirou.")
         return report, unlocked, notices
 
-    async def _animate_buckshot_shot(self, game, uid, shot_frame):
+    async def _animate_buckshot_shot(self, game, uid, shot_frame, *, direct=False):
         loop = asyncio.get_running_loop()
         title = f"## {game.title}\n"
-        first = _buckshot_card(f"{title}{game.shot_icon} <@{uid}> está com a mão no gatilho...", SHOT_COLOR)
-        second = _buckshot_card(f"{title}💥{RED_REVOLVER} <@{uid}> disparou!", SHOT_COLOR)
+        shot = _buckshot_card(f"{title}💥{RED_REVOLVER} <@{uid}> disparou!", SHOT_COLOR)
+        frame_seconds = SHOT_ANIMATION_SECONDS / 2
         try:
             async with game.edit_lock:
                 if game.message is None:
                     return
-                await asyncio.wait_for(game.message.edit(view=first, allowed_mentions=NO_MENTIONS), 1.0)
-                ends_at = loop.time() + SHOT_ANIMATION_SECONDS
-                await asyncio.sleep(SHOT_ANIMATION_SECONDS / 2)
+                ends_at = None
+                edit_timeout = 1.0
+                if not direct:
+                    ready = _buckshot_card(f"{title}{game.shot_icon} <@{uid}> está com a mão no gatilho...", SHOT_COLOR)
+                    await asyncio.wait_for(game.message.edit(view=ready, allowed_mentions=NO_MENTIONS), 1.0)
+                    ends_at = loop.time() + SHOT_ANIMATION_SECONDS
+                    await asyncio.sleep(frame_seconds)
+                    edit_timeout = max(0.0, ends_at - loop.time())
                 try:
                     await asyncio.wait_for(
-                        game.message.edit(view=second, allowed_mentions=NO_MENTIONS),
-                        max(0.0, ends_at - loop.time()),
+                        game.message.edit(view=shot, allowed_mentions=NO_MENTIONS), edit_timeout,
                     )
                 except Exception:
-                    log.debug("Buckshot %s: segundo quadro indisponível", game.round_id, exc_info=True)
+                    log.debug("Buckshot %s: card do disparo indisponível", game.round_id, exc_info=True)
                 shot_frame.set()
-                await asyncio.sleep(max(0.0, ends_at - loop.time()))
+                visible_for = frame_seconds if ends_at is None else max(0.0, ends_at - loop.time())
+                await asyncio.sleep(visible_for)
         except Exception:
             log.debug("Buckshot %s: animação indisponível", game.round_id, exc_info=True)
         finally:
