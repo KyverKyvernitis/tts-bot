@@ -2,10 +2,12 @@ from __future__ import annotations
 
 import ast
 import asyncio
+import json
 import random
 import time
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -225,14 +227,46 @@ class GamesRoleta2SlotsTests(unittest.TestCase):
         games = GAMES_PATH.read_text(encoding="utf-8")
         router = ROUTER_PATH.read_text(encoding="utf-8")
         cog = COG_PATH.read_text(encoding="utf-8")
-        self.assertIn('@dcommands.command(name="roleta2")', games)
-        self.assertIn('handler_name="_handle_roleta2_trigger"', games)
-        self.assertIn('content="roleta2"', games)
-        self.assertIn('"_handle_roleta2_trigger"', router)
+        self.assertIn('@dcommands.command(name="roleta")', games)
+        self.assertIn('handler_name="_handle_roleta_trigger"', games)
+        self.assertIn('content="roleta"', games)
+        self.assertIn('"_handle_roleta_trigger"', router)
         self.assertIn("GincanaSlotsMixin", cog)
+        for name, handler in (("roleta2", "_handle_roleta2_trigger"), ("carta", "_handle_carta_trigger")):
+            self.assertNotIn(f'@dcommands.command(name="{name}"', games)
+            self.assertNotIn(handler, router)
+        keys = {entry["key"] for entry in json.loads((ROOT / "shared/help_catalog.json").read_text())["entries"]}
+        self.assertIn("roleta", keys)
+        self.assertTrue(keys.isdisjoint({"roleta2", "carta", "cartas"}))
+
+    def test_only_roleta_matches_the_slot_handler(self) -> None:
+        handler = self._class_method("_handle_roleta_trigger")
+        handler.__globals__["remember_help_category"] = lambda *_args: None
+        played = []
+
+        class Dummy:
+            _handle_roleta_trigger = handler
+
+            @staticmethod
+            def _matches_exact_trigger(content, trigger):
+                return content.strip().casefold() == trigger
+
+            @staticmethod
+            async def _run_roleta_trigger_locked(message):
+                played.append(message.content)
+                return True
+
+        async def exercise():
+            game = Dummy()
+            for word in ("roleta2", "cartas", "carta", "RoLeTa"):
+                message = SimpleNamespace(content=word, guild=object())
+                self.assertEqual(await game._handle_roleta_trigger(message), word == "RoLeTa")
+
+        asyncio.run(exercise())
+        self.assertEqual(played, ["RoLeTa"])
 
     def test_roleta2_has_independent_limits_daily_bonus_and_safe_spam_flow(self) -> None:
-        trigger = self._async_function_source("_run_roleta2_trigger_locked")
+        trigger = self._async_function_source("_run_roleta_trigger_locked")
         animation = self._async_function_source("_animate_roleta2_spin")
         execution = self._async_function_source("_execute_roleta2_round")
         daily_grant = self._async_function_source("_grant_daily_roleta2_spins")
@@ -248,7 +282,8 @@ class GamesRoleta2SlotsTests(unittest.TestCase):
         self.assertIn('doc["roleta2_bonus_spins"]', daily_grant)
         self.assertIn("_grant_daily_roleta2_spins", base)
         self.assertIn("<:slot_cereja:1543757610925162516>", base)
-        self.assertIn("roleta2_spins_granted", base)
+        self.assertIn("roleta_spins_granted", base)
+        self.assertNotIn("_grant_daily_carta_spin", base)
         self.assertIn("_confirm_game_negative_from_message", trigger)
         self.assertIn("_issue_game_round_sequence", trigger)
         self.assertIn("_activate_game_animation_session", trigger)

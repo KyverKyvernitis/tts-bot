@@ -616,7 +616,7 @@ def _render_entry(
     title = _entry_display_title(entry, prefixes, games_context)
     blocks = [f"**Como usar**\n{usage}"]
 
-    if entry.category == "games" and entry.key in {"alvo", "corrida", "buckshot", "poker", "truco", "roleta", "roleta2", "carta"}:
+    if entry.category == "games" and entry.key in {"alvo", "corrida", "buckshot", "poker", "truco", "roleta"}:
         if games_context.get("mode") == "triggers":
             command = _plain_usage(entry, prefixes, {"mode": "commands"})
             blocks.append(f"**Com prefixo**\n`{command}`")

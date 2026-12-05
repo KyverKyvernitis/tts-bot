@@ -24,13 +24,6 @@ from ..constants import (
     RACE_REROLL_COST,
     RACE_SPECIAL_DEFAULT_CHANCE,
     RACE_SPECIAL_SORTUDO_CHANCE,
-    ROLETA_APOSTADOR_COST,
-    ROLETA_APOSTADOR_STANDARD_JACKPOT_CHANCE,
-    ROLETA_APOSTADOR_MEGA_JACKPOT_CHANCE,
-    ROLETA_APOSTADOR_BEAST_CHANCE,
-    ROLETA_APOSTADOR_STANDARD_JACKPOT_CHIPS,
-    ROLETA_APOSTADOR_MEGA_JACKPOT_CHIPS,
-    ROLETA_COST,
     TRUCO_GOLDEN_BONUS_EXTRA,
 )
 from db import SettingsDB
@@ -299,8 +292,6 @@ class GincanaBase:
         self._rola_expirations: dict[tuple[int, int], float] = {}
         self._dj_expirations: dict[tuple[int, int, int], float] = {}
         self._gincana_timed_effects_rehydrated: bool = False
-        self._roleta_last_used: dict[int, float] = {}
-        self._roleta_running_guilds: set[int] = set()
         self._buckshot_sessions = {}
         self._buckshot_recovery_task = None
         self._target_sessions: dict[int, dict] = {}
@@ -906,9 +897,7 @@ class GincanaBase:
         streak: int,
         bonus: int = 0,
         bonus_bonus: int = 0,
-        spin_granted: bool = False,
-        carta_spin_granted: bool = False,
-        roleta2_spins_granted: int = 0,
+        roleta_spins_granted: int = 0,
         streak_transition: str = "continued",
         race_note: str = "",
     ) -> discord.ui.LayoutView:
@@ -943,23 +932,13 @@ class GincanaBase:
             f"• {self._skill_chip_value(int(bonus), movement='gain')} fichas",
             f"• {self._skill_chip_value(int(bonus_bonus), kind='bonus', movement='gain')} fichas bônus",
             (
-                "• 🎰 **+1 giro de roleta**"
-                if spin_granted
-                else "• 🎰 Giro extra da roleta **já disponível**"
-            ),
-            (
-                "• 🎴 **+1 giro de cartas**"
-                if carta_spin_granted
-                else "• 🎴 Giro extra de cartas **já disponível**"
-            ),
-            (
                 "• <:slot_cereja:1543757610925162516> "
-                f"**+{int(roleta2_spins_granted)} "
-                f"{'giro' if int(roleta2_spins_granted) == 1 else 'giros'} de roleta2**"
-                if int(roleta2_spins_granted) > 0
+                f"**+{roleta_spins_granted} "
+                f"{'giro' if roleta_spins_granted == 1 else 'giros'} de roleta**"
+                if roleta_spins_granted > 0
                 else (
                     "• <:slot_cereja:1543757610925162516> "
-                    "Giros extras de roleta2 **já disponíveis**"
+                    "Giros extras da roleta **já disponíveis**"
                 )
             ),
         ]
@@ -1000,15 +979,8 @@ class GincanaBase:
             return self._make_daily_view(guild_id, user_id, claimed=False, streak=streak)
 
         await self._grant_weekly_points(guild_id, user_id, max(3, bonus // 2))
-        # Evita que um giro simultâneo sobrescreva qualquer um dos três
-        # contadores enquanto o Daily acrescenta as cargas extras.
         async with self._game_user_state_lock(guild_id, user_id):
-            spin_granted, _spin_state = await self._grant_daily_roleta_spin(guild_id, user_id)
-            carta_spin_granted, _carta_spin_state = await self._grant_daily_carta_spin(guild_id, user_id)
-            roleta2_spins_granted, _roleta2_spin_state = await self._grant_daily_roleta2_spins(
-                guild_id,
-                user_id,
-            )
+            roleta_spins_granted, _spin_state = await self._grant_daily_roleta2_spins(guild_id, user_id)
         race_note = ""
         if self._race_is(guild_id, user_id, "sortudo") and int(bonus_bonus) > 10:
             extra = int(bonus_bonus) - 10
@@ -1025,9 +997,7 @@ class GincanaBase:
             streak=streak,
             bonus=bonus,
             bonus_bonus=bonus_bonus,
-            spin_granted=spin_granted,
-            carta_spin_granted=carta_spin_granted,
-            roleta2_spins_granted=roleta2_spins_granted,
+            roleta_spins_granted=roleta_spins_granted,
             streak_transition=streak_transition,
             race_note=race_note,
         )
@@ -2259,10 +2229,6 @@ class GincanaBase:
                             "-# 1 uso por dia"
                         ),
                     },
-                    {"key": "jackpot", "emoji": "🎰", "title": "Jackpot 999", "desc": f"Na Roleta, você tem **{self._format_percent_text(ROLETA_APOSTADOR_STANDARD_JACKPOT_CHANCE)} de chance** de acertar **999** e ganhar **100** {self._CHIP_GAIN_EMOJI}"},
-                    {"key": "all_in", "emoji": "🎲", "title": "All-in 777", "desc": f"Há **{self._format_percent_text(ROLETA_APOSTADOR_MEGA_JACKPOT_CHANCE)} de chance** de acertar **777** e ganhar **200** {self._CHIP_GAIN_EMOJI}"},
-                    {"key": "666", "emoji": "😈", "title": "Marca da Besta", "desc": f"Sem jackpot, há **{self._format_percent_text(ROLETA_APOSTADOR_BEAST_CHANCE)} de chance** de **666** devolver toda a entrada"},
-                    {"key": "mesa_alta", "emoji": "💸", "title": "Mesa Alta", "desc": f"Você joga mais alto: cada giro da Roleta custa **25** {self._CHIP_LOSS_EMOJI}"},
                 ],
             },
             "sortudo": {
@@ -2290,7 +2256,7 @@ class GincanaBase:
                         ),
                     },
                     {"key": "premio_extra", "emoji": "🎁", "title": "Prêmio Extra", "desc": f"Seu Daily rende **+5** {self._CHIP_BONUS_EMOJI}\nQuando a ofensiva aumenta o prêmio, você recebe **mais 5** {self._CHIP_BONUS_EMOJI}"},
-                    {"key": "bencao", "emoji": "🙏", "title": "Bênção", "desc": "A cada **7h**, você recebe uma jogada grátis\nPode guardar até **2** e usar na Roleta ou em Cartas"},
+                    {"key": "bencao", "emoji": "🙏", "title": "Bênção", "desc": "A cada **7h**, você recebe um giro grátis na Roleta. Pode guardar até **2**."},
                     {"key": "wind_boost", "emoji": "🍃", "title": "Wind Boost", "desc": "Na Corrida, cada botão acertado tem **14% de chance** de gerar um impulso, em vez de **9%**"},
                 ],
             },
@@ -2309,7 +2275,7 @@ class GincanaBase:
                     },
                     {"key": "as", "emoji": "🂡", "title": "Ás", "desc": f"Ao perder um jogo com lobby, você tem **{self._format_percent_text(0.35)} de chance** de recuperar metade da entrada"},
                     {"key": "trapaceiro", "emoji": "🎭", "title": "Trapaceiro", "desc": f"Quando um roubo dá errado, há **{self._format_percent_text(0.25)} de chance** de você não perder nenhuma ficha"},
-                    {"key": "redencao", "emoji": "🃏", "title": "Redenção", "desc": f"Ao perder na Roleta ou em Cartas, você tem **{self._format_percent_text(0.5)} de chance** de recuperar metade do custo"},
+                    {"key": "redencao", "emoji": "🃏", "title": "Redenção", "desc": f"Ao perder na Roleta, você tem **{self._format_percent_text(0.5)} de chance** de recuperar metade do custo"},
                 ],
             },
             "fenix": {
@@ -2421,9 +2387,6 @@ class GincanaBase:
             "mao_grande": "roubo acima do limite comum",
             "sangue_frio": "a perda do roubo ficou em 5 fichas",
             "trapaceiro": "você escapou da penalidade do roubo",
-            "jackpot": f"você acertou **999** e recebeu **100** {self._CHIP_GAIN_EMOJI}",
-            "all_in": f"você acertou **777** e recebeu **200** {self._CHIP_GAIN_EMOJI}",
-            "666": f"entrada devolvida · {self._skill_chip_value(ROLETA_APOSTADOR_COST, movement='gain')}",
             "midas": "rodada dourada",
             "premio_extra": f"seu Daily rendeu fichas bônus extras",
             "joker": "entrada devolvida em fichas bônus",
@@ -3965,9 +3928,6 @@ class GincanaBase:
         except Exception as exc:
             print(f"[games:races] Falha ao aplicar raça para {guild_id}/{user_id}: {exc}")
             return []
-
-    def _roleta_cost_for_user(self, guild_id: int, user_id: int) -> int:
-        return ROLETA_APOSTADOR_COST if self._race_is(guild_id, user_id, "apostador") else ROLETA_COST
 
     def _special_variant_chance_for_user(self, guild_id: int, user_id: int) -> float:
         return RACE_SPECIAL_SORTUDO_CHANCE if self._race_is(guild_id, user_id, "sortudo") else RACE_SPECIAL_DEFAULT_CHANCE

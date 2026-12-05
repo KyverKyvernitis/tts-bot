@@ -13,14 +13,15 @@ class GamesRouletteSpamPreemptionTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls) -> None:
         cls.source = ROLETA_PATH.read_text(encoding="utf-8")
-        cls.tree = ast.parse(cls.source)
+        cls.slots = ROLETA_PATH.with_name("slots.py").read_text(encoding="utf-8")
 
     def _async_function_source(self, name: str) -> str:
-        for node in ast.walk(self.tree):
-            if isinstance(node, ast.AsyncFunctionDef) and node.name == name:
-                segment = ast.get_source_segment(self.source, node)
-                self.assertIsNotNone(segment)
-                return str(segment)
+        for source in (self.source, self.slots):
+            for node in ast.walk(ast.parse(source)):
+                if isinstance(node, ast.AsyncFunctionDef) and node.name == name:
+                    segment = ast.get_source_segment(source, node)
+                    self.assertIsNotNone(segment)
+                    return str(segment)
         self.fail(f"função assíncrona não encontrada: {name}")
 
     def test_trigger_cooldown_and_two_animation_limit_are_removed(self) -> None:
@@ -38,8 +39,8 @@ class GamesRouletteSpamPreemptionTests(unittest.TestCase):
         self.assertIn('"skip_event": skip_event', source)
 
     def test_animation_sleeps_and_rate_limit_retries_are_interruptible(self) -> None:
-        roulette = self._async_function_source("_animate_roleta_spin")
-        cards = self._async_function_source("_animate_carta_spin")
+        roulette = self._async_function_source("_animate_roleta2_spin")
+        cards = self._async_function_source("_animate_roleta2_respin")
         editor = self._async_function_source("_edit_game_message")
         sender = self._async_function_source("_send_game_message")
         self.assertIn("skip_event: asyncio.Event | None", roulette)
@@ -52,25 +53,16 @@ class GamesRouletteSpamPreemptionTests(unittest.TestCase):
         self.assertIn("_wait_game_animation_delay(cancel_event", sender)
 
     def test_same_user_rounds_are_not_rejected_by_a_long_round_lock(self) -> None:
-        cards = self._async_function_source("_handle_carta_trigger")
         roulette = self._async_function_source("_handle_roleta_trigger")
-        self.assertNotIn("lock.locked()", cards)
         self.assertNotIn("lock.locked()", roulette)
         self.assertNotIn("_game_user_round_lock", self.source)
-        self.assertIn("return await self._run_carta_trigger_locked(message)", cards)
         self.assertIn("return await self._run_roleta_trigger_locked(message)", roulette)
 
     def test_state_mutations_are_serialized_without_covering_animation(self) -> None:
-        cards_trigger = self._async_function_source("_run_carta_trigger_locked")
         roulette_trigger = self._async_function_source("_run_roleta_trigger_locked")
-        cards_round = self._async_function_source("_execute_carta_round")
-        roulette_round = self._async_function_source("_execute_roleta_round")
-        for source in (cards_trigger, roulette_trigger, cards_round, roulette_round):
+        roulette_round = self._async_function_source("_execute_roleta2_round")
+        for source in (roulette_trigger, roulette_round):
             self.assertIn("_game_user_state_lock", source)
-        self.assertLess(
-            cards_round.index("_release_game_animation_session"),
-            cards_round.index("async with self._game_user_state_lock"),
-        )
         self.assertLess(
             roulette_round.index("_release_game_animation_session"),
             roulette_round.index("async with self._game_user_state_lock"),
@@ -94,18 +86,12 @@ class GamesRouletteSpamPreemptionTests(unittest.TestCase):
         self.assertIn('bonus += max(0, int(spend.get("bonus", 0) or 0))', display)
 
     def test_result_views_use_sequential_balance_snapshot(self) -> None:
-        roulette_round = self._async_function_source("_execute_roleta_round")
-        cards_round = self._async_function_source("_execute_carta_round")
-        for source in (roulette_round, cards_round):
-            self.assertIn("_game_round_display_balances(", source)
-            self.assertIn("_format_game_balance_values(", source)
+        roulette_round = self._async_function_source("_execute_roleta2_round")
+        self.assertIn("_game_round_display_balances(", roulette_round)
+        self.assertIn("_format_game_balance_values(", roulette_round)
         self.assertNotIn(
             "balance_text=self._format_compact_chip_balance(guild.id, actor.id)",
             roulette_round,
-        )
-        self.assertNotIn(
-            "balance_text=self._format_compact_chip_balance(guild.id, actor.id)",
-            cards_round,
         )
 
     def test_round_completion_is_idempotent_and_releases_reservations_in_order(self) -> None:

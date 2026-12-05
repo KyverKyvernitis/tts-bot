@@ -68,14 +68,14 @@ class GamesAchievementGroupingTests(unittest.TestCase):
         self.assertIn('content = f"### 🏆 {title} ({count}/{total})', base_source)
 
     def test_same_result_is_sent_as_one_batch_per_user(self) -> None:
-        roulette_source = (ROOT / "cogs" / "games" / "games" / "roleta.py").read_text(encoding="utf-8")
+        roulette_source = (ROOT / "cogs" / "games" / "games" / "slots.py").read_text(encoding="utf-8")
         target_source = (ROOT / "cogs" / "games" / "games" / "alvo.py").read_text(encoding="utf-8")
 
         self.assertEqual(
             roulette_source.count(
                 'achievement_keys = (["first_game"] if first_game_unlocked else []) + roulette_achievements'
             ),
-            2,
+            1,
         )
         self.assertIn("achievement_notices_by_user", target_source)
         self.assertIn("await self._send_achievement_notices(", target_source)

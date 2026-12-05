@@ -806,35 +806,12 @@
       "key": "roleta",
       "category": "games",
       "group": "Jogos",
-      "description": "Gira a roleta. Três 7 dão jackpot.",
+      "description": "Caça-níquel 3×3 com giros extras.",
       "usage": "roleta",
       "search_terms": [
-        "roulette"
-      ]
-    },
-    {
-      "key": "carta",
-      "category": "games",
-      "group": "Jogos",
-      "description": "Vale a combinação da linha do meio.",
-      "usage": "carta",
-      "search_terms": [
-        "cartas"
-      ],
-      "aliases": [
-        "cartas"
-      ]
-    },
-    {
-      "key": "roleta2",
-      "category": "games",
-      "group": "Jogos",
-      "description": "Caça-níquel 3×3 com giros extras.",
-      "usage": "roleta2",
-      "search_terms": [
+        "roulette",
         "slots",
-        "caça-níquel",
-        "roleta nova"
+        "caça-níquel"
       ]
     },
     {

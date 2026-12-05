@@ -13,6 +13,7 @@ BASE = (ROOT / "cogs" / "games" / "services" / "base.py").read_text(encoding="ut
 DB = (ROOT / "db.py").read_text(encoding="utf-8")
 ROLETA = (ROOT / "cogs" / "games" / "games" / "roleta.py").read_text(encoding="utf-8")
 BUCKSHOT = (ROOT / "cogs" / "games" / "games" / "buckshot.py").read_text(encoding="utf-8")
+SLOTS = (ROOT / "cogs" / "games" / "games" / "slots.py").read_text(encoding="utf-8")
 TRUCO = (ROOT / "cogs" / "games" / "games" / "truco.py").read_text(encoding="utf-8")
 POKER = (ROOT / "cogs" / "games" / "games" / "poker.py").read_text(encoding="utf-8")
 ALVO = (ROOT / "cogs" / "games" / "games" / "alvo.py").read_text(encoding="utf-8")
@@ -131,7 +132,7 @@ class RaceSkillTests(unittest.TestCase):
         self.assertIn("chips > CHIPS_RECHARGE_THRESHOLD", recharge_use)
         self.assertNotIn("chips + bonus", recharge_use)
 
-    def test_daily_and_card_results_use_extract_emoji_semantics(self) -> None:
+    def test_daily_and_roulette_results_use_extract_emoji_semantics(self) -> None:
         daily = node_source(BASE, "_make_daily_view", ast.FunctionDef)
         self.assertIn("_skill_chip_value(int(bonus), movement='gain')", daily)
         self.assertIn("_skill_chip_value(int(bonus_bonus), kind='bonus', movement='gain')", daily)
@@ -156,150 +157,12 @@ class RaceSkillTests(unittest.TestCase):
         breakdown = namespace["_format_game_result_breakdown"]
         self.assertEqual(breakdown(Dummy(), 10, -15), "**+10 green** • **-15 orange**")
 
-        card_view = node_source(ROLETA, "_make_carta_result_view", ast.FunctionDef)
-        card_round = node_source(ROLETA, "_execute_carta_round", ast.AsyncFunctionDef)
-        self.assertIn("bonus_result_delta", card_view)
-        self.assertIn("_format_game_result_breakdown", card_view)
-        self.assertNotIn("_format_game_result_value(effective_result)", card_view)
-        self.assertIn("commit_start_normal, commit_start_bonus", card_round)
-        self.assertIn("result_delta=normal_result_delta", card_round)
-        self.assertIn("bonus_result_delta=bonus_result_delta", card_round)
-
-    def test_apostador_equal_number_pairs_refund_10(self) -> None:
-        evaluator_source = node_source(ROLETA, "_evaluate_roleta_middle", ast.FunctionDef)
-        namespace: dict[str, object] = {
-            "ROLETA_COST": 15,
-            "ROLETA_APOSTADOR_COST": 25,
-            "ROLETA_APOSTADOR_PAIR_REFUND": 10,
-            "ROLETA_APOSTADOR_MEGA_JACKPOT_CHIPS": 200,
-            "ROLETA_APOSTADOR_STANDARD_JACKPOT_CHIPS": 100,
-            "ROLETA_JACKPOT_CHIPS": 100,
-            "ROLETA_JOKERS": ("🃏",),
-        }
-        exec(evaluator_source, namespace)
-        evaluator = namespace["_evaluate_roleta_middle"]
-
-        class Dummy:
-            def _race_is(self, guild_id: int, user_id: int, race: str) -> bool:
-                return user_id == 2 and race == "apostador"
-
-            def _roleta_cost_for_user(self, guild_id: int, user_id: int) -> int:
-                return 25 if user_id == 2 else 15
-
-        dummy = Dummy()
-        self.assertEqual(evaluator(dummy, [4, 5, 4], guild_id=1, user_id=2), ("partial", 10))
-        self.assertEqual(evaluator(dummy, [4, 5, 4], guild_id=1, user_id=3), ("partial", 7))
-        self.assertEqual(evaluator(dummy, [4, "🃏", 4], guild_id=1, user_id=2), ("joker_premium", 50))
-        self.assertEqual(evaluator(dummy, [4, 4, 4], guild_id=1, user_id=2), ("partial", 12))
-        self.assertEqual(evaluator(dummy, [6, 6, 6], guild_id=1, user_id=2), ("beast", 25))
-
-        self.assertNotIn("ROLETA_APOSTADOR_PAIR_KEEP_CHANCE", ROLETA)
-        self.assertNotIn("_halve_apostador_pair_outcome", ROLETA)
-
-        catalog = node_source(BASE, "_race_catalog", ast.FunctionDef)
-        self.assertIn("ROLETA_APOSTADOR_STANDARD_JACKPOT_CHANCE", catalog)
-        self.assertIn("ROLETA_APOSTADOR_MEGA_JACKPOT_CHANCE", catalog)
-        self.assertIn("ROLETA_APOSTADOR_BEAST_CHANCE", catalog)
-
-    def test_equal_number_pairs_are_10_percent_for_every_race(self) -> None:
-        self.assertIn("ROLETA_EQUAL_NUMBER_PAIR_CHANCE = 0.10", ROLETA)
-        self.assertIn("ROLETA_STANDARD_FALLBACK_CHANCE = 0.90", ROLETA)
-        self.assertIn("ROLETA_APOSTADOR_FALLBACK_CHANCE = (", ROLETA)
-        outcome_source = node_source(ROLETA, "_roleta_outcome_for_user", ast.FunctionDef)
-        self.assertIn("beast_limit = jackpot_limit + (1.0 - jackpot_limit) * ROLETA_APOSTADOR_BEAST_CHANCE", outcome_source)
-        self.assertNotIn("if random.random() < 0.25", outcome_source)
-
-        namespace: dict[str, object] = {
-            "ROLETA_APOSTADOR_COST": 25,
-            "ROLETA_APOSTADOR_MEGA_JACKPOT_CHANCE": 0.05,
-            "ROLETA_APOSTADOR_STANDARD_JACKPOT_CHANCE": 0.10,
-            "ROLETA_APOSTADOR_BEAST_CHANCE": 0.20,
-            "ROLETA_APOSTADOR_MEGA_JACKPOT_CHIPS": 200,
-            "ROLETA_APOSTADOR_STANDARD_JACKPOT_CHIPS": 100,
-            "ROLETA_EQUAL_NUMBER_PAIR_CHANCE": 0.10,
-            "ROLETA_STANDARD_FALLBACK_CHANCE": 0.90,
-            "ROLETA_APOSTADOR_FALLBACK_CHANCE": 0.68,
-            "ROLETA_FALLBACK_JOKER_CHANCE": 0.05,
-            "ROLETA_FALLBACK_TRIPLE_CHANCE": 0.049512,
-        }
-        for name in (
-            "_roleta_pair_chance_in_fallback",
-            "_roll_roleta_target_middle",
-            "_roleta_outcome_for_user",
-        ):
-            exec(node_source(ROLETA, name, ast.FunctionDef), namespace)
-
-        fallback_pair_chance = namespace["_roleta_pair_chance_in_fallback"]
-        self.assertAlmostEqual(fallback_pair_chance(0.90) * 0.90, 0.10)
-        self.assertAlmostEqual(fallback_pair_chance(0.68) * 0.68, 0.10)
-
-        class Dummy:
-            def __init__(self, engine: random.Random, *, apostador: bool) -> None:
-                self.engine = engine
-                self.apostador = apostador
-
-            def _race_is(self, guild_id: int, user_id: int, race: str) -> bool:
-                return self.apostador and race == "apostador"
-
-            def _random_roleta_digit(self, exclude: set[object] | None = None) -> int:
-                excluded = exclude or set()
-                return self.engine.choice([digit for digit in range(1, 10) if digit not in excluded])
-
-            def _random_roleta_joker(self) -> str:
-                return "🃏"
-
-        Dummy._roleta_pair_chance_in_fallback = staticmethod(fallback_pair_chance)
-        Dummy._roll_roleta_target_middle = namespace["_roll_roleta_target_middle"]
-        outcome = namespace["_roleta_outcome_for_user"]
-
-        def sample(*, apostador: bool, seed: int, spins: int = 100_000) -> tuple[float, dict[str, float]]:
-            engine = random.Random(seed)
-            namespace["random"] = engine
-            dummy = Dummy(engine, apostador=apostador)
-            pair_count = 0
-            forced_counts: dict[str, int] = {}
-            for _ in range(spins):
-                resolved = outcome(dummy, 1, 2)
-                middle = list(resolved["target_middle"])
-                if (
-                    len(middle) == 3
-                    and all(isinstance(value, int) for value in middle)
-                    and len(set(middle)) == 2
-                ):
-                    pair_count += 1
-                forced_kind = str(resolved.get("forced_kind") or "")
-                if forced_kind:
-                    forced_counts[forced_kind] = forced_counts.get(forced_kind, 0) + 1
-            return (
-                pair_count / spins,
-                {key: count / spins for key, count in forced_counts.items()},
-            )
-
-        standard_pair_rate, standard_forced = sample(apostador=False, seed=20260830)
-        apostador_pair_rate, apostador_forced = sample(apostador=True, seed=20260831)
-        self.assertAlmostEqual(standard_pair_rate, 0.10, delta=0.004)
-        self.assertAlmostEqual(apostador_pair_rate, 0.10, delta=0.004)
-        self.assertAlmostEqual(standard_forced["jackpot"], 0.10, delta=0.005)
-        self.assertAlmostEqual(apostador_forced["jackpot_mega"], 0.05, delta=0.005)
-        self.assertAlmostEqual(apostador_forced["jackpot"], 0.10, delta=0.005)
-        self.assertAlmostEqual(apostador_forced["beast"], 0.17, delta=0.005)
-        non_jackpot_rate = 1.0 - apostador_forced["jackpot_mega"] - apostador_forced["jackpot"]
-        self.assertAlmostEqual(apostador_forced["beast"] / non_jackpot_rate, 0.20, delta=0.006)
-
-    def test_equal_pair_and_beast_result_copy_is_compact(self) -> None:
-        partial_copy = node_source(ROLETA, "_roleta_partial_result_copy", ast.FunctionDef)
-        roleta_round = node_source(ROLETA, "_execute_roleta_round", ast.AsyncFunctionDef)
-        self.assertIn("payout: int = 0", partial_copy)
-        self.assertIn("Dois números iguais ·", partial_copy)
-        self.assertIn("_skill_chip_value(payout, movement='gain')", partial_copy)
-        self.assertIn('title = "😈 Marca da Besta"', roleta_round)
-        self.assertIn('"**666** apareceu"', roleta_round)
-        self.assertIn("Entrada devolvida ·", roleta_round)
-        self.assertIn("_skill_chip_value(result_amount, movement='gain')", roleta_round)
-        self.assertNotIn('_race_effect_message(guild.id, actor.id, "666")', roleta_round)
-        catalog = node_source(BASE, "_race_catalog", ast.FunctionDef)
-        self.assertIn("**666** devolver toda a entrada", catalog)
-        self.assertNotIn("**666** e ganhar", catalog)
+        slot_view = node_source(SLOTS, "_make_roleta2_result_view", ast.FunctionDef)
+        slot_round = node_source(SLOTS, "_execute_roleta2_round", ast.AsyncFunctionDef)
+        self.assertIn("_game_result_amounts", slot_view)
+        self.assertIn("commit_start_normal, commit_start_bonus", slot_round)
+        self.assertIn("normal_delta=normal_result_delta", slot_round)
+        self.assertIn("bonus_delta=bonus_result_delta", slot_round)
 
     def test_0to1_preserves_normal_bonus_and_mixed_source_types(self) -> None:
         splitter_source = node_source(BASE, "_race_skill_0to1_source_parts", ast.FunctionDef)
@@ -407,8 +270,8 @@ class RaceSkillTests(unittest.TestCase):
             "Joker · reembolso",
         ):
             self.assertIn(reason, BASE)
-        self.assertIn("_skill_chip_value(coinflip_bonus, kind='bonus', movement='gain')", ROLETA)
-        for game in (ROLETA, BUCKSHOT, TRUCO, POKER, ALVO, CORRIDA):
+        self.assertIn("_skill_chip_value(coinflip_bonus, kind='bonus', movement='gain')", SLOTS)
+        for game in (SLOTS, BUCKSHOT, TRUCO, POKER, ALVO, CORRIDA):
             self.assertIn('_skill_chip_value(refund, kind="bonus", movement="gain")', game)
 
     def test_temporary_effects_clear_but_cooldowns_persist_on_reroll(self) -> None:
@@ -437,7 +300,7 @@ class RaceSkillTests(unittest.TestCase):
         self.assertIn("use_temporary", consume)
         self.assertNotIn('doc["bonus_chips"] = RACE_SKILL_COINFLIP_BONUS', activation)
         self.assertIn("skill_eligible=False", jackpot)
-        self.assertIn("_claim_coinflip_jackpot_bonus", ROLETA)
+        self.assertIn("_claim_coinflip_jackpot_bonus", SLOTS)
 
     def test_0to1_is_capped_single_use_and_excludes_forced_robbery(self) -> None:
         selector = node_source(BASE, "_race_skill_0to1_entry", ast.FunctionDef)
@@ -475,7 +338,7 @@ class RaceSkillTests(unittest.TestCase):
         self.assertLess(refund.index("active_until > time.time()"), refund.index("random.random()"))
         self.assertIn("RACE_SKILL_JOKER_REFUND_CAP", refund)
         self.assertIn('kind="bonus"', refund)
-        for source in (ROLETA, BUCKSHOT, TRUCO, POKER):
+        for source in (SLOTS, BUCKSHOT, TRUCO, POKER):
             self.assertIn("_maybe_apply_coringa_loss_refund", source)
 
     def test_history_has_event_identity_and_skill_eligibility(self) -> None:

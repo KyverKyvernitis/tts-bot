@@ -92,13 +92,17 @@ class _Prize:
     round_bonus: int
 
 
-def awards(entries, eliminated, golden):
+def awards(entries, eliminated, golden, *, common_pot=True):
     """Split the gains by source, excluding each winner's returned entry."""
     winners = sorted(set(entries) - {eliminated})
     count = len(winners)
     extra = 10 if count >= 4 else 5 if count >= 2 else 0
     fixed_bonus = 25 if golden else 10
     lost_entry = entries[eliminated]
+    pot_chips, pot_bonus = lost_entry["chips"], lost_entry["bonus"]
+    if common_pot:
+        pot_chips += pot_bonus
+        pot_bonus = 0
 
     def share(total, index):
         amount, remainder = divmod(total, count)
@@ -106,8 +110,8 @@ def awards(entries, eliminated, golden):
 
     return {
         uid: _Prize(
-            pot_chips=share(lost_entry["chips"], index),
-            pot_bonus=share(lost_entry["bonus"], index),
+            pot_chips=share(pot_chips, index),
+            pot_bonus=share(pot_bonus, index),
             round_bonus=fixed_bonus + share(extra, index),
         )
         for index, uid in enumerate(winners)

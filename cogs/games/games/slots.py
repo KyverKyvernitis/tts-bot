@@ -818,13 +818,7 @@ def _slots_result_presentation(
 
 class GincanaSlotsMixin:
     def _roleta2_race_effects_allowed(self, guild_id: int, user_id: int) -> bool:
-        """Permite efeitos genéricos de raça na roleta2, exceto Apostador.
-
-        Apostador é exclusivo da roleta clássica: custo maior, 999/777,
-        Marca da Besta e bônus de ``_coinflip`` não podem vazar para a roleta2.
-        A regra fica explícita aqui para novos hooks compartilhados não criarem
-        regressões no futuro.
-        """
+        """O bônus de jackpot do Apostador é resgatado pelo Coinflip."""
         return not self._race_is(guild_id, user_id, "apostador")
 
     def _pick_roleta2_loss_copy(self, grid: list[list[str]]) -> tuple[str, str]:
@@ -979,7 +973,7 @@ class GincanaSlotsMixin:
                     title = random.choice(ROLETA2_FALTOU_UM_SETE_TITLE_VARIANTS)
                     summary = random.choice(ROLETA2_FALTOU_UM_SETE_SUMMARY_VARIANTS)
                 else:
-                    title = titles.get(component_kind, "Roleta 2")
+                    title = titles.get(component_kind, "Roleta")
                     summary = summaries.get(component_kind, "Resultado da roleta")
                 if component_kind == "deja_vu":
                     normal_payout, bonus_payout = 0, _slots_deja_vu_payout(deja_vu_index)
@@ -2636,8 +2630,8 @@ class GincanaSlotsMixin:
                     0, int(next_outcome.get("bonus_payout", 0) or 0)
                 )
         except Exception:
-            logging.getLogger("gincana.roleta2").exception(
-                "falha visual na animação/respin da roleta2 | guild=%s user=%s",
+            logging.getLogger("gincana.roleta").exception(
+                "falha visual na animação/respin da roleta | guild=%s user=%s",
                 guild.id,
                 actor.id,
             )
@@ -2704,14 +2698,14 @@ class GincanaSlotsMixin:
                     guild.id,
                     actor.id,
                     normal_payout,
-                    reason=f"Roleta2 · {display_outcome.get('title')}",
+                    reason=f"Roleta · {display_outcome.get('title')}",
                 )
             if bonus_payout > 0:
                 await self._change_user_bonus_chips(
                     guild.id,
                     actor.id,
                     bonus_payout,
-                    reason=f"Roleta2 · {display_outcome.get('title')}",
+                    reason=f"Roleta · {display_outcome.get('title')}",
                 )
 
             reward_spin_state: dict[str, float | int] | None = None
@@ -2725,6 +2719,13 @@ class GincanaSlotsMixin:
             if round_jackpot:
                 await self.db.add_user_game_stat(guild.id, actor.id, "roleta2_jackpots", 1)
                 await self._grant_weekly_points(guild.id, actor.id, 18)
+                if self._race_is(guild.id, actor.id, "apostador"):
+                    coinflip_bonus = await self._claim_coinflip_jackpot_bonus(guild.id, actor.id)
+                    if coinflip_bonus > 0:
+                        summary_lines.append(
+                            "🪙 **Coinflip** · "
+                            f"{self._skill_chip_value(coinflip_bonus, kind='bonus', movement='gain')} no jackpot"
+                        )
             elif round_premium:
                 await self._grant_weekly_points(guild.id, actor.id, 6)
 
@@ -2797,7 +2798,7 @@ class GincanaSlotsMixin:
                 )
             result_view = self._make_roleta2_result_view(
                 paid_entry=paid_entry,
-                title=str(display_outcome.get("title") or "Roleta 2"),
+                title=str(display_outcome.get("title") or "Roleta"),
                 title_emoji=str(display_outcome.get("title_emoji") or "🎰"),
                 color_theme=display_color_theme,
                 summary="\n".join(line for line in summary_lines if line),
@@ -2833,11 +2834,9 @@ class GincanaSlotsMixin:
             await self._complete_game_round_delivery_sequence(guild.id, actor.id, round_sequence)
         return True
 
-    async def _run_roleta2_trigger_locked(self, message: discord.Message) -> bool:
+    async def _run_roleta_trigger_locked(self, message: discord.Message) -> bool:
         guild = message.guild
         if guild is None:
-            return False
-        if not self._matches_exact_trigger(message.content or "", "roleta2"):
             return False
         if not self.db.gincana_enabled(guild.id):
             return True
@@ -2901,7 +2900,7 @@ class GincanaSlotsMixin:
                                     guild.id,
                                     message.author.id,
                                     ROLETA2_COST,
-                                    reason="Entrada na roleta2",
+                                    reason="Entrada na roleta",
                                 )
                             if needs_negative_confirm:
                                 chip_note = None
@@ -2955,13 +2954,13 @@ class GincanaSlotsMixin:
 
         session_id = self._next_game_animation_session_id(
             guild_id=guild.id,
-            kind="roleta2",
+            kind="roleta",
             owner_id=message.author.id,
         )
         skip_event = await self._activate_game_animation_session(
             guild.id,
             session_id,
-            kind="roleta2",
+            kind="roleta",
             owner_id=message.author.id,
         )
         try:
@@ -2973,8 +2972,8 @@ class GincanaSlotsMixin:
                     "lets_go_gambling",
                 )
             except Exception:
-                logging.getLogger("gincana.roleta2").exception(
-                    "falha ao anunciar conquista inicial da roleta2 | guild=%s user=%s",
+                logging.getLogger("gincana.roleta").exception(
+                    "falha ao anunciar conquista inicial da roleta | guild=%s user=%s",
                     guild.id,
                     message.author.id,
                 )
@@ -2996,10 +2995,10 @@ class GincanaSlotsMixin:
             await self._complete_game_round_sequence(guild.id, message.author.id, round_sequence)
             await self._complete_game_round_delivery_sequence(guild.id, message.author.id, round_sequence)
 
-    async def _handle_roleta2_trigger(self, message: discord.Message) -> bool:
+    async def _handle_roleta_trigger(self, message: discord.Message) -> bool:
         if message.guild is None:
             return False
-        if not self._matches_exact_trigger(message.content or "", "roleta2"):
+        if not self._matches_exact_trigger(message.content or "", "roleta"):
             return False
         remember_help_category(getattr(self, "bot", None), message, "games")
-        return await self._run_roleta2_trigger_locked(message)
+        return await self._run_roleta_trigger_locked(message)
