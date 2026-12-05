@@ -19,7 +19,6 @@ from ..chip_profile_renderer import (
 
 log = logging.getLogger(__name__)
 
-PROFILE_FILENAME = "perfil-fichas.png"
 MAX_PROFILE_IMAGES = 48
 MAX_IDENTITY_ASSETS = 48
 IDENTITY_TTL_SECONDS = 6 * 60 * 60
@@ -33,6 +32,7 @@ MAX_ASSET_BYTES = 12 * 1024 * 1024
 @dataclass(frozen=True, slots=True)
 class ChipProfileResponse:
     image_bytes: bytes
+    image_filename: str
     accessible_description: str
 
 
@@ -125,9 +125,12 @@ class ChipProfileCache:
                     normal_icon_png=token_icons.get("normal"),
                     bonus_icon_png=token_icons.get("bonus"),
                     debt_icon_png=token_icons.get("debt"),
+                    prefer_webp=True,
                 )
+            extension = "webp" if payload[8:12] == b"WEBP" else "png"
             response = ChipProfileResponse(
                 image_bytes=payload,
+                image_filename=f"perfil-fichas.{extension}",
                 accessible_description=build_profile_accessible_description(data),
             )
             self._images[key] = _ImageEntry(

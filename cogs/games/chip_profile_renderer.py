@@ -9,7 +9,7 @@ from io import BytesIO
 from pathlib import Path
 from typing import Sequence
 
-from PIL import Image, ImageDraw, ImageEnhance, ImageFilter, ImageFont, ImageOps
+from PIL import Image, ImageDraw, ImageEnhance, ImageFilter, ImageFont, ImageOps, features
 
 from .rank_renderer import format_number, format_weekly_delta
 
@@ -519,6 +519,7 @@ def render_chip_profile(
     normal_icon_png: bytes | None = None,
     bonus_icon_png: bytes | None = None,
     debt_icon_png: bytes | None = None,
+    prefer_webp: bool = False,
 ) -> bytes:
     """Renderiza o perfil compacto sem inventar XP, nível ou reputação."""
     canvas = Image.new("RGBA", (CANVAS_WIDTH, CANVAS_HEIGHT), (23, 25, 32, 255))
@@ -602,6 +603,14 @@ def render_chip_profile(
     draw.line((278, 382, CANVAS_WIDTH - 32, 382), fill=(61, 65, 76, 180), width=1)
     _draw_badges(draw, build_profile_badges(data), accent)
 
+    image = canvas.convert("RGB")
     output = BytesIO()
-    canvas.convert("RGB").save(output, format="PNG", compress_level=4)
+    if prefer_webp and features.check("webp"):
+        try:
+            # No modo sem perdas, quality controla o esforço de compressão.
+            image.save(output, format="WEBP", lossless=True, method=1, quality=0)
+            return output.getvalue()
+        except (OSError, ValueError):
+            output = BytesIO()
+    image.save(output, format="PNG", compress_level=4)
     return output.getvalue()

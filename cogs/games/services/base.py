@@ -31,7 +31,7 @@ from ..constants import (
 from db import SettingsDB
 from ..rank_renderer import format_number, format_weekly_delta
 from .achievement_notices import AchievementNoticeBurst, merge_achievement_keys
-from .chip_profile_cache import ChipProfileCache, PROFILE_FILENAME
+from .chip_profile_cache import ChipProfileCache
 from .rank_cache import (
     ChipRankCache,
     ChipRankResponse,
@@ -3943,8 +3943,10 @@ class GincanaBase:
             print(f"[games:races] Falha ao aplicar raça para {guild_id}/{user_id}: {exc}")
             return []
 
-    def _special_variant_chance_for_user(self, guild_id: int, user_id: int) -> float:
-        return RACE_SPECIAL_SORTUDO_CHANCE if self._race_is(guild_id, user_id, "sortudo") else RACE_SPECIAL_DEFAULT_CHANCE
+    def _special_variant_chance_for_user(
+        self, guild_id: int, user_id: int, default_chance: float = RACE_SPECIAL_DEFAULT_CHANCE,
+    ) -> float:
+        return RACE_SPECIAL_SORTUDO_CHANCE if self._race_is(guild_id, user_id, "sortudo") else default_chance
 
     def _truco_bonus_reward_for_variant(self, variant: str) -> int:
         return 10 + TRUCO_GOLDEN_BONUS_EXTRA if str(variant or "normal").lower() == "golden" else 10
@@ -4236,11 +4238,11 @@ class GincanaBase:
         )
 
     async def _send_chip_profile(self, sender, member: discord.Member, **send_kwargs):
-        """Envia o PNG diretamente, sem contêiner de Components V2."""
+        """Envia a imagem do perfil como anexo."""
         try:
             data = self._build_chip_profile_data(member)
             response = await self._chip_profile_cache.get_profile(member, data)
-            image = discord.File(io.BytesIO(response.image_bytes), filename=PROFILE_FILENAME)
+            image = discord.File(io.BytesIO(response.image_bytes), filename=response.image_filename)
             return await sender(
                 file=image,
                 **send_kwargs,

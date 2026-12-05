@@ -7,7 +7,7 @@ import unittest
 from io import BytesIO
 from pathlib import Path
 
-from PIL import Image
+from PIL import Image, features
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -118,7 +118,7 @@ class _RankCache:
 
 
 class GamesChipProfileCacheTests(unittest.IsolatedAsyncioTestCase):
-    async def test_reuses_identity_and_png_until_visible_data_changes(self) -> None:
+    async def test_reuses_identity_and_attachment_until_visible_data_changes(self) -> None:
         avatar = _Asset("https://cdn/avatar.png", _png((40, 90, 230), (256, 256)))
         banner = _Asset("https://cdn/banner.png", _png((210, 70, 90), (640, 240)))
         bot = _Bot(banner)
@@ -133,8 +133,13 @@ class GamesChipProfileCacheTests(unittest.IsolatedAsyncioTestCase):
             ChipProfileData("Nome global", 220, 0, 0, 1),
         )
 
-        self.assertEqual(first.image_bytes, second.image_bytes)
+        self.assertIs(first, second)
         self.assertNotEqual(first.image_bytes, changed.image_bytes)
+        expected_format = "WEBP" if features.check("webp") else "PNG"
+        with Image.open(BytesIO(first.image_bytes)) as image:
+            self.assertEqual(image.format, expected_format)
+            self.assertEqual(first.image_filename, f"perfil-fichas.{image.format.lower()}")
+            self.assertEqual(image.size, (960, 460))
         self.assertEqual(bot.fetch_count, 1)
         self.assertEqual(avatar.read_count, 1)
         self.assertEqual(banner.read_count, 1)

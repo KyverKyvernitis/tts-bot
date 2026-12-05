@@ -39,6 +39,7 @@ class GamesChipProfileRouteTests(unittest.TestCase):
         success_source = sender_source.split("except Exception as exc:", 1)[0]
 
         self.assertIn("discord.File(", success_source)
+        self.assertIn("filename=response.image_filename", success_source)
         self.assertNotIn("description=", success_source)
         self.assertNotIn("view=", success_source)
         self.assertNotIn("_make_chip_profile_view", base_source)

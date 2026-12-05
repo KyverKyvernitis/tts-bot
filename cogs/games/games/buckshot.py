@@ -9,8 +9,8 @@ import discord
 from pymongo.errors import ConnectionFailure, DuplicateKeyError
 
 from utility.help_activity import remember_help_category
-from ..constants import BUCKSHOT_STAKE
-from ..services.buckshot_wallet import apply_step, awards, paid_entries, split_entry
+from ..constants import BUCKSHOT_GOLDEN_CHANCE, BUCKSHOT_STAKE
+from ..services.buckshot_wallet import apply_step, awards, buckshot_group_bonus, paid_entries, split_entry
 
 
 log = logging.getLogger(__name__)
@@ -127,9 +127,14 @@ class _Lobby(discord.ui.LayoutView):
         lines = [
             f"## {game.icon} {game.title}",
             f"**Entrada** {self.cog._chip_amount(game.stake)} · **Pote** {self.cog._chip_amount(count * game.stake)}",
+        ]
+        group_bonus = 0 if game.golden else buckshot_group_bonus(count)
+        if group_bonus:
+            lines.append(f"**Bônus do grupo** +{group_bonus} {self.cog._CHIP_BONUS_EMOJI}")
+        lines.extend([
             f"**Na rodada ({count})** {people}",
             f"-# {clock} <t:{math.ceil(game.closes_at)}:R>",
-        ]
+        ])
         self.add_item(discord.ui.Container(discord.ui.TextDisplay("\n".join(lines)),
                                            discord.ui.ActionRow(self.join, self.start), accent_color=game.lobby_color))
 
@@ -216,13 +221,16 @@ class GincanaBuckshotMixin:
                                             "buckshot_receipt.settled": {"$exists": True}}, {"_id": 1}):
                 return True
             game.forced = await self._reserve_changefate_golden(guild.id, game.owner_id, game.changefate_token)
-            game.golden = game.forced or random.random() < self._special_variant_chance_for_user(guild.id, game.owner_id)
+            game.golden = game.forced or random.random() < self._special_variant_chance_for_user(
+                guild.id, game.owner_id, BUCKSHOT_GOLDEN_CHANCE,
+            )
             if self._needs_negative_confirmation(guild.id, game.owner_id, game.stake):
                 if not await self._confirm_negative_from_message(message, guild.id, game.owner_id, game.stake):
                     return True
             journal_attempted = True
             await collection.insert_one({**game.identity, "owner_id": game.owner_id, "channel_id": game.channel_id,
-                                         "golden": game.golden, "forced": game.forced, "phase": "open"})
+                                         "golden": game.golden, "forced": game.forced, "phase": "open",
+                                         "group_bonus": True})
             entry = await self._entry(game, game.owner_id)
             if not entry["paid"]:
                 await collection.delete_one(game.identity)
@@ -513,9 +521,11 @@ class GincanaBuckshotMixin:
         reduced = not cancelled and doc["golden"] and not golden
         costs = {uid: split_entry(spend, 30 - BUCKSHOT_STAKE if reduced else 0) for uid, spend in entries.items()}
         eliminated = doc.get("eliminated")
+        # Rodadas já registradas podem ter pagamentos calculados pela regra anterior.
         prizes = {} if cancelled else awards(
             {uid: pair[0] for uid, pair in costs.items()}, eliminated, golden,
             common_pot=bool(doc.get("common_pot")),
+            group_bonus=bool(doc.get("group_bonus")),
         )
         unlocked = []
         notices = {}
@@ -578,12 +588,17 @@ class GincanaBuckshotMixin:
                 _prize_range([prize.pot_bonus for prize in prizes.values()], self._CHIP_BONUS_EMOJI),
             )))
             bonus = _prize_range([prize.round_bonus for prize in prizes.values()], self._CHIP_BONUS_EMOJI)
+            payout = " · ".join(filter(None, (
+                f"{pot} do pote" if pot else "",
+                f"{bonus} de bônus" if bonus else "",
+            )))
             report = [
                 f"{game.shot_icon} {game.title}",
                 f"**Eliminado** <@{eliminated}>",
-                f"**Por sobrevivente** {pot} do pote · {bonus} de bônus",
-                "-# Entrada de volta.",
             ]
+            if payout:
+                report.append(f"**Por sobrevivente** {payout}")
+            report.append("-# Entrada de volta.")
             if reduced:
                 adjustment = f"-# Dourado encerrou · Entrada {self._chip_amount(game.stake)}"
                 if not expired_bonus:

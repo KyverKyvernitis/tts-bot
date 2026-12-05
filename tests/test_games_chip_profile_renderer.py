@@ -6,8 +6,9 @@ import types
 import unittest
 from io import BytesIO
 from pathlib import Path
+from unittest.mock import patch
 
-from PIL import Image
+from PIL import Image, features
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -179,6 +180,26 @@ class GamesChipProfileRendererTests(unittest.TestCase):
         with Image.open(BytesIO(payload)) as image:
             self.assertEqual(image.format, "PNG")
             self.assertEqual(image.size, (960, 460))
+
+    @unittest.skipUnless(features.check("webp"), "Pillow sem WebP")
+    def test_webp_preserves_the_png_pixels_at_full_size(self) -> None:
+        data = ChipProfileData("C.❂.R.E ₍^. .^₎Ⳋ", 1169, 87, 605, 1, daily_available=True)
+        for banner in (None, _two_frame_gif()):
+            with self.subTest(banner=banner is not None):
+                assets = prepare_profile_assets(_png((215, 86, 170)), banner, data.display_name)
+                png = render_chip_profile(data, assets)
+                webp = render_chip_profile(data, assets, prefer_webp=True)
+                with Image.open(BytesIO(png)) as original, Image.open(BytesIO(webp)) as compressed:
+                    self.assertEqual(compressed.format, "WEBP")
+                    self.assertEqual(compressed.size, (960, 460))
+                    self.assertEqual(compressed.tobytes(), original.tobytes())
+
+    def test_missing_webp_support_produces_the_original_png(self) -> None:
+        data = ChipProfileData("Nome global", 190, 12, 7, 1)
+        assets = prepare_profile_assets(_png((215, 86, 170)), None, data.display_name)
+        png = render_chip_profile(data, assets)
+        with patch.object(RENDERER.features, "check", return_value=False):
+            self.assertEqual(render_chip_profile(data, assets, prefer_webp=True), png)
 
     def test_name_uses_regular_white_font_instead_of_avatar_accent(self) -> None:
         source = (ROOT / "cogs" / "games" / "chip_profile_renderer.py").read_text(encoding="utf-8")

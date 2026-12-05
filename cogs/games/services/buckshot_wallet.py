@@ -92,12 +92,20 @@ class _Prize:
     round_bonus: int
 
 
-def awards(entries, eliminated, golden, *, common_pot=True):
+def buckshot_group_bonus(player_count: int) -> int:
+    return 6 * max(0, player_count - 2)
+
+
+def awards(entries, eliminated, golden, *, common_pot=True, group_bonus=True):
     """Split the gains by source, excluding each winner's returned entry."""
     winners = sorted(set(entries) - {eliminated})
     count = len(winners)
-    extra = 10 if count >= 4 else 5 if count >= 2 else 0
-    fixed_bonus = 25 if golden else 10
+    if group_bonus and not golden:
+        fixed_bonus = 0
+        extra = buckshot_group_bonus(len(entries))
+    else:
+        fixed_bonus = 25 if golden else 10
+        extra = 10 if count >= 4 else 5 if count >= 2 else 0
     lost_entry = entries[eliminated]
     pot_chips, pot_bonus = lost_entry["chips"], lost_entry["bonus"]
     if common_pot:
