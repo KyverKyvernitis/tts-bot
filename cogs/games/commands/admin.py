@@ -317,13 +317,15 @@ class _EconomyPanelView(discord.ui.LayoutView):
             style=discord.ButtonStyle.secondary,
         )
         adjust_button.callback = self._adjust_user
-        race_button = discord.ui.Button(
-            label="Gerenciar habilidades",
-            emoji="🧬",
-            style=discord.ButtonStyle.secondary,
-            disabled=not config.GAMES_RACES_ENABLED,
-        )
-        race_button.callback = self._manage_race
+        user_actions = [adjust_button]
+        if config.GAMES_RACES_ENABLED:
+            race_button = discord.ui.Button(
+                label="Gerenciar habilidades",
+                emoji="🧬",
+                style=discord.ButtonStyle.secondary,
+            )
+            race_button.callback = self._manage_race
+            user_actions.append(race_button)
         reset_user_button = discord.ui.Button(
             label="Resetar usuário",
             emoji="♻️",
@@ -356,8 +358,9 @@ class _EconomyPanelView(discord.ui.LayoutView):
                 f"Use `roleta`, `daily` e `{example}`, ou `{prefix}roleta`, `{prefix}daily` e `{prefix}{example}`"
             )
 
+        subject = "jogos, fichas e habilidades" if config.GAMES_RACES_ENABLED else "jogos e fichas"
         config_items: list[discord.ui.Item] = [
-            discord.ui.TextDisplay("# ⚙️ Economia\nGerencie jogos, fichas e habilidades neste servidor"),
+            discord.ui.TextDisplay(f"# ⚙️ Economia\nGerencie {subject} neste servidor"),
         ]
         if notice:
             config_items.append(discord.ui.TextDisplay(f"{cog._EFFECT_EMOJI} {notice}"))
@@ -388,12 +391,13 @@ class _EconomyPanelView(discord.ui.LayoutView):
         )
         self.add_item(discord.ui.Container(*config_items, accent_color=discord.Color.blurple()))
 
+        user_section = "## Fichas\nAjuste saldos e resete perfis"
+        if config.GAMES_RACES_ENABLED:
+            user_section = "## Fichas e habilidades\nAjuste saldos, habilidades e resets de usuários"
         self.add_item(
             discord.ui.Container(
-                discord.ui.TextDisplay(
-                    "## Fichas e habilidades\nAjuste saldos, habilidades e resets de usuários"
-                ),
-                discord.ui.ActionRow(adjust_button, race_button),
+                discord.ui.TextDisplay(user_section),
+                discord.ui.ActionRow(*user_actions),
                 discord.ui.ActionRow(reset_user_button, reset_server_button),
                 accent_color=discord.Color.orange(),
             )

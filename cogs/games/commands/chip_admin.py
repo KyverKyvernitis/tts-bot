@@ -140,12 +140,13 @@ class _AdminUserResetModal(discord.ui.Modal, title="Resetar usuário"):
             custom_id="games_chip_admin_reset_user_confirm",
             default=False,
         )
-        self.add_item(_modal_label("Usuário", self.target_select, "Fichas, bônus, habilidades e conquistas serão reiniciados"))
+        reset_items = "fichas, bônus, habilidades e conquistas" if config.GAMES_RACES_ENABLED else "fichas, bônus e conquistas"
+        self.add_item(_modal_label("Usuário", self.target_select))
         self.add_item(
             _modal_label(
                 "Confirmar reset",
                 self.confirm_checkbox,
-                "Restaura fichas, bônus, habilidades e conquistas do usuário",
+                f"Reinicia {reset_items} do usuário",
             )
         )
 
@@ -312,11 +313,12 @@ class _AdminServerResetModal(discord.ui.Modal, title="Resetar servidor"):
             custom_id="games_chip_admin_reset_server_confirm",
             default=False,
         )
+        reset_items = "fichas, habilidades, conquistas e progresso" if config.GAMES_RACES_ENABLED else "fichas, conquistas e progresso"
         self.add_item(
             _modal_label(
                 "Confirmar reset do servidor",
                 self.confirm_checkbox,
-                "Apaga fichas, habilidades, conquistas e progresso de todos os perfis ativos",
+                f"Apaga {reset_items} de todos os perfis ativos",
             )
         )
 

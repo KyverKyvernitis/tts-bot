@@ -81,8 +81,6 @@ class GamesChipProfileRendererTests(unittest.TestCase):
             -7,
             1,
             race_name="Sortudo",
-            achievement_count=2,
-            achievement_total=6,
             daily_available=True,
             recharge_available=True,
         )
@@ -101,7 +99,6 @@ class GamesChipProfileRendererTests(unittest.TestCase):
             build_profile_badges(complete),
             (
                 "HABILIDADES · Sortudo",
-                "Conquistas • 2 de 6",
                 "_daily disponível",
                 "_recarga disponível",
             ),
@@ -114,15 +111,14 @@ class GamesChipProfileRendererTests(unittest.TestCase):
             0,
             0,
             1,
-            achievement_count=2,
-            achievement_total=6,
+            race_name="Sortudo",
             daily_available=False,
             recharge_available=False,
         )
 
         badges = build_profile_badges(data)
 
-        self.assertEqual(badges, ("Conquistas • 2 de 6",))
+        self.assertEqual(badges, ("HABILIDADES · Sortudo",))
         self.assertNotIn("_daily disponível", badges)
         self.assertNotIn("_recarga disponível", badges)
 
@@ -176,7 +172,6 @@ class GamesChipProfileRendererTests(unittest.TestCase):
             9_223_372_036_854_775_807,
             -9_223_372_036_854_775_808,
             12,
-            achievement_count=3,
         )
         assets = prepare_profile_assets(_png((215, 86, 170)), None, data.display_name)
         payload = render_chip_profile(data, assets)

@@ -1210,7 +1210,7 @@ class GamesCog(dcommands.Cog, GamesCore):
         return handled
 
     @_guild_scoped()
-    @app_commands.command(name="economia", description="Gerencia jogos, fichas e habilidades neste servidor")
+    @app_commands.command(name="economia", description="Gerencia jogos e fichas neste servidor")
     async def economia(self, interaction: discord.Interaction):
         await self._run_gincana_command(interaction)
 

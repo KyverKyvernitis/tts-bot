@@ -41,10 +41,8 @@ class ChipProfileData:
     weekly_delta: int
     rank_position: int | None
     race_name: str | None = None
-    achievement_count: int = 0
     daily_available: bool = False
     recharge_available: bool = False
-    achievement_total: int = 0
 
 
 @dataclass(frozen=True, slots=True)
@@ -392,10 +390,6 @@ def build_profile_badges(data: ChipProfileData) -> tuple[str, ...]:
     badges: list[str] = []
     if data.race_name:
         badges.append(f"HABILIDADES · {data.race_name}")
-    achievement_count = max(0, int(data.achievement_count))
-    achievement_total = max(achievement_count, int(data.achievement_total))
-    if achievement_count > 0:
-        badges.append(f"Conquistas • {achievement_count} de {achievement_total}")
     if data.daily_available:
         badges.append("_daily disponível")
     if data.recharge_available:

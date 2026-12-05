@@ -9,6 +9,7 @@ import discord
 from pymongo.errors import DuplicateKeyError
 
 from cogs.games import GamesCog, _RacePanelView, _RaceRerollConfirmView, _RebornConfirmView
+from cogs.games.chip_profile_renderer import build_profile_badges
 from cogs.games.commands.admin import _EconomyPanelView
 from cogs.games.commands.chip_admin import _AdminRaceModal
 from cogs.games.constants import RACE_COMMAND_NAMES
@@ -369,14 +370,35 @@ class BuckshotTests(IsolatedAsyncioTestCase):
             button for button in admin.walk_children()
             if isinstance(button, discord.ui.Button) and button.label == "Gerenciar habilidades"
         ]
-        self.assertEqual(len(admin_buttons), 1)
-        self.assertTrue(admin_buttons[0].disabled)
+        self.assertEqual(admin_buttons, [])
+        self.assertNotIn("habilidades", str(admin.to_components()).lower())
 
         await self.cog._set_user_race_key(44, 1, "sortudo", reset_state=True)
         await self.cog._set_user_race_active(44, 1, False)
         self.assertFalse((await self.cog._reroll_user_race(44, 1))[0])
         self.assertFalse(self.cog._is_user_race_active(44, 1))
         self.assertEqual(self.db._get_user_doc(44, 1), before)
+
+    async def test_chip_profile_hides_inactive_skills_and_keeps_achievement_progress(self):
+        self.seed(1, chips=120, race_key="preto", race_active=True)
+        member = self.members[1]
+        self.assertTrue(await self.cog._unlock_achievement(44, 1, "first_game"))
+
+        data = self.cog._build_chip_profile_data(member)
+        self.assertIsNone(data.race_name)
+        self.assertIn("_daily disponível", build_profile_badges(data))
+        card = str(self.cog._make_chip_balance_view(member).to_components())
+        self.assertNotIn("Raça", card)
+        self.assertNotIn("Conquistas", card)
+        self.assertIn("120", card)
+
+        with patch("config.GAMES_RACES_ENABLED", True):
+            self.assertIn("HABILIDADES · Preto", build_profile_badges(self.cog._build_chip_profile_data(member)))
+            await self.cog._set_user_race_active(44, 1, False)
+            self.assertIsNone(self.cog._build_chip_profile_data(member).race_name)
+            self.assertNotIn("Raça", str(self.cog._make_chip_balance_view(member).to_components()))
+
+        self.assertEqual(self.cog._get_unlocked_achievement_keys(44, 1), ["first_game"])
 
     async def test_paused_races_do_not_spend_or_apply_saved_effects(self):
         expiry = time.time() + 300

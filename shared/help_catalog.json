@@ -891,7 +891,7 @@
       "key": "economia",
       "category": "games",
       "group": "Staff",
-      "description": "Configura jogos, fichas e raças.",
+      "description": "Configura jogos e fichas.",
       "usage": "/economia",
       "search_terms": [
         "config economia",

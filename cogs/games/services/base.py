@@ -2417,16 +2417,14 @@ class GincanaBase:
 
 
     def _format_race_identity(self, guild_id: int, user_id: int) -> str:
+        if not self._is_user_race_active(guild_id, user_id):
+            return ""
         info = self._get_user_race_info(guild_id, user_id) or {}
         if not info:
             return ""
         emoji = str(info.get("emoji") or "").strip()
         name = str(info.get("name") or "").strip()
-        active = self._is_user_race_active(guild_id, user_id)
-        label = f"{emoji}{name}" if emoji else name
-        if label and not active:
-            label += " (desativada)"
-        return label
+        return f"{emoji}{name}" if emoji else name
 
     def _remember_race_panel_message(self, guild_id: int, user_id: int, message: discord.Message | None):
         if message is None:
@@ -4211,10 +4209,10 @@ class GincanaBase:
         except (TypeError, ValueError):
             weekly_delta = 0
 
-        race_info = self._get_user_race_info(guild_id, user_id) or {}
-        race_name = " ".join(str(race_info.get("name") or "").split()) or None
-        if race_name and not self._is_user_race_active(guild_id, user_id):
-            race_name = f"{race_name} (inativa)"
+        race_name = None
+        if self._is_user_race_active(guild_id, user_id):
+            race_info = self._get_user_race_info(guild_id, user_id) or {}
+            race_name = " ".join(str(race_info.get("name") or "").split()) or None
 
         try:
             daily_status = self.db.get_user_daily_status(guild_id, user_id) or {}
@@ -4226,11 +4224,6 @@ class GincanaBase:
         except Exception:
             recharge_available = False
 
-        unlocked_achievement_count = len(
-            self._get_unlocked_achievement_keys(guild_id, user_id)
-        )
-        achievement_total = len(self._achievement_catalog())
-
         return ChipProfileData(
             display_name=self._chip_profile_global_name(member),
             chips=int(self.db.get_user_chips(guild_id, user_id, default=CHIPS_INITIAL) or 0),
@@ -4238,8 +4231,6 @@ class GincanaBase:
             weekly_delta=weekly_delta,
             rank_position=self._chip_rank_cache.get_position(member.guild, user_id),
             race_name=race_name,
-            achievement_count=unlocked_achievement_count,
-            achievement_total=achievement_total,
             daily_available=daily_available,
             recharge_available=recharge_available,
         )
@@ -4287,11 +4278,6 @@ class GincanaBase:
             balance_lines.append(rank_text)
         balance_lines.append(f"🎁 **Diário**: {self._daily_bonus_text(guild_id, member.id)}")
         balance_lines.append(f"⏳ **Recarga**: {self._chip_recharge_compact_text(guild_id, member.id)}")
-        achievements = self._get_unlocked_achievements(guild_id, member.id)
-        if achievements:
-            balance_lines.append(f"🏆 **Conquistas:** {' • '.join(achievements)}")
-        if not race_identity:
-            balance_lines.append("**🧬 Raça:** Use **race** pra definir sua raça")
         if chips < 0:
             balance_lines.append("Ganhos futuros quitam a dívida primeiro")
 
