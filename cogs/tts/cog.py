@@ -3194,6 +3194,7 @@ class TTSVoice(ChatbotVoiceActionsMixin, TTSAudioMixin, commands.GroupCog, group
         tts_music_worker_unavailable: bool = False,
         chatbot_target_user_id: int | None = None,
         chatbot_before_effect: Callable[[], Awaitable[None]] | None = None,
+        only_if_disconnected: bool = False,
     ) -> Optional[discord.VoiceClient]:
         # Compatibilidade com callers anteriores ao sistema de incidentes.
         # O worker de áudio vive em outro módulo e uma troca unilateral do nome
@@ -3275,8 +3276,15 @@ class TTSVoice(ChatbotVoiceActionsMixin, TTSAudioMixin, commands.GroupCog, group
             # cerca de 30 s depois e iniciar um ciclo de desconexões forçadas.
             return {"self_deaf": should_self_deaf, "reconnect": False}
 
+        def _voice_slot_taken() -> bool:
+            return (self._get_bot_voice_state_channel(guild) is not None
+                    or self._get_voice_client_for_guild(guild) is not None)
+
         lock = self._get_voice_connect_lock(guild.id)
         async with lock:
+            if only_if_disconnected and _voice_slot_taken():
+                return None
+
             def _check_chatbot_destination() -> None:
                 if chatbot_target_user_id is None:
                     return
@@ -3351,7 +3359,20 @@ class TTSVoice(ChatbotVoiceActionsMixin, TTSAudioMixin, commands.GroupCog, group
                 if chatbot_before_effect is not None:
                     await chatbot_before_effect()
                 _check_chatbot_destination()
-                new_vc = await voice_channel.connect(**connect_kwargs)
+                if only_if_disconnected:
+                    if _voice_slot_taken() or self._music_should_own_voice(guild):
+                        return None
+                    connect_kwargs["timeout"] = 5.0
+                try:
+                    new_vc = await voice_channel.connect(**connect_kwargs)
+                except asyncio.CancelledError:
+                    if only_if_disconnected:
+                        # discord.py can leave the VoiceClient registered after a cancelled handshake.
+                        partial = self._get_voice_client_for_guild(guild)
+                        if partial is not None and self._voice_client_channel(partial) == voice_channel:
+                            with contextlib.suppress(Exception):
+                                await partial.disconnect(force=True)
+                    raise
                 self._remember_expected_voice_channel(guild.id, getattr(voice_channel, "id", None))
                 self._runtime_voice_restore_failures[guild.id] = 0
                 self._runtime_voice_restore_next_allowed_at[guild.id] = 0.0
@@ -3458,6 +3479,9 @@ class TTSVoice(ChatbotVoiceActionsMixin, TTSAudioMixin, commands.GroupCog, group
                 return await _fresh_connect()
 
             except Exception as e:
+                if only_if_disconnected:
+                    logger.debug("Entrada de voz do lobby indisponível | guild=%s", guild.id, exc_info=True)
+                    return None
                 if chatbot_target_user_id is not None:
                     if isinstance(e, (ChatbotVoiceActionBlocked, ValueError)):
                         raise

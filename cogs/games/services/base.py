@@ -293,6 +293,7 @@ class GincanaBase:
         self._dj_expirations: dict[tuple[int, int, int], float] = {}
         self._gincana_timed_effects_rehydrated: bool = False
         self._buckshot_sessions = {}
+        self._buckshot_lobby_voice = {}
         self._buckshot_recovery_task = None
         self._target_sessions: dict[int, dict] = {}
         self._target_last_used: dict[int, float] = {}

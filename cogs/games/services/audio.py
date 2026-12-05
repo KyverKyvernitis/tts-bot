@@ -1,9 +1,12 @@
 import asyncio
+import logging
 import random
 import time
+from dataclasses import dataclass
 from pathlib import Path
 
 import discord
+from discord.oggparse import OggStream
 
 from config import GUILD_IDS, MUTE_TOGGLE_WORD, OFF_COLOR, TRIGGER_WORD
 
@@ -22,6 +25,35 @@ from ..constants import (
     ROLETA_COST,
     ROLETA_JACKPOT_CHIPS,
 )
+
+
+log = logging.getLogger(__name__)
+
+
+class _BuckshotLobbySound(discord.AudioSource):
+    def __init__(self, path: Path):
+        with path.open("rb") as stream:
+            packets = list(OggStream(stream).iter_packets())
+        if len(packets) < 3 or not packets[0].startswith(b"OpusHead") or not packets[1].startswith(b"OpusTags"):
+            raise ValueError(f"Som Opus inválido: {path.name}")
+        self._packets = iter(packets[2:])
+        self.started = False
+
+    def read(self) -> bytes:
+        packet = next(self._packets, b"")
+        if packet:
+            self.started = True
+        return packet
+
+    def is_opus(self) -> bool:
+        return True
+
+
+@dataclass
+class _BuckshotLobbyVoice:
+    client: discord.VoiceClient
+    channel: discord.VoiceChannel
+    spin: _BuckshotLobbySound
 
 
 class GincanaAudioMixin:
@@ -88,7 +120,55 @@ class GincanaAudioMixin:
                             pass
 
                     asyncio.create_task(_delayed_disconnect(voice_client))
+        def _clear_buckshot_lobby_voice(self, guild_id: int) -> None:
+            previous = self._buckshot_lobby_voice.pop(guild_id, None)
+            if previous is not None and isinstance(previous.client.source, _BuckshotLobbySound):
+                previous.client.stop()
+
+        async def _play_buckshot_lobby_sfx(self, game, guild: discord.Guild, host: discord.Member) -> None:
+            channel = getattr(getattr(host, "voice", None), "channel", None)
+            if channel is None or not self._admitting(game):
+                return
+
+            try:
+                voice = guild.voice_client
+                bot_channel = getattr(getattr(getattr(guild, "me", None), "voice", None), "channel", None)
+                previous = self._buckshot_lobby_voice.get(guild.id)
+                if previous is not None and (
+                    voice is not previous.client or voice.channel != previous.channel or not voice.is_connected()
+                    or (bot_channel is not None and bot_channel != previous.channel)
+                ):
+                    self._clear_buckshot_lobby_voice(guild.id)
+                    previous = None
+
+                if previous is not None:
+                    if channel != previous.channel or not previous.spin.started:
+                        return
+                    sound = _BuckshotLobbySound(self._sfx_path("buckshot-reload.ogg"))
+                else:
+                    if voice is not None or bot_channel is not None:
+                        return
+                    tts = self.bot.get_cog("TTSVoice")
+                    if tts is None:
+                        return
+                    sound = _BuckshotLobbySound(self._sfx_path("buckshot-spin.ogg"))
+                    voice = await tts._ensure_connected(guild, channel, only_if_disconnected=True, defer_post_connect=True)
+
+                if (voice is None or not voice.is_connected() or voice.channel != channel
+                    or voice.is_playing() or voice.is_paused() or not self._admitting(game)
+                    or getattr(getattr(host, "voice", None), "channel", None) != channel):
+                    return
+                voice.play(sound)
+                if previous is None:
+                    self._buckshot_lobby_voice[guild.id] = _BuckshotLobbyVoice(voice, channel, sound)
+            except Exception:
+                log.debug("Buckshot %s: som de abertura indisponível", game.round_id, exc_info=True)
+
         async def _play_buckshot_sfx(self, guild: discord.Guild, voice_channel: discord.VoiceChannel) -> bool:
+            voice = guild.voice_client
+            if (voice is not None and voice.channel == voice_channel
+                and isinstance(getattr(voice, "source", None), _BuckshotLobbySound)):
+                voice.stop()
             return await self._play_sfx_file(guild, voice_channel, self._buckshot_sfx_path(), only_if_idle=True)
         async def _play_pinto_sfx(self, guild: discord.Guild, voice_channel: discord.VoiceChannel) -> bool:
             return await self._play_sfx_file(guild, voice_channel, self._pinto_sfx_path())

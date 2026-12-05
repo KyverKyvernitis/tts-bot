@@ -15,7 +15,7 @@ from ..services.buckshot_wallet import apply_step, awards, paid_entries, split_e
 
 log = logging.getLogger(__name__)
 LOBBY_SECONDS = 30
-BUTTON_FRAME_SECONDS = 0.5
+BUTTON_FRAME_SECONDS = 0.7
 SHOT_ANIMATION_SECONDS = 2.0
 SHOT_COLOR = discord.Color(0xED4245)
 RESULT_COLOR = discord.Color(0x992D22)
@@ -64,6 +64,7 @@ class _Round:
     timer: asyncio.Task | None = None
     finish: asyncio.Task | None = None
     opening: asyncio.Task | None = None
+    lobby_sound: asyncio.Task | None = None
     recovered: bool = False
 
     @property
@@ -240,6 +241,8 @@ class GincanaBuckshotMixin:
                 game.closes_at = delivered_deadline
                 await collection.update_one(game.identity, {"$set": {"panel_id": game.panel_id}})
                 self._arm_buckshot_timer(game)
+            if getattr(getattr(message.author, "voice", None), "channel", None) is not None:
+                game.lobby_sound = asyncio.create_task(self._play_buckshot_lobby_sfx(game, guild, message.author))
             if update_clock:
                 await self._refresh_buckshot_panel(game)
             await self._react_with_emoji(message, game.shot_icon, keep=True)
@@ -392,6 +395,8 @@ class GincanaBuckshotMixin:
         # Late clicks can still get a private reply until Discord replaces the controls.
         if game.timer and game.timer is not asyncio.current_task():
             game.timer.cancel()
+        if game.lobby_sound and not game.lobby_sound.done():
+            game.lobby_sound.cancel()
         game.finish = asyncio.create_task(self._finish_buckshot(game, reason, fired_by=fired_by))
 
     async def _finish_buckshot(self, game, reason, *, fired_by=None):
@@ -692,11 +697,13 @@ class GincanaBuckshotMixin:
         for game in games:
             game.phase = "closed"
             self._forget_buckshot(game)
-            tasks.extend((game.opening, game.timer, game.finish))
+            tasks.extend((game.opening, game.timer, game.finish, game.lobby_sound))
         pending = [t for t in tasks if t and t is not current and not t.done()]
         for task in pending:
             task.cancel()
         await asyncio.gather(*pending, return_exceptions=True)
+        for guild_id in list(self._buckshot_lobby_voice):
+            self._clear_buckshot_lobby_voice(guild_id)
         for game in games:
             async with game.lock:
                 pass

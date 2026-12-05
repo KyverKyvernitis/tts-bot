@@ -13,6 +13,7 @@ from cogs.games.games.alvo import _TargetJoinView
 from cogs.games.games.corrida import _RaceLobbyView
 from cogs.games.games.poker import PokerGame, PokerSelectionView
 from cogs.games.games.truco import TrucoGame, TrucoChallengeView, TrucoHandView
+from cogs.games.services.audio import _BuckshotLobbySound
 from cogs.games.services.buckshot_wallet import awards, paid_entries, split_entry
 from db import SettingsDB
 
@@ -113,7 +114,8 @@ class BuckshotTests(IsolatedAsyncioTestCase):
         self.db.coll, self.db.buckshot_rounds = Collection(), Collection()
         self.channel = Channel()
         self.members = {i: user(i) for i in (1, 2, 3)}
-        self.guild = SimpleNamespace(id=44, get_member=self.members.get, fetch_member=AsyncMock(side_effect=missing()))
+        self.guild = SimpleNamespace(id=44, get_member=self.members.get, fetch_member=AsyncMock(side_effect=missing()),
+                                     voice_client=None, me=SimpleNamespace(voice=None))
         self.channel.guild = self.guild
         self.bot = SimpleNamespace(get_guild=lambda _: self.guild, get_channel=lambda _: self.channel, is_ready=lambda: True)
         self.cogs = []
@@ -143,6 +145,32 @@ class BuckshotTests(IsolatedAsyncioTestCase):
         doc = {"type": "user", "guild_id": 44, "user_id": uid, **fields}
         self.db.user_cache[44, uid] = deepcopy(doc)
         self.db.coll.documents.append(deepcopy(doc))
+
+    def lobby_voice(self, channel):
+        voice = Mock(channel=channel, source=None)
+        voice.is_connected.return_value = True
+        voice.is_playing.return_value = False
+        voice.is_paused.return_value = False
+        voice.disconnect = AsyncMock()
+
+        def play(source):
+            voice.source = source
+
+        def stop():
+            voice.is_playing.return_value = False
+            voice.source = None
+
+        async def connect(guild, target, **kwargs):
+            self.assertEqual(target, channel)
+            guild.voice_client = voice
+            guild.me.voice = SimpleNamespace(channel=target)
+            return voice
+
+        voice.play.side_effect = play
+        voice.stop.side_effect = stop
+        tts = SimpleNamespace(_ensure_connected=AsyncMock(side_effect=connect))
+        self.bot.get_cog = Mock(return_value=tts)
+        return voice, tts
 
     async def open(self):
         self.assertTrue(await self.cog._handle_buckshot_trigger(self.message()))
@@ -356,6 +384,114 @@ class BuckshotTests(IsolatedAsyncioTestCase):
         vc.stop.assert_not_called()
         vc.move_to.assert_not_called()
 
+    async def test_opening_spin_then_reload_for_later_hosts_in_the_same_call(self):
+        channel = SimpleNamespace(id=10)
+        voice, tts = self.lobby_voice(channel)
+        for uid in (1, 3):
+            self.members[uid].voice = SimpleNamespace(channel=channel)
+        self.members[1].move_to = AsyncMock()
+        self.members[3].move_to = AsyncMock()
+
+        first = await self.open()
+        await first.lobby_sound
+        spin_sample = _BuckshotLobbySound(self.cog._sfx_path("buckshot-spin.ogg")).read()
+        self.assertEqual(voice.source.read(), spin_sample)
+        await first.view.join_round(self.interact(2))
+        with patch("cogs.games.games.buckshot.random.choice", return_value=2):
+            await self.finish(first)
+
+        reload_sample = _BuckshotLobbySound(self.cog._sfx_path("buckshot-reload.ogg")).read()
+        for uid, round_id in ((3, 101), (1, 102)):
+            self.cog._buckshot_last_used.clear()
+            self.assertTrue(await self.cog._handle_buckshot_trigger(self.message(uid, round_id)))
+            game = self.cog._buckshot_sessions[44]
+            await game.lobby_sound
+            self.assertEqual(voice.source.read(), reload_sample)
+            await self.finish(game)
+
+        tts._ensure_connected.assert_awaited_once_with(
+            self.guild, channel, only_if_disconnected=True, defer_post_connect=True,
+        )
+        self.assertEqual(voice.play.call_count, 3)
+        voice.disconnect.assert_not_awaited()
+        voice.move_to.assert_not_called()
+
+        moved_to = SimpleNamespace(id=11)
+        self.bot.user = SimpleNamespace(id=99)
+        self.cog._handle_gincana_voice_state_update = AsyncMock()
+        await self.cog.on_voice_state_update(
+            SimpleNamespace(id=99, guild=self.guild), SimpleNamespace(channel=channel), SimpleNamespace(channel=moved_to),
+        )
+        self.assertFalse(self.cog._buckshot_lobby_voice)
+        voice.stop.assert_called_once()
+
+    async def test_no_reload_when_the_spin_never_played(self):
+        channel = SimpleNamespace(id=10)
+        voice, _ = self.lobby_voice(channel)
+        self.members[1].voice = SimpleNamespace(channel=channel)
+        voice.play.side_effect = discord.ClientException("audio indisponível")
+        game = await self.open()
+        await game.lobby_sound
+        self.assertFalse(self.cog._buckshot_lobby_voice)
+        await self.finish(game)
+        self.cog._buckshot_last_used.clear()
+        voice.play.reset_mock(side_effect=True)
+
+        self.assertTrue(await self.cog._handle_buckshot_trigger(self.message(mid=101)))
+        game = self.cog._buckshot_sessions[44]
+        await game.lobby_sound
+        voice.play.assert_not_called()
+
+    async def test_opening_is_silent_when_already_in_a_local_or_remote_call(self):
+        channel = SimpleNamespace(id=10)
+        self.members[1].voice = SimpleNamespace(channel=channel)
+        voice, tts = self.lobby_voice(channel)
+        for client, voice_channel, round_id in ((voice, channel, 100), (None, SimpleNamespace(id=11), 101)):
+            self.guild.voice_client = client
+            self.guild.me.voice = SimpleNamespace(channel=voice_channel)
+            self.cog._buckshot_last_used.clear()
+            self.assertTrue(await self.cog._handle_buckshot_trigger(self.message(mid=round_id)))
+            game = self.cog._buckshot_sessions[44]
+            await game.lobby_sound
+            await self.finish(game)
+        tts._ensure_connected.assert_not_awaited()
+        voice.play.assert_not_called()
+        self.assertFalse(self.cog._buckshot_lobby_voice)
+
+    async def test_lobby_can_close_while_voice_connection_is_pending(self):
+        channel = SimpleNamespace(id=10)
+        self.members[1].voice = SimpleNamespace(channel=channel)
+        voice, tts = self.lobby_voice(channel)
+        connecting = asyncio.Event()
+
+        async def connect(*args, **kwargs):
+            connecting.set()
+            await asyncio.Future()
+
+        tts._ensure_connected.side_effect = connect
+        game = await self.open()
+        await asyncio.wait_for(connecting.wait(), 1)
+        self.assertEqual(game.phase, "open")
+        self.assertIsNotNone(game.message)
+        await self.finish(game)
+        self.assertTrue(game.lobby_sound.cancelled())
+        voice.play.assert_not_called()
+
+    async def test_shot_preempts_only_the_buckshot_lobby_sound_in_its_call(self):
+        channel = SimpleNamespace(id=10)
+        voice, _ = self.lobby_voice(channel)
+        self.guild.voice_client = voice
+        voice.source = _BuckshotLobbySound(self.cog._sfx_path("buckshot-reload.ogg"))
+        voice.is_playing.return_value = True
+        with patch("discord.FFmpegPCMAudio") as shot:
+            self.assertFalse(await self.cog._play_buckshot_sfx(self.guild, SimpleNamespace(id=11)))
+            voice.stop.assert_not_called()
+            self.assertTrue(await self.cog._play_buckshot_sfx(self.guild, channel))
+        voice.stop.assert_called_once()
+        voice.play.assert_called_once_with(shot.return_value)
+        voice.move_to.assert_not_called()
+        voice.disconnect.assert_not_awaited()
+
     async def test_other_game_panels_and_private_turns(self):
         stake_info = {"locked_participants": {1, 2}}
         alvo = _TargetJoinView(self.cog, 44, stake_info, self.guild)
@@ -567,8 +703,9 @@ class BuckshotTests(IsolatedAsyncioTestCase):
         self.assertIn("**Eliminado** <@1>", final)
         self.assertIn("**+25** <:emoji_64:1485043651292827788> do pote", final)
         self.assertIn("**+10** <:laranja:1487076933819830443> de bônus", final)
-        self.assertGreaterEqual(frames[1][0] - frames[0][0], 0.48)
-        self.assertGreaterEqual(frames[3][0] - frames[0][0], 1.48)
+        for left, right in zip(frames, frames[1:4]):
+            self.assertGreaterEqual(right[0] - left[0], 0.68)
+        self.assertGreaterEqual(frames[3][0] - frames[0][0], 2.08)
         self.assertGreaterEqual(frames[5][0] - frames[3][0], 1.98)
         self.assertEqual(self.db.get_user_chips(44, 2), 125)
         self.assertEqual(self.db.get_user_bonus_chips(44, 2), 10)

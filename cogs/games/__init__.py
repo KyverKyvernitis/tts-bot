@@ -1845,6 +1845,9 @@ class GamesCog(dcommands.Cog, GamesCore):
     @dcommands.Cog.listener()
     async def on_voice_state_update(self, member: discord.Member, before: discord.VoiceState, after: discord.VoiceState):
         try:
+            bot_id = getattr(getattr(self.bot, "user", None), "id", None)
+            if member.id == bot_id and before.channel is not None and before.channel != after.channel:
+                self._clear_buckshot_lobby_voice(member.guild.id)
             await self._handle_gincana_voice_state_update(member, before, after)
         except Exception as e:
             print(f"[games] erro no on_voice_state_update: {e!r}")
@@ -1881,6 +1884,7 @@ class GamesCog(dcommands.Cog, GamesCore):
         self._chip_rank_cache.drop_guild(guild.id)
         self._chip_profile_cache.drop_guild(guild.id)
         self._forget_guild_achievement_notice_groups(guild.id)
+        self._clear_buckshot_lobby_voice(guild.id)
 
     async def cog_unload(self):
         await self._close_buckshot_tasks()
