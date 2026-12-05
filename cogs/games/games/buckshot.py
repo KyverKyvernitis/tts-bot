@@ -15,11 +15,29 @@ from ..services.buckshot_wallet import apply_step, awards, paid_entries, split_e
 
 log = logging.getLogger(__name__)
 LOBBY_SECONDS = 30
+SHOT_ANIMATION_SECONDS = 2.0
+SHOT_COLOR = discord.Color(0xED4245)
+RESULT_COLOR = discord.Color(0x992D22)
 NO_MENTIONS = discord.AllowedMentions.none()
 RED_REVOLVER = "<:armavermelha:1578513777492492308>"
 SPINNING_REVOLVER = "<a:r_gun01:1484661880323838002>"
 GOLD_UZI = "<a:uzi:1487936659692458054>"
 GOLD_GUN = "<:gold:1487936417790431433>"
+
+
+def _buckshot_card(body, color):
+    view = discord.ui.LayoutView(timeout=None)
+    view.add_item(discord.ui.Container(discord.ui.TextDisplay(body), accent_color=color))
+    return view
+
+
+def _prize_range(values, emoji):
+    low, high = min(values), max(values)
+    if high == 0:
+        return ""
+    first_amount = f"+{low}" if low else "0"
+    amount = first_amount if low == high else f"{first_amount} a +{high}"
+    return f"**{amount}** {emoji}"
 
 
 @dataclass
@@ -62,8 +80,8 @@ class _Round:
         return "Buckshot dourado" if self.golden else "Buckshot"
 
     @property
-    def color(self):
-        return discord.Color.gold() if self.golden else discord.Color.blurple()
+    def lobby_color(self):
+        return discord.Color.gold() if self.golden else None
 
     @property
     def icon(self):
@@ -107,7 +125,7 @@ class _Lobby(discord.ui.LayoutView):
             f"-# {clock} <t:{math.ceil(game.closes_at)}:R>",
         ]
         self.add_item(discord.ui.Container(discord.ui.TextDisplay("\n".join(lines)),
-                                           discord.ui.ActionRow(self.join, self.start), accent_color=game.color))
+                                           discord.ui.ActionRow(self.join, self.start), accent_color=game.lobby_color))
 
     async def publish(self, send):
         try:
@@ -131,7 +149,7 @@ class _Lobby(discord.ui.LayoutView):
 
 class GincanaBuckshotMixin:
     def _admitting(self, game):
-        return (self._buckshot_sessions.get(game.guild_id) is game and game.phase in {"open", "countdown"}
+        return (self._buckshot_sessions.get(game.guild_id) is game and game.phase == "open"
                 and time.time() < game.closes_at)
 
     def _forget_buckshot(self, game):
@@ -242,7 +260,7 @@ class GincanaBuckshotMixin:
 
     async def _buckshot_click(self, interaction, game, *, start):
         try:
-            await interaction.response.defer(ephemeral=True, thinking=True)
+            await interaction.response.defer(ephemeral=True, thinking=not start)
         except discord.HTTPException:
             return
         try:
@@ -257,15 +275,11 @@ class GincanaBuckshotMixin:
                         reply = "As inscrições fecharam."
                     elif uid != game.owner_id and not self._is_staff_member(interaction.user):
                         reply = "Só quem abriu ou a staff pode atirar."
-                    elif game.phase == "countdown":
-                        reply = "A contagem já começou."
                     elif len(game.players) < 2:
                         reply = "Precisa de 2 jogadores."
                     else:
-                        game.phase = "countdown"
-                        game.closes_at = min(game.closes_at, time.time() + 3)
-                        self._arm_buckshot_timer(game)
-                        reply = f"{game.shot_icon} Disparo <t:{math.ceil(game.closes_at)}:R>."
+                        self._begin_buckshot_finish(game, "manual", fired_by=uid)
+                        return
             else:
                 reply = await self._join_buckshot(interaction, game)
         except Exception:
@@ -314,51 +328,82 @@ class GincanaBuckshotMixin:
                 parts.append(f"**−{temporary}** {self._CHIP_BONUS_EMOJI} temp.")
             return "Você entrou! " + " · ".join(parts)
 
-    def _begin_buckshot_finish(self, game, reason):
+    def _begin_buckshot_finish(self, game, reason, *, fired_by=None):
         if self._buckshot_sessions.get(game.guild_id) is not game or game.finish:
             return
         game.phase = "closing"
-        if game.view:
-            game.view.stop()
-        game.finish = asyncio.create_task(self._finish_buckshot(game, reason))
+        # Late clicks can still get a private reply until Discord replaces the controls.
+        if game.timer and game.timer is not asyncio.current_task():
+            game.timer.cancel()
+        game.finish = asyncio.create_task(self._finish_buckshot(game, reason, fired_by=fired_by))
 
-    async def _finish_buckshot(self, game, reason):
+    async def _finish_buckshot(self, game, reason, *, fired_by=None):
         delay = 2
-        while self._buckshot_sessions.get(game.guild_id) is game:
-            try:
-                async with game.lock:
-                    doc = await self.db.buckshot_rounds.find_one(game.identity)
-                    if doc is None:
-                        self._forget_buckshot(game)
-                        if reason == "opening" and game.channel:
-                            await game.channel.send("O Buckshot não abriu. Tenta de novo.")
-                        return
-                    if doc["phase"] == "open":
-                        entries = await paid_entries(self.db, game)
-                        eligible = sorted(entries)
-                        if len(eligible) < 2 or reason != "deadline":
-                            outcome = {"phase": "refund", "reason": reason}
-                        else:
-                            outcome = {"phase": "draw", "eliminated": random.choice(eligible)}
-                        await self.db.buckshot_rounds.update_one({**game.identity, "phase": "open"}, {"$set": outcome})
+        animation = voice = shot_frame = None
+        try:
+            while self._buckshot_sessions.get(game.guild_id) is game:
+                try:
+                    async with game.lock:
                         doc = await self.db.buckshot_rounds.find_one(game.identity)
-                    report, unlocked, notices = await self._settle_buckshot(game, doc)
-                    host_notes = notices.get(game.owner_id, [])
-                    report.extend(self._identify_public_race_notice(game.owner_id, n) for n in host_notes)
-                    if await self._publish_buckshot(game, report):
-                        notices.pop(game.owner_id, None)
-                    await self.db.buckshot_rounds.delete_one(game.identity)
-                    self._buckshot_last_used[game.guild_id] = time.time()
-                    self._forget_buckshot(game)
-                if not game.recovered:
-                    await self._send_buckshot_notices(game, unlocked, notices)
-                return
-            except asyncio.CancelledError:
-                raise
-            except Exception:
-                log.exception("Buckshot %s: erro ao fechar, nova tentativa em %s s", game.round_id, delay)
-                await asyncio.sleep(delay)
-                delay = min(60, delay * 2)
+                        if doc is None:
+                            self._forget_buckshot(game)
+                            if reason == "opening" and game.channel:
+                                await game.channel.send("O Buckshot não abriu. Tenta de novo.")
+                            return
+                        if doc["phase"] == "open":
+                            eligible = sorted(await paid_entries(self.db, game))
+                            if len(eligible) < 2 or reason not in {"deadline", "manual"}:
+                                outcome = {"phase": "refund", "reason": reason}
+                            else:
+                                outcome = {"phase": "draw", "eliminated": random.choice(eligible)}
+                                if fired_by is not None:
+                                    outcome["fired_by"] = fired_by
+                            await self.db.buckshot_rounds.update_one(
+                                {**game.identity, "phase": "open"}, {"$set": outcome}
+                            )
+                            doc = await self.db.buckshot_rounds.find_one(game.identity)
+
+                        trigger_user = doc.get("fired_by")
+                        if trigger_user and not game.recovered and animation is None:
+                            shot_frame = asyncio.Event()
+                            animation = asyncio.create_task(self._animate_buckshot_shot(game, trigger_user, shot_frame))
+
+                        report, unlocked, notices = await self._settle_buckshot(game, doc)
+                        cancelled = doc["phase"] == "refund"
+                        if not cancelled and not game.recovered and not doc.get("voice_checked") and voice is None:
+                            voice = asyncio.create_task(self._apply_buckshot_voice_effect(game, doc["eliminated"], shot_frame))
+                        if animation is not None:
+                            await animation
+                        left_call = bool(doc.get("voice_done"))
+                        if voice is not None and (animation is None or voice.done()):
+                            left_call = await voice or left_call
+                        if left_call:
+                            report[1] += " · saiu da call"
+
+                        host_notes = notices.get(game.owner_id, [])
+                        report.extend(self._identify_public_race_notice(game.owner_id, n) for n in host_notes)
+                        color = game.lobby_color if cancelled else RESULT_COLOR
+                        if await self._publish_buckshot(game, report, color):
+                            notices.pop(game.owner_id, None)
+                        self._buckshot_last_used[game.guild_id] = time.time()
+                        # Let the bounded voice action finish without delaying the result card.
+                        if voice is not None:
+                            await voice
+                        await self.db.buckshot_rounds.delete_one(game.identity)
+                        self._forget_buckshot(game)
+                    if not game.recovered:
+                        await self._send_buckshot_notices(game, unlocked, notices)
+                    return
+                except Exception:
+                    log.exception("Buckshot %s: erro ao fechar, nova tentativa em %s s", game.round_id, delay)
+                    await asyncio.sleep(delay)
+                    delay = min(60, delay * 2)
+        finally:
+            pending = [task for task in (animation, voice) if task is not None and not task.done()]
+            for task in pending:
+                task.cancel()
+            if pending:
+                await asyncio.gather(*pending, return_exceptions=True)
 
     async def _settle_buckshot(self, game, doc):
         gid = game.guild_id
@@ -375,7 +420,7 @@ class GincanaBuckshotMixin:
         reduced = not cancelled and doc["golden"] and not golden
         costs = {uid: split_entry(spend, 30 - BUCKSHOT_STAKE if reduced else 0) for uid, spend in entries.items()}
         eliminated = doc.get("eliminated")
-        payouts = {} if cancelled else awards({uid: pair[0] for uid, pair in costs.items()}, eliminated, golden)
+        prizes = {} if cancelled else awards({uid: pair[0] for uid, pair in costs.items()}, eliminated, golden)
         unlocked = []
         notices = {}
         refunds = []
@@ -387,8 +432,10 @@ class GincanaBuckshotMixin:
                 refunded = 0
                 if reduced:
                     refunded = await wallet._refund_entry_spend(gid, uid, difference, reason="Ajuste do Buckshot dourado")
-                won = uid != eliminated
-                normal, bonus = payouts.get(uid, (0, 0))
+                prize = prizes.get(uid)
+                won = prize is not None
+                normal = spent["chips"] + prize.pot_chips if won else 0
+                bonus = spent["bonus"] + prize.pot_bonus + prize.round_bonus if won else 0
                 if normal:
                     await wallet._change_user_chips(gid, uid, normal, reason="Vitória no buckshot")
                 if bonus:
@@ -430,31 +477,64 @@ class GincanaBuckshotMixin:
                 report.append(f"{self._CHIP_GAIN_EMOJI} {refund_text}")
         else:
             game.golden = bool(golden)
-            normal_gains = [normal - costs[uid][0]["chips"] for uid, (normal, _) in payouts.items()]
-            bonus_gains = [bonus - costs[uid][0]["bonus"] for uid, (_, bonus) in payouts.items()]
-            prizes = []
-            for gains, emoji in ((normal_gains, self._CHIP_GAIN_EMOJI), (bonus_gains, self._CHIP_BONUS_EMOJI)):
-                low, high = min(gains), max(gains)
-                if high > 0:
-                    shown = f"+{low}" if low == high else f"{low:+d} a +{high}"
-                    prizes.append(f"**{shown}** {emoji}")
-            report = [f"{game.shot_icon} {game.title}", f"**Eliminado** <@{eliminated}>",
-                      "**Por sobrevivente** " + " · ".join(prizes) + " · entrada de volta"]
+            pot = " e ".join(filter(None, (
+                _prize_range([prize.pot_chips for prize in prizes.values()], self._CHIP_GAIN_EMOJI),
+                _prize_range([prize.pot_bonus for prize in prizes.values()], self._CHIP_BONUS_EMOJI),
+            )))
+            bonus = _prize_range([prize.round_bonus for prize in prizes.values()], self._CHIP_BONUS_EMOJI)
+            report = [
+                f"{game.shot_icon} {game.title}",
+                f"**Eliminado** <@{eliminated}>",
+                f"**Por sobrevivente** {pot} do pote · {bonus} de bônus",
+                "-# Entrada de volta.",
+            ]
             if reduced:
                 adjustment = f"-# Dourado encerrou · Entrada {self._chip_amount(game.stake)}"
                 if not expired_bonus:
                     adjustment += f" · {self._chip_amount(30 - game.stake)} de volta"
                 report.append(adjustment)
-            if not doc.get("voice_checked") and not game.recovered:
-                await self.db.buckshot_rounds.update_one(game.identity, {"$set": {"voice_checked": True}})
-                if await self._buckshot_voice(game, eliminated):
-                    await self.db.buckshot_rounds.update_one(game.identity, {"$set": {"voice_done": True}})
-                    doc["voice_done"] = True
-            if doc.get("voice_done"):
-                report[1] += " · saiu da call"
         if expired_bonus:
             report.append(f"-# {self._CHIP_BONUS_EMOJI} Bônus temporário expirou.")
         return report, unlocked, notices
+
+    async def _animate_buckshot_shot(self, game, uid, shot_frame):
+        loop = asyncio.get_running_loop()
+        title = f"## {game.title}\n"
+        first = _buckshot_card(f"{title}{game.shot_icon} <@{uid}> puxou o gatilho…", SHOT_COLOR)
+        second = _buckshot_card(f"{title}💥{RED_REVOLVER} <@{uid}> disparou!", SHOT_COLOR)
+        try:
+            async with game.edit_lock:
+                if game.message is None:
+                    return
+                await asyncio.wait_for(game.message.edit(view=first, allowed_mentions=NO_MENTIONS), 1.0)
+                ends_at = loop.time() + SHOT_ANIMATION_SECONDS
+                await asyncio.sleep(SHOT_ANIMATION_SECONDS / 2)
+                try:
+                    await asyncio.wait_for(
+                        game.message.edit(view=second, allowed_mentions=NO_MENTIONS),
+                        max(0.0, ends_at - loop.time()),
+                    )
+                except Exception:
+                    log.debug("Buckshot %s: segundo quadro indisponível", game.round_id, exc_info=True)
+                shot_frame.set()
+                await asyncio.sleep(max(0.0, ends_at - loop.time()))
+        except Exception:
+            log.debug("Buckshot %s: animação indisponível", game.round_id, exc_info=True)
+        finally:
+            shot_frame.set()
+
+    async def _apply_buckshot_voice_effect(self, game, uid, shot_frame):
+        if shot_frame is not None:
+            await shot_frame.wait()
+        moved = False
+        try:
+            await self.db.buckshot_rounds.update_one(game.identity, {"$set": {"voice_checked": True}})
+            moved = await self._buckshot_voice(game, uid)
+            if moved:
+                await self.db.buckshot_rounds.update_one(game.identity, {"$set": {"voice_done": True}})
+        except Exception:
+            log.debug("Buckshot %s: efeito de voz indisponível", game.round_id, exc_info=True)
+        return moved
 
     async def _buckshot_voice(self, game, uid):
         guild = self.bot.get_guild(game.guild_id)
@@ -477,15 +557,14 @@ class GincanaBuckshotMixin:
         except Exception:
             return False
 
-    async def _publish_buckshot(self, game, report):
+    async def _publish_buckshot(self, game, report, color):
         try:
             channel = game.channel or self.bot.get_channel(game.channel_id) or await self.bot.fetch_channel(game.channel_id)
             if getattr(getattr(channel, "guild", None), "id", game.guild_id) != game.guild_id:
                 return False
             game.channel = channel
-            view = discord.ui.LayoutView(timeout=None)
             body = "\n".join([f"## {report[0]}", *report[1:]])
-            view.add_item(discord.ui.Container(discord.ui.TextDisplay(body), accent_color=game.color))
+            view = _buckshot_card(body, color)
             async with game.edit_lock:
                 message = game.message or (channel.get_partial_message(game.panel_id) if game.panel_id else None)
                 if message:

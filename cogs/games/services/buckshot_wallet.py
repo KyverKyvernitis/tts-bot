@@ -1,5 +1,6 @@
 """Run the existing game rules in memory, then commit one player's changes and receipt together."""
 from copy import deepcopy
+from dataclasses import dataclass
 
 from db import SettingsDB
 from .base import GincanaBase
@@ -84,14 +85,30 @@ def split_entry(spend, reduction):
     return used, refund
 
 
+@dataclass(frozen=True)
+class _Prize:
+    pot_chips: int
+    pot_bonus: int
+    round_bonus: int
+
+
 def awards(entries, eliminated, golden):
+    """Split the gains by source, excluding each winner's returned entry."""
     winners = sorted(set(entries) - {eliminated})
     count = len(winners)
     extra = 10 if count >= 4 else 5 if count >= 2 else 0
+    fixed_bonus = 25 if golden else 10
+    lost_entry = entries[eliminated]
+
     def share(total, index):
         amount, remainder = divmod(total, count)
         return amount + int(index < remainder)
-    return {uid: (entries[uid]["chips"] + share(entries[eliminated]["chips"], i),
-                  entries[uid]["bonus"] + share(entries[eliminated]["bonus"], i)
-                  + share(extra, i) + (25 if golden else 10))
-            for i, uid in enumerate(winners)}
+
+    return {
+        uid: _Prize(
+            pot_chips=share(lost_entry["chips"], index),
+            pot_bonus=share(lost_entry["bonus"], index),
+            round_bonus=fixed_bonus + share(extra, index),
+        )
+        for index, uid in enumerate(winners)
+    }
