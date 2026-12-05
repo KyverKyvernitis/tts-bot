@@ -12,6 +12,7 @@ from zoneinfo import ZoneInfo
 import discord
 from discord.ext import commands
 
+import config
 from config import OFF_COLOR, ON_COLOR
 from ..chip_profile_renderer import ChipProfileData
 from ..constants import (
@@ -21,6 +22,7 @@ from ..constants import (
     CHIPS_RESET_HOURS,
     CHIPS_RESET_SECONDS,
     CHIPS_MENDIGAR_COOLDOWN_SECONDS,
+    RACE_COMMAND_NAMES,
     RACE_REROLL_COST,
     RACE_SPECIAL_DEFAULT_CHANCE,
     RACE_SPECIAL_SORTUDO_CHANCE,
@@ -637,6 +639,8 @@ class GincanaBase:
         *,
         trigger_hint: str | None = None,
     ) -> bool:
+        if not config.GAMES_RACES_ENABLED and (trigger_hint or "").partition(" ")[0] in RACE_COMMAND_NAMES:
+            return False
         guild = ctx.guild
         if guild is None:
             await ctx.reply(
@@ -734,6 +738,8 @@ class GincanaBase:
         *,
         now: float | None = None,
     ) -> int:
+        if not config.GAMES_RACES_ENABLED:
+            return 0
         doc = self.db._get_user_doc(guild_id, user_id)
         expires_at = float(doc.get("race_skill_coinflip_temp_expires_at", 0.0) or 0.0)
         if expires_at <= float(time.time() if now is None else now):
@@ -1003,6 +1009,11 @@ class GincanaBase:
             race_note=race_note,
         )
 
+    def _chip_profile_reset_fields(self) -> tuple[str, ...]:
+        if not config.GAMES_RACES_ENABLED:
+            return ("chip_history",)
+        return ("race_key", "race_active", *self._RACE_RUNTIME_FIELDS, *self._CHIP_HISTORY_RESET_FIELDS)
+
     async def _force_reset_chips(self, guild_id: int, user_id: int, *, amount: int = CHIPS_DEFAULT) -> int:
         async with self._achievement_lock(guild_id, user_id):
             doc = self.db._get_user_doc(guild_id, user_id)
@@ -1014,21 +1025,15 @@ class GincanaBase:
             doc["negative_balance_authorized"] = False
             doc["chip_week_key"] = ""
             doc["chip_week_delta"] = 0
-            doc.pop("race_key", None)
-            doc.pop("race_active", None)
             doc.pop("game_achievements", None)
-            for field in (*self._RACE_RUNTIME_FIELDS, *self._CHIP_HISTORY_RESET_FIELDS):
+            unset_fields = self._chip_profile_reset_fields()
+            for field in unset_fields:
                 doc.pop(field, None)
             await self.db._save_user_doc(
                 guild_id,
                 user_id,
                 doc,
-                unset_fields=(
-                    "race_key",
-                    "race_active",
-                    *self._RACE_RUNTIME_FIELDS,
-                    *self._CHIP_HISTORY_RESET_FIELDS,
-                ),
+                unset_fields=unset_fields,
             )
             await self.db.clear_user_game_achievements(guild_id, user_id)
             self._forget_achievement_notice_groups(guild_id, user_id)
@@ -1050,21 +1055,15 @@ class GincanaBase:
             doc["chip_week_delta"] = 0
             doc["game_stats"] = {}
             doc["has_chip_activity"] = False
-            doc.pop("race_key", None)
-            doc.pop("race_active", None)
             doc.pop("game_achievements", None)
-            for field in (*self._RACE_RUNTIME_FIELDS, *self._CHIP_HISTORY_RESET_FIELDS):
+            unset_fields = self._chip_profile_reset_fields()
+            for field in unset_fields:
                 doc.pop(field, None)
             await self.db._save_user_doc(
                 guild_id,
                 user_id,
                 doc,
-                unset_fields=(
-                    "race_key",
-                    "race_active",
-                    *self._RACE_RUNTIME_FIELDS,
-                    *self._CHIP_HISTORY_RESET_FIELDS,
-                ),
+                unset_fields=unset_fields,
             )
             await self.db.clear_user_game_achievements(guild_id, user_id)
             self._forget_achievement_notice_groups(guild_id, user_id)
@@ -2474,6 +2473,8 @@ class GincanaBase:
         return raw if raw in self._race_catalog() else ""
 
     def _is_user_race_active(self, guild_id: int, user_id: int) -> bool:
+        if not config.GAMES_RACES_ENABLED:
+            return False
         race_key = self._get_user_race_key(guild_id, user_id)
         if not race_key:
             return False
@@ -2514,6 +2515,8 @@ class GincanaBase:
         return random.choice(choices)
 
     async def _set_user_race_key(self, guild_id: int, user_id: int, race_key: str | None, *, reset_state: bool = False):
+        if not config.GAMES_RACES_ENABLED:
+            return
         doc = self.db._get_user_doc(guild_id, user_id)
         key = str(race_key or "").strip().lower()
         unset_fields: list[str] = []
@@ -2537,6 +2540,8 @@ class GincanaBase:
         )
 
     async def _set_user_race_active(self, guild_id: int, user_id: int, active: bool):
+        if not config.GAMES_RACES_ENABLED:
+            return
         doc = self.db._get_user_doc(guild_id, user_id)
         if not self._get_user_race_key(guild_id, user_id):
             doc.pop("race_active", None)
@@ -2548,6 +2553,8 @@ class GincanaBase:
         await self._set_user_race_key(guild_id, user_id, None, reset_state=True)
 
     async def _roll_user_race(self, guild_id: int, user_id: int, *, exclude_current: bool = False) -> str:
+        if not config.GAMES_RACES_ENABLED:
+            return ""
         current = self._get_user_race_key(guild_id, user_id)
         chosen = self._pick_race_key(current, exclude_current=exclude_current)
         await self._set_user_race_key(guild_id, user_id, chosen, reset_state=True)
@@ -2561,6 +2568,8 @@ class GincanaBase:
         cost: int = RACE_REROLL_COST,
     ) -> tuple[bool, str, int]:
         """Cobra fichas normais e troca a raça no mesmo documento persistido."""
+        if not config.GAMES_RACES_ENABLED:
+            return False, "", int(self.db.get_user_chips(guild_id, user_id, default=CHIPS_INITIAL) or 0)
         guild_id = int(guild_id)
         user_id = int(user_id)
         reroll_cost = max(0, int(cost))
@@ -2607,7 +2616,10 @@ class GincanaBase:
             return True, chosen, normal_chips - reroll_cost
 
     def _race_is(self, guild_id: int, user_id: int, race_key: str) -> bool:
-        return self._get_user_race_key(guild_id, user_id) == str(race_key or "").strip().lower() and self._is_user_race_active(guild_id, user_id)
+        return (
+            self._is_user_race_active(guild_id, user_id)
+            and self._get_user_race_key(guild_id, user_id) == str(race_key or "").strip().lower()
+        )
 
     def _race_progress_lock(self, guild_id: int, user_id: int) -> asyncio.Lock:
         key = (int(guild_id), int(user_id))
@@ -2771,6 +2783,8 @@ class GincanaBase:
                 return True
 
     async def _claim_coinflip_jackpot_bonus(self, guild_id: int, user_id: int) -> int:
+        if not config.GAMES_RACES_ENABLED:
+            return 0
         guild_id, user_id = int(guild_id), int(user_id)
         awarded = 0
         async with self._race_progress_lock(guild_id, user_id):
@@ -2928,19 +2942,20 @@ class GincanaBase:
             victim_doc["has_chip_activity"] = True
             thief_doc["chips"] = int(thief_doc.get("chips", CHIPS_INITIAL) or 0) + amount
             thief_doc["has_chip_activity"] = True
-            robberies = list(victim_doc.get("race_ordinary_robberies", []) or [])
-            robberies.append(
-                {
-                    "event_id": event_id,
-                    "ts": event_ts,
-                    "thief_id": thief_id,
-                    "amount": amount,
-                    "normal": normal_taken,
-                    "bonus": bonus_taken,
-                    "resolved": False,
-                }
-            )
-            victim_doc["race_ordinary_robberies"] = robberies[-10:]
+            if config.GAMES_RACES_ENABLED:
+                robberies = list(victim_doc.get("race_ordinary_robberies", []) or [])
+                robberies.append(
+                    {
+                        "event_id": event_id,
+                        "ts": event_ts,
+                        "thief_id": thief_id,
+                        "amount": amount,
+                        "normal": normal_taken,
+                        "bonus": bonus_taken,
+                        "resolved": False,
+                    }
+                )
+                victim_doc["race_ordinary_robberies"] = robberies[-10:]
             try:
                 await self.db._save_user_doc(guild_id, victim_id, victim_doc)
                 await self.db._save_user_doc(guild_id, thief_id, thief_doc)
@@ -3686,7 +3701,7 @@ class GincanaBase:
         amount: int,
     ) -> int:
         requested = max(0, int(amount))
-        if requested <= 0:
+        if not config.GAMES_RACES_ENABLED or requested <= 0:
             return 0
         async with self._chip_economy_lock(guild_id, user_id):
             doc = self.db._get_user_doc(guild_id, user_id)
@@ -3989,6 +4004,8 @@ class GincanaBase:
         return True, self._limited_action_state(guild_id, user_id, storage_key=storage_key, limit=limit, window_seconds=window_seconds)
 
     async def _sync_sortudo_blessings(self, guild_id: int, user_id: int) -> dict[str, float | int]:
+        if not config.GAMES_RACES_ENABLED:
+            return {"charges": 0, "capacity": 2, "started_at": 0.0, "remaining": 0.0}
         now = float(time.time())
         doc = self.db._get_user_doc(guild_id, user_id)
         has_new_fields = "race_sortudo_blessing_charges" in doc or "race_sortudo_blessing_started_at" in doc
@@ -4619,7 +4636,10 @@ class GincanaBase:
             current_bonus = self._get_user_bonus_chips(guild_id, user_id)
             doc = self.db._get_user_doc(guild_id, user_id)
             now = float(time.time())
-            temporary_expires_at = float(doc.get("race_skill_coinflip_temp_expires_at", 0.0) or 0.0)
+            temporary_expires_at = (
+                float(doc.get("race_skill_coinflip_temp_expires_at", 0.0) or 0.0)
+                if config.GAMES_RACES_ENABLED else 0.0
+            )
             current_temporary = (
                 max(0, int(doc.get("race_skill_coinflip_temp_bonus", 0) or 0))
                 if temporary_expires_at > now
@@ -4641,20 +4661,20 @@ class GincanaBase:
             # jogos diferentes intercale o débito de bônus e o débito normal.
             doc["chips"] = int(projected_chips)
             doc["bonus_chips"] = int(projected_bonus)
-            if current_temporary - use_temporary > 0 and temporary_expires_at > now:
-                doc["race_skill_coinflip_temp_bonus"] = int(current_temporary - use_temporary)
-            else:
-                doc.pop("race_skill_coinflip_temp_bonus", None)
-                doc.pop("race_skill_coinflip_temp_expires_at", None)
+            unset_fields = ()
+            if config.GAMES_RACES_ENABLED:
+                unset_fields = ("race_skill_coinflip_temp_bonus", "race_skill_coinflip_temp_expires_at")
+                if current_temporary > use_temporary and temporary_expires_at > now:
+                    doc["race_skill_coinflip_temp_bonus"] = current_temporary - use_temporary
+                else:
+                    for field in unset_fields:
+                        doc.pop(field, None)
             doc["has_chip_activity"] = True
             await self.db._save_user_doc(
                 guild_id,
                 user_id,
                 doc,
-                unset_fields=(
-                    "race_skill_coinflip_temp_bonus",
-                    "race_skill_coinflip_temp_expires_at",
-                ),
+                unset_fields=unset_fields,
             )
             if spend_receipt is not None:
                 period, period_key = self._race_period_info()

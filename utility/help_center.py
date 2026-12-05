@@ -11,6 +11,7 @@ from collections.abc import Awaitable, Callable
 import discord
 from discord import app_commands
 
+import config
 from cogs.tts.utils.app_commands import slash_mention
 
 
@@ -106,10 +107,14 @@ def _load_help_catalog() -> tuple[tuple[HelpCategory, ...], tuple[HelpEntry, ...
         if not isinstance(item, dict):
             continue
         category_raw = item.get("category")
+        key = str(item.get("key") or "").strip()
+        group = str(item.get("group") or "").strip()
+        if not config.GAMES_RACES_ENABLED and (key == "race" or group == "Skills de raça"):
+            continue
         entries.append(HelpEntry(
-            key=str(item.get("key") or "").strip(),
+            key=key,
             category=str(category_raw).strip() if category_raw is not None else None,
-            group=str(item.get("group") or "").strip(),
+            group=group,
             description=str(item.get("description") or "").strip(),
             usage=str(item.get("usage") or "").strip(),
             search_terms=_catalog_strings(item.get("search_terms")),

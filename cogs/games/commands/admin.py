@@ -321,6 +321,7 @@ class _EconomyPanelView(discord.ui.LayoutView):
             label="Gerenciar habilidades",
             emoji="🧬",
             style=discord.ButtonStyle.secondary,
+            disabled=not config.GAMES_RACES_ENABLED,
         )
         race_button.callback = self._manage_race
         reset_user_button = discord.ui.Button(
@@ -347,11 +348,12 @@ class _EconomyPanelView(discord.ui.LayoutView):
             else "Todos os canais"
         )
         mode_text = "Somente comandos" if mode == "commands" else "Triggers + comandos"
+        example = "race" if config.GAMES_RACES_ENABLED else "buckshot"
         if mode == "commands":
-            mode_example = f"Use `{prefix}roleta`, `{prefix}daily` e `{prefix}race`"
+            mode_example = f"Use `{prefix}roleta`, `{prefix}daily` e `{prefix}{example}`"
         else:
             mode_example = (
-                f"Use `roleta`, `daily` e `race`, ou `{prefix}roleta`, `{prefix}daily` e `{prefix}race`"
+                f"Use `roleta`, `daily` e `{example}`, ou `{prefix}roleta`, `{prefix}daily` e `{prefix}{example}`"
             )
 
         config_items: list[discord.ui.Item] = [
@@ -442,6 +444,9 @@ class _EconomyPanelView(discord.ui.LayoutView):
             await interaction.response.send_modal(self.cog._make_chip_adjust_modal(self.opener_id))
 
     async def _manage_race(self, interaction: discord.Interaction):
+        if not config.GAMES_RACES_ENABLED:
+            await interaction.response.defer()
+            return
         if await self._validate(interaction) is not None:
             await interaction.response.send_modal(self.cog._make_chip_race_modal(self.opener_id))
 

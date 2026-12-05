@@ -8,7 +8,10 @@ from unittest.mock import AsyncMock, Mock, patch
 import discord
 from pymongo.errors import DuplicateKeyError
 
-from cogs.games import GamesCog
+from cogs.games import GamesCog, _RacePanelView, _RaceRerollConfirmView, _RebornConfirmView
+from cogs.games.commands.admin import _EconomyPanelView
+from cogs.games.commands.chip_admin import _AdminRaceModal
+from cogs.games.constants import RACE_COMMAND_NAMES
 from cogs.games.games.alvo import _TargetJoinView
 from cogs.games.games.corrida import _RaceLobbyView
 from cogs.games.games.poker import PokerGame, PokerSelectionView
@@ -285,7 +288,8 @@ class BuckshotTests(IsolatedAsyncioTestCase):
         expiry = time.time() + 300
         self.seed(1, chips=50, bonus_chips=7, race_key="sortudo", race_skill_changefate_golden_until=expiry,
                   race_skill_coinflip_temp_bonus=11, race_skill_coinflip_temp_expires_at=expiry)
-        game = await self.open()
+        with patch("config.GAMES_RACES_ENABLED", True):
+            game = await self.open()
         self.assertEqual(game.stake, 30)
         self.assertEqual(self.db.get_user_chips(44, 1), 38)
         await self.cog._close_buckshot_tasks()
@@ -298,6 +302,7 @@ class BuckshotTests(IsolatedAsyncioTestCase):
         self.assertEqual(doc["race_skill_changefate_golden_until"], expiry)
         self.assertIn("reiniciou", str(self.channel.posts[0].view.to_components()))
 
+    @patch("config.GAMES_RACES_ENABLED", True)
     async def test_expired_changefate_charges_normal_price(self):
         self.seed(1, chips=100, race_key="sortudo", race_skill_changefate_golden_until=time.time()+200)
         game = await self.open()
@@ -313,6 +318,7 @@ class BuckshotTests(IsolatedAsyncioTestCase):
         self.assertIn("Dourado encerrou · Entrada **25", result)
         self.assertIn("**5 <:emoji_63:1485041721573249135>** de volta", result)
 
+    @patch("config.GAMES_RACES_ENABLED", True)
     async def test_valid_changefate_and_joker(self):
         self.seed(1, chips=100, race_key="sortudo", race_skill_changefate_golden_until=time.time()+100)
         self.seed(2, chips=100, race_key="coringa", race_skill_joker_until=time.time()+100)
@@ -330,6 +336,94 @@ class BuckshotTests(IsolatedAsyncioTestCase):
         self.assertEqual(self.db.get_user_bonus_chips(44, 1), 25)
         self.assertEqual(self.db.get_user_game_stats(44, 1)["buckshot_golden_survivals"], 1)
         self.assertEqual(game.message.view.to_components()[0]["accent_color"], 0x992D22)
+
+    async def test_paused_races_leave_commands_and_old_controls_inert(self):
+        self.seed(1, chips=100, race_key="fenix", race_active=True)
+        before = deepcopy(self.db._get_user_doc(44, 1))
+        message = self.message()
+        ctx = SimpleNamespace(guild=self.guild, channel=self.channel, author=self.members[1], message=message,
+                              reply=AsyncMock())
+        for command in GamesCog.__cog_commands__:
+            if command.name in RACE_COMMAND_NAMES:
+                await command.callback(self.cog, ctx)
+        ctx.reply.assert_not_awaited()
+        for alias in ("race", "raça", "habilidades"):
+            message.content = alias
+            self.assertTrue(await self.cog._handle_race_trigger(message))
+        self.assertEqual(self.channel.posts, [])
+
+        panel = _RacePanelView(self.cog, guild_id=44, user_id=1)
+        reroll = _RaceRerollConfirmView(panel, confirmation_token=1, normal_balance=100)
+        reborn = _RebornConfirmView(self.cog, guild_id=44, user_id=1, mode="normal_to_bonus",
+                                   amount=100, command_prefix="_")
+        admin = _EconomyPanelView(self.cog, guild=self.guild, opener_id=1)
+        modal = _AdminRaceModal(self.cog, opener_id=1)
+        for callback in (panel._toggle_race, panel._reroll, reroll._continue, reborn._continue,
+                         admin._manage_race, modal.on_submit):
+            interaction = self.interact(1)
+            await callback(interaction)
+            interaction.response.defer.assert_awaited_once()
+        admin_buttons = [
+            button for button in admin.walk_children()
+            if isinstance(button, discord.ui.Button) and button.label == "Gerenciar habilidades"
+        ]
+        self.assertEqual(len(admin_buttons), 1)
+        self.assertTrue(admin_buttons[0].disabled)
+
+        await self.cog._set_user_race_key(44, 1, "sortudo", reset_state=True)
+        await self.cog._set_user_race_active(44, 1, False)
+        self.assertFalse((await self.cog._reroll_user_race(44, 1))[0])
+        self.assertFalse(self.cog._is_user_race_active(44, 1))
+        self.assertEqual(self.db._get_user_doc(44, 1), before)
+
+    async def test_paused_races_do_not_spend_or_apply_saved_effects(self):
+        expiry = time.time() + 300
+        self.seed(1, chips=100, bonus_chips=3, race_key="sortudo", race_active=True,
+                  race_sortudo_blessing_charges=2, race_skill_changefate_golden_until=expiry,
+                  race_skill_coinflip_temp_bonus=25, race_skill_coinflip_temp_expires_at=expiry)
+        self.seed(2, chips=100, race_key="coringa", race_active=True, race_skill_joker_until=expiry)
+        self.seed(3, chips=100, race_key="fenix", race_active=True, race_state={"fenix": {"embers": 2}})
+        saved = {
+            uid: {key: deepcopy(value) for key, value in self.db._get_user_doc(44, uid).items()
+                  if key.startswith("race_")}
+            for uid in (1, 2, 3)
+        }
+        game = await self.open()
+        self.assertEqual(self.db.get_user_chips(44, 1), 78)
+        self.assertEqual(game.stake, 25)
+        for uid in (2, 3):
+            await game.view.join_round(self.interact(uid))
+        with patch("cogs.games.games.buckshot.random.choice", return_value=2):
+            await self.finish(game)
+        self.assertEqual(self.db.get_user_bonus_chips(44, 2), 0)
+        self.assertEqual(self.db.get_user_bonus_chips(44, 3), 12)
+        self.assertEqual((await self.cog._sync_sortudo_blessings(44, 1))["charges"], 0)
+
+        daily = await self.cog._claim_daily_view(44, 1)
+        self.assertIn("+2 giros de roleta", str(daily.to_components()))
+        self.assertNotIn("Prêmio Extra", str(daily.to_components()))
+        for uid, expected in saved.items():
+            actual = {key: value for key, value in self.db._get_user_doc(44, uid).items() if key.startswith("race_")}
+            self.assertEqual(actual, expected)
+
+    async def test_paused_races_survive_a_chip_reset(self):
+        self.seed(1, chips=150, race_key="sortudo", race_active=True, race_sortudo_blessing_charges=2,
+                  race_skill_0to1_cutoff_ts=123.0)
+        self.db.coll.update_many = AsyncMock()
+
+        await self.db._cleanup_removed_game_races()
+        self.db.coll.update_many.assert_not_awaited()
+        await self.db.reset_guild_chip_economy(44)
+        update = self.db.coll.update_many.await_args.args[1]
+        for fields in update.values():
+            self.assertTrue(all(not field.startswith("race_") for field in fields))
+        await self.cog._force_full_reset_ficha_profile(44, 1)
+        doc = self.db._get_user_doc(44, 1)
+        self.assertEqual(doc["chips"], 100)
+        self.assertEqual(doc["race_key"], "sortudo")
+        self.assertTrue(doc["race_active"])
+        self.assertEqual(doc["race_sortudo_blessing_charges"], 2)
+        self.assertEqual(doc["race_skill_0to1_cutoff_ts"], 123.0)
 
     async def test_failed_open_does_not_lose_entry(self):
         self.channel.fail_panel = True
@@ -540,6 +634,7 @@ class BuckshotTests(IsolatedAsyncioTestCase):
         previous_draw = awards(entries, 1, False, common_pot=False)
         self.assertEqual(sum(prize.pot_bonus for prize in previous_draw.values()), 5)
 
+    @patch("config.GAMES_RACES_ENABLED", True)
     async def test_race_effects_correct_for_each_player(self):
         self.seed(1, chips=35, race_key="fenix")
         self.seed(2, chips=100, race_key="glitch", race_state={"glitch": {"fragments": 2}})
@@ -593,6 +688,7 @@ class BuckshotTests(IsolatedAsyncioTestCase):
         self.assertEqual(self.db.get_user_chips(44, 2), 75)
         self.assertEqual(game.players, {1, 2})
 
+    @patch("config.GAMES_RACES_ENABLED", True)
     async def test_lobby_and_mixed_entry_use_custom_emojis(self):
         self.seed(1, chips=100, bonus_chips=12)
         self.seed(2, chips=100, bonus_chips=3, race_skill_coinflip_temp_bonus=7,
@@ -641,6 +737,33 @@ class BuckshotTests(IsolatedAsyncioTestCase):
         self.assertEqual(set(await paid_entries(self.db, game)), {1, 2})
         self.assertEqual(self.db.get_user_chips(44, 1), 75)
 
+    async def test_button_falls_back_to_target_emoji_without_changing_join_button(self):
+        game = await self.open()
+        await game.view.join_round(self.interact(2))
+        seen = []
+        edit = game.message.edit
+
+        async def reject_custom_target(**kwargs):
+            view = kwargs["view"]
+            if hasattr(view, "start"):
+                seen.append((view.start.emoji.id, view.start.emoji.name, view.join.emoji.id))
+                if view.start.emoji.id == 1578513340802670733:
+                    raise discord.HTTPException(
+                        SimpleNamespace(status=400, reason="Bad Request"),
+                        {"code": 50035, "message": "Invalid emoji in component"},
+                    )
+            return await edit(**kwargs)
+
+        game.message.edit = reject_custom_target
+        with (patch("cogs.games.games.buckshot.BUTTON_FRAME_SECONDS", 0.04),
+              patch("cogs.games.games.buckshot.SHOT_ANIMATION_SECONDS", 0.04)):
+            await game.view.start_round(self.interact(1))
+            await asyncio.wait_for(asyncio.shield(game.timer), 1)
+            await asyncio.wait_for(asyncio.shield(game.finish), 1)
+        self.assertEqual(seen[0], (1578513340802670733, "alvovermelho", 1485041721573249135))
+        self.assertEqual(seen[1:], [(None, "🎯", 1485041721573249135)] * 3)
+
+    @patch("config.GAMES_RACES_ENABLED", True)
     async def test_cancel_shows_expired_bonus_only_when_refund_lost_it(self):
         expiry = time.time()+100
         self.seed(1, chips=100, race_skill_coinflip_temp_bonus=25,
@@ -689,8 +812,8 @@ class BuckshotTests(IsolatedAsyncioTestCase):
             self.assertEqual(card["components"][0]["content"], lobby_text)
             join_button, fire_button = card["components"][1]["components"]
             self.assertFalse(join_button["disabled"])
-            self.assertEqual((fire_button["label"], fire_button["style"]), ("." * dots, 4))
-            self.assertEqual(int(fire_button["emoji"]["id"]), 1578513777492492308)
+            self.assertEqual((fire_button["label"], fire_button["style"]), ("Escolhendo alvo" + "." * dots, 4))
+            self.assertEqual(int(fire_button["emoji"]["id"]), 1578513340802670733)
             self.assertEqual(mentions["parse"], [])
             self.assertEqual((record["phase"], record["fired_by"]), ("arming", 3))
         for _, card, record, mentions in frames[3:]:
@@ -698,7 +821,7 @@ class BuckshotTests(IsolatedAsyncioTestCase):
             self.assertEqual(mentions["parse"], [])
             self.assertEqual((record["phase"], record["fired_by"]), ("draw", 3))
         first, second, final = [card["components"][0]["content"] for _, card, _, _ in frames[3:]]
-        self.assertIn("<@3> puxou o gatilho…", first)
+        self.assertIn("<@3> está com a mão no gatilho...", first)
         self.assertIn("💥<:armavermelha:1578513777492492308> <@3> disparou!", second)
         self.assertIn("**Eliminado** <@1>", final)
         self.assertIn("**+25** <:emoji_64:1485043651292827788> do pote", final)
@@ -796,7 +919,7 @@ class BuckshotTests(IsolatedAsyncioTestCase):
         async def observe(**kwargs):
             card = kwargs["view"].to_components()[0]
             components = card["components"]
-            if len(components) == 2 and components[1]["components"][1]["label"] == "...":
+            if len(components) == 2 and components[1]["components"][1]["label"] == "Escolhendo alvo...":
                 last_dot.set()
             return await edit(**kwargs)
 

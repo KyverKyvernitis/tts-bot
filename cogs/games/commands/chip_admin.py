@@ -2,6 +2,7 @@ import logging
 
 import discord
 
+import config
 from ..constants import CHIPS_DEFAULT, CHIPS_INITIAL
 
 
@@ -222,6 +223,9 @@ class _AdminRaceModal(discord.ui.Modal, title="Gerenciar habilidades"):
         self.add_item(_modal_label("Habilidades", self.race_select, "A alteração não consome fichas"))
 
     async def on_submit(self, interaction: discord.Interaction):
+        if not config.GAMES_RACES_ENABLED:
+            await interaction.response.defer()
+            return
         if not await self.cog._chip_admin_validate_interaction(
             interaction,
             opener_id=self.opener_id,

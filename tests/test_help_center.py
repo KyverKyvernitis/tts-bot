@@ -271,7 +271,8 @@ def test_text_prefix_can_match_the_first_letter_of_an_area_or_command():
 def test_full_games_list_uses_correct_prefix_for_each_command(mode, ficha):
     body = _copy(_view(initial_category="games", games_context={"mode": mode, "channel_mention": "<#42>"}))
     assert f"`{ficha}`" in body
-    assert "`!coinflip`" in body and "`!re`" in body
+    assert "`!coinflip`" not in body and "`!re`" not in body
+    assert "Skills de raça" not in body
     assert "`!perfil`" in body and "`!saldo`" in body
     assert "<#42>" in body
 
@@ -359,7 +360,7 @@ async def test_prefix_help_uses_last_category_and_keeps_explicit_search():
     assert (view.target_kind, view.target_key) == ("category", "games")
     assert view.source == "prefix"
     assert len(_selectors(view)) == 1
-    assert "`!coinflip`" in _copy(view)
+    assert "`buckshot`" in _copy(view)
 
     remember_help_category(utility.bot, _event(103, guild=guild), "games")
     explicit = _event(104, guild=guild, content="!help voz")

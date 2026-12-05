@@ -85,6 +85,9 @@ BOT_EVENT_LOOP_LAG_DIAGNOSTIC_COOLDOWN_SECONDS = _parse_float(os.getenv("BOT_EVE
 ON_COLOR = 0x57F287
 OFF_COLOR = 0xED4245
 
+# A pausa das raças só pode ser alterada no código.
+GAMES_RACES_ENABLED = False
+
 GTTS_DEFAULT_LANGUAGE = os.getenv("GTTS_DEFAULT_LANGUAGE", "pt-br")
 
 TTS_OPUS_PLAYBACK_ENABLED = _parse_bool(os.getenv("TTS_OPUS_PLAYBACK_ENABLED", "true"), True)

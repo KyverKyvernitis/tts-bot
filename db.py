@@ -117,6 +117,8 @@ class SettingsDB:
 
     async def _cleanup_removed_game_races(self):
         """Aposenta raças removidas sem alterar saldo, estatísticas ou histórico."""
+        if not config.GAMES_RACES_ENABLED:
+            return
         race_fields = (
             "race_key",
             "race_active",
@@ -2387,6 +2389,14 @@ async def _settingsdb_reset_guild_chip_economy(self, guild_id: int, *, chips: in
             "last_robbery_at": 0.0,
             "last_mendigar_at": 0.0,
             "last_esmola_at": 0.0,
+        },
+        "$unset": {
+            "game_achievements": "",
+            "chip_history": "",
+        },
+    }
+    if config.GAMES_RACES_ENABLED:
+        update_payload["$set"].update({
             "race_key": "",
             "race_active": False,
             "race_free_roleta_spins": 0,
@@ -2397,15 +2407,12 @@ async def _settingsdb_reset_guild_chip_economy(self, guild_id: int, *, chips: in
             "race_robbery_uses": 0,
             "race_mendigar_window_started_at": 0.0,
             "race_mendigar_uses": 0,
-        },
-        "$unset": {
-            "game_achievements": "",
-            "chip_history": "",
+        })
+        update_payload["$unset"].update({
             "race_skill_0to1_cutoff_ts": "",
             "race_skill_0to1_last_entry_id": "",
             "race_ordinary_robberies": "",
-        },
-    }
+        })
     await self.coll.update_many({"type": "user", "guild_id": guild_id}, update_payload)
     affected = 0
     for key, doc in list(self.user_cache.items()):
@@ -2413,36 +2420,10 @@ async def _settingsdb_reset_guild_chip_economy(self, guild_id: int, *, chips: in
         if int(gid) != int(guild_id):
             continue
         updated = dict(doc)
-        updated["chips"] = target_chips
-        updated["bonus_chips"] = 0
-        updated["chip_week_delta"] = 0
-        updated["chip_week_key"] = ""
-        updated["weekly_points"] = 0
-        updated["weekly_points_week"] = ""
+        updated.update(update_payload["$set"])
         updated["game_stats"] = {}
-        updated["daily_last_claim_key"] = ""
-        updated["daily_streak"] = 0
-        updated["last_chip_reset_at"] = 0.0
-        updated["chip_recharge_manual_initialized"] = False
-        updated["negative_balance_authorized"] = False
-        updated["last_robbery_at"] = 0.0
-        updated["last_mendigar_at"] = 0.0
-        updated["last_esmola_at"] = 0.0
-        updated["race_key"] = ""
-        updated["race_active"] = False
-        updated["race_free_roleta_spins"] = 0
-        updated["race_free_carta_spins"] = 0
-        updated["race_sortudo_blessing_charges"] = 0
-        updated["race_sortudo_blessing_started_at"] = 0.0
-        updated["race_robbery_window_started_at"] = 0.0
-        updated["race_robbery_uses"] = 0
-        updated["race_mendigar_window_started_at"] = 0.0
-        updated["race_mendigar_uses"] = 0
-        updated.pop("game_achievements", None)
-        updated.pop("chip_history", None)
-        updated.pop("race_skill_0to1_cutoff_ts", None)
-        updated.pop("race_skill_0to1_last_entry_id", None)
-        updated.pop("race_ordinary_robberies", None)
+        for field in update_payload["$unset"]:
+            updated.pop(field, None)
         self.user_cache[key] = updated
         self._notify_chip_change(guild_id, _uid)
         affected += 1

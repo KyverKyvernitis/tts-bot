@@ -9,6 +9,7 @@ from utility.help_activity import remember_help_category
 from discord import app_commands
 from discord.ext import commands as dcommands
 
+import config
 from config import TRIGGER_WORD
 
 from .cog import GamesCore
@@ -308,6 +309,10 @@ class _RaceRerollConfirmView(discord.ui.LayoutView):
         )
 
     async def _continue(self, interaction: discord.Interaction):
+        if not config.GAMES_RACES_ENABLED:
+            await interaction.response.defer()
+            self.stop()
+            return
         if (
             interaction.guild is None
             or int(interaction.guild.id) != self.guild_id
@@ -395,12 +400,15 @@ class _RacePanelView(discord.ui.LayoutView):
         emoji = str(info.get("emoji") or "🍀")
         race_name = str(info.get("name") or "Sem habilidades")
 
-        show_races = discord.ui.Button(label="Ver habilidades", style=discord.ButtonStyle.secondary)
+        show_races = discord.ui.Button(
+            label="Ver habilidades", style=discord.ButtonStyle.secondary, disabled=not config.GAMES_RACES_ENABLED,
+        )
         show_races.callback = self._show_races
         reroll = discord.ui.Button(
             label="Reroll",
             emoji=self.cog._CHIP_EMOJI,
             style=discord.ButtonStyle.secondary,
+            disabled=not config.GAMES_RACES_ENABLED,
         )
         reroll.callback = self._reroll
         row_children = [reroll]
@@ -410,6 +418,7 @@ class _RacePanelView(discord.ui.LayoutView):
         else:
             toggle = discord.ui.Button(label="Ativar habilidades", style=discord.ButtonStyle.success)
             toggle.callback = self._toggle_race
+        toggle.disabled = not config.GAMES_RACES_ENABLED
         row_children.append(toggle)
         row = discord.ui.ActionRow(*row_children)
         self.add_item(
@@ -425,6 +434,9 @@ class _RacePanelView(discord.ui.LayoutView):
         )
 
     async def _ensure_owner(self, interaction: discord.Interaction) -> bool:
+        if not config.GAMES_RACES_ENABLED:
+            await interaction.response.defer()
+            return False
         if interaction.guild is None or int(interaction.guild.id) != self.guild_id or int(interaction.user.id) != self.user_id:
             await interaction.response.send_message(view=self.cog._make_v2_notice("🍀 Habilidades", ["Esse painel pertence a outra pessoa"], ok=False), ephemeral=True)
             return False
@@ -583,6 +595,9 @@ class _RacePanelView(discord.ui.LayoutView):
         *,
         confirmation_token: int,
     ) -> None:
+        if not config.GAMES_RACES_ENABLED:
+            await interaction.response.defer()
+            return
         if (
             interaction.guild is None
             or int(interaction.guild.id) != self.guild_id
@@ -863,6 +878,10 @@ class _RebornConfirmView(discord.ui.LayoutView):
         )
 
     async def _continue(self, interaction: discord.Interaction):
+        if not config.GAMES_RACES_ENABLED:
+            await interaction.response.defer()
+            self.stop()
+            return
         if (
             interaction.guild is None
             or int(interaction.guild.id) != self.guild_id
@@ -1097,7 +1116,7 @@ class GamesCog(dcommands.Cog, GamesCore):
             return False
         if content not in {"race", "raça", "habilidades"}:
             return False
-        if message.guild is None:
+        if not config.GAMES_RACES_ENABLED or message.guild is None:
             return True
         remember_help_category(getattr(self, "bot", None), message, "games")
         guild_id = int(message.guild.id)

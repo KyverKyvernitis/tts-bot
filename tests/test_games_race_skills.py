@@ -353,6 +353,7 @@ class RaceSkillTests(unittest.TestCase):
         base_class = node_source(BASE, "GincanaBase", ast.ClassDef)
         reset_user = node_source(BASE, "_force_reset_chips", ast.AsyncFunctionDef)
         reset_profile = node_source(BASE, "_force_full_reset_ficha_profile", ast.AsyncFunctionDef)
+        reset_field_selection = node_source(BASE, "_chip_profile_reset_fields", ast.FunctionDef)
         active_users = node_source(BASE, "_iter_active_chip_user_ids", ast.FunctionDef)
         reset_guild = node_source(DB, "_settingsdb_reset_guild_chip_economy", ast.AsyncFunctionDef)
         reset_fields = (
@@ -365,8 +366,10 @@ class RaceSkillTests(unittest.TestCase):
         for field in reset_fields:
             self.assertIn(f'"{field}"', base_class)
             self.assertIn(f'"{field}"', reset_guild)
+        self.assertIn("GAMES_RACES_ENABLED", reset_field_selection)
+        self.assertIn("_CHIP_HISTORY_RESET_FIELDS", reset_field_selection)
         for reset in (reset_user, reset_profile):
-            self.assertIn("_CHIP_HISTORY_RESET_FIELDS", reset)
+            self.assertIn("_chip_profile_reset_fields", reset)
             self.assertNotIn("append_chip_history", reset)
         self.assertIn("_CHIP_HISTORY_RESET_FIELDS", active_users)
 

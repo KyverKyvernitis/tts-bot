@@ -21,6 +21,7 @@ SHOT_COLOR = discord.Color(0xED4245)
 RESULT_COLOR = discord.Color(0x992D22)
 NO_MENTIONS = discord.AllowedMentions.none()
 RED_REVOLVER = "<:armavermelha:1578513777492492308>"
+RED_TARGET = "<:alvovermelho:1578513340802670733>"
 SPINNING_REVOLVER = "<a:r_gun01:1484661880323838002>"
 GOLD_UZI = "<a:uzi:1487936659692458054>"
 GOLD_GUN = "<:gold:1487936417790431433>"
@@ -105,9 +106,11 @@ class _Lobby(discord.ui.LayoutView):
             label="Entrar", style=discord.ButtonStyle.success, custom_id=f"buckshot:{game.round_id}:join",
             emoji=discord.PartialEmoji.from_str(GOLD_GUN if game.golden else cog._CHIP_EMOJI),
         )
+        self._fire_emoji = discord.PartialEmoji.from_str(cog._EFFECT_EMOJI if game.golden else RED_REVOLVER)
+        self._target_emoji = discord.PartialEmoji.from_str(RED_TARGET)
         self.start = discord.ui.Button(
             label="Atirar", style=discord.ButtonStyle.secondary, custom_id=f"buckshot:{game.round_id}:start",
-            emoji=discord.PartialEmoji.from_str(cog._EFFECT_EMOJI if game.golden else RED_REVOLVER),
+            emoji=self._fire_emoji,
         )
         self.join.callback = self.join_round
         self.start.callback = self.start_round
@@ -118,7 +121,8 @@ class _Lobby(discord.ui.LayoutView):
         self.clear_items()
         count = len(game.players)
         self.start.disabled = count < 2 or game.phase != "open"
-        self.start.label = "." * game.button_dots if game.button_dots else "Atirar"
+        self.start.label = f"Escolhendo alvo{'.' * game.button_dots}" if game.button_dots else "Atirar"
+        self.start.emoji = self._target_emoji if game.button_dots else self._fire_emoji
         self.start.style = discord.ButtonStyle.danger if game.button_dots else discord.ButtonStyle.secondary
         people = " · ".join(f"<@{uid}>" for uid in sorted(game.players)[:16])
         if count > 16:
@@ -140,10 +144,16 @@ class _Lobby(discord.ui.LayoutView):
             invalid_emoji = error.code == 10014 or (
                 error.status == 400 and error.code == 50035 and "emoji" in error.text.casefold()
             )
-            if not invalid_emoji or not self.join.emoji.id:
+            if not invalid_emoji:
                 raise
-            self.join.emoji = "🎟️"
-            self.start.emoji = "🌠" if self.game.golden else "💥"
+            if self.game.button_dots and self.start.emoji.id:
+                self._target_emoji = self.start.emoji = "🎯"
+            elif self.join.emoji.id or self.start.emoji.id:
+                self.join.emoji = "🎟️"
+                if not self.game.button_dots:
+                    self._fire_emoji = self.start.emoji = "🌠" if self.game.golden else "💥"
+            else:
+                raise
             return await send(view=self, allowed_mentions=NO_MENTIONS)
 
     async def join_round(self, interaction):
@@ -567,7 +577,7 @@ class GincanaBuckshotMixin:
     async def _animate_buckshot_shot(self, game, uid, shot_frame):
         loop = asyncio.get_running_loop()
         title = f"## {game.title}\n"
-        first = _buckshot_card(f"{title}{game.shot_icon} <@{uid}> puxou o gatilho…", SHOT_COLOR)
+        first = _buckshot_card(f"{title}{game.shot_icon} <@{uid}> está com a mão no gatilho...", SHOT_COLOR)
         second = _buckshot_card(f"{title}💥{RED_REVOLVER} <@{uid}> disparou!", SHOT_COLOR)
         try:
             async with game.edit_lock:
