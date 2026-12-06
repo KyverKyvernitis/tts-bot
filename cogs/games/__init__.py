@@ -953,6 +953,8 @@ class GamesCog(dcommands.Cog, GamesCore):
     def __init__(self, bot: dcommands.Bot, db):
         dcommands.Cog.__init__(self)
         GamesCore.__init__(self, bot, db)
+        self._buckshot_shot_clips = ()
+        self._buckshot_voice_requests = {}
 
     def _format_wait_compact(self, seconds: float) -> str:
         remaining = max(0, int(seconds))
@@ -1847,6 +1849,7 @@ class GamesCog(dcommands.Cog, GamesCore):
         await self._run_robbery(ctx.channel, ctx.guild, ctx.author, target)
 
     async def cog_load(self):
+        self._buckshot_shot_clips = await asyncio.to_thread(self._load_buckshot_shot_clips)
         if self.bot.is_ready():
             self._start_buckshot_recovery()
 
@@ -1868,6 +1871,7 @@ class GamesCog(dcommands.Cog, GamesCore):
     @dcommands.Cog.listener()
     async def on_voice_state_update(self, member: discord.Member, before: discord.VoiceState, after: discord.VoiceState):
         try:
+            self._record_buckshot_voice_exit(member, before, after)
             bot_id = getattr(getattr(self.bot, "user", None), "id", None)
             if member.id == bot_id and before.channel is not None and before.channel != after.channel:
                 self._clear_buckshot_lobby_voice(member.guild.id)

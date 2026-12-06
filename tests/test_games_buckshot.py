@@ -126,6 +126,7 @@ class BuckshotTests(IsolatedAsyncioTestCase):
         self.bot = SimpleNamespace(get_guild=lambda _: self.guild, get_channel=lambda _: self.channel, is_ready=lambda: True)
         self.cogs = []
         self.cog = self.make_cog()
+        self.cog._buckshot_shot_clips = self.cog._load_buckshot_shot_clips()
 
     def make_cog(self):
         cog = GamesCog(self.bot, self.db)
@@ -520,8 +521,7 @@ class BuckshotTests(IsolatedAsyncioTestCase):
         vc.channel = channel
         vc.is_playing.return_value = True
         guild = SimpleNamespace(voice_client=vc)
-        self.assertTrue(self.cog._buckshot_sfx_path().is_file())
-        self.assertFalse(await self.cog._play_buckshot_sfx(guild, channel))
+        self.assertIsNone(self.cog._play_buckshot_sfx(guild, channel))
         vc.stop.assert_not_called()
         vc.move_to.assert_not_called()
 
@@ -529,38 +529,42 @@ class BuckshotTests(IsolatedAsyncioTestCase):
         channel = SimpleNamespace(id=10)
         voice, _ = self.lobby_voice(channel)
         self.guild.voice_client = voice
-        original = self.cog._buckshot_sfx_path()
-        sounds = [original, *(self.cog._sfx_path(name) for name in BUCKSHOT_SHOT_VARIANTS)]
+        clips = self.cog._buckshot_shot_clips
+        self.assertIn(clips[0].name, {"buckshot-arcade.ogg", "buckshot.mp3", "buckshot-arcade.wav"})
+        self.assertEqual(tuple(clip.name for clip in clips[1:]), BUCKSHOT_SHOT_VARIANTS)
 
-        with patch("discord.FFmpegPCMAudio") as decoder:
-            for sound in sounds:
-                with patch("cogs.games.services.audio.choice", return_value=sound) as pick:
-                    self.assertTrue(await self.cog._play_buckshot_sfx(self.guild, channel))
-                    pick.assert_called_once_with(sounds)
-                if sound == original:
-                    self.assertIs(voice.source, decoder.return_value)
-                else:
-                    self.assertTrue(voice.source.is_opus())
-                    self.assertTrue(voice.source.read())
-                    self.assertNotIsInstance(voice.source, _BuckshotLobbySound)
-
-        decoder.assert_called_once_with(str(original))
+        with (patch("discord.FFmpegPCMAudio") as decoder,
+              patch("cogs.games.services.audio._read_opus_file") as read_file):
+            for clip in clips:
+                with patch("cogs.games.services.audio.choice", return_value=clip) as pick:
+                    sound = self.cog._play_buckshot_sfx(self.guild, channel)
+                    pick.assert_called_once_with(clips)
+                self.assertIs(sound, voice.source)
+                self.assertTrue(sound.is_opus())
+                for packet in clip.packets[:clip.impact_packet]:
+                    self.assertEqual(await asyncio.to_thread(sound.read), packet)
+                    self.assertFalse(sound.impact_at.done())
+                self.assertEqual(await asyncio.to_thread(sound.read), clip.packets[clip.impact_packet])
+                self.assertGreaterEqual(await asyncio.wait_for(sound.impact_at, 1), sound.play_at)
+        decoder.assert_not_called()
+        read_file.assert_not_called()
         voice.disconnect.assert_not_awaited()
 
-    async def test_shot_keeps_the_new_voice_connection_after_playback(self):
+    async def test_shot_uses_only_a_ready_connection_and_keeps_it_after_playback(self):
         channel = SimpleNamespace(id=10)
         voice, _ = self.lobby_voice(channel)
         channel.connect = AsyncMock(return_value=voice)
-        original = self.cog._buckshot_sfx_path()
-        variant = self.cog._sfx_path("buckshot-disparo-distante-4.ogg")
-        with patch("discord.FFmpegPCMAudio"):
-            for sound in (original, variant):
-                with patch("cogs.games.services.audio.choice", return_value=sound):
-                    self.assertTrue(await self.cog._play_buckshot_sfx(self.guild, channel))
-                self.assertFalse(voice.is_playing())
-        await asyncio.sleep(2.05)
+        self.assertIsNone(self.cog._play_buckshot_sfx(self.guild, channel))
+        self.guild.voice_client = voice
+        voice.is_connected.return_value = False
+        self.assertIsNone(self.cog._play_buckshot_sfx(self.guild, channel))
+        voice.is_connected.return_value = True
+        sound = self.cog._play_buckshot_sfx(self.guild, channel)
+        while sound.read():
+            pass
+        voice.play.assert_called_once_with(sound)
         voice.disconnect.assert_not_awaited()
-        self.assertEqual(channel.connect.await_count, 2)
+        channel.connect.assert_not_awaited()
 
     async def test_opening_spin_then_reload_for_later_hosts_in_the_same_call(self):
         channel = SimpleNamespace(id=10)
@@ -661,13 +665,12 @@ class BuckshotTests(IsolatedAsyncioTestCase):
         self.guild.voice_client = voice
         voice.source = _BuckshotLobbySound(self.cog._sfx_path("buckshot-reload.ogg"))
         voice.is_playing.return_value = True
-        with (patch("discord.FFmpegPCMAudio") as shot,
-              patch("cogs.games.services.audio.choice", return_value=self.cog._buckshot_sfx_path())):
-            self.assertFalse(await self.cog._play_buckshot_sfx(self.guild, SimpleNamespace(id=11)))
-            voice.stop.assert_not_called()
-            self.assertTrue(await self.cog._play_buckshot_sfx(self.guild, channel))
+        self.assertIsNone(self.cog._play_buckshot_sfx(self.guild, SimpleNamespace(id=11)))
+        voice.stop.assert_not_called()
+        sound = self.cog._play_buckshot_sfx(self.guild, channel)
+        self.assertIsNotNone(sound)
         voice.stop.assert_called_once()
-        voice.play.assert_called_once_with(shot.return_value)
+        voice.play.assert_called_once_with(sound)
         voice.move_to.assert_not_called()
         voice.disconnect.assert_not_awaited()
 
@@ -924,11 +927,13 @@ class BuckshotTests(IsolatedAsyncioTestCase):
         game = await self.open()
         await game.view.join_round(self.interact(2))
         call = SimpleNamespace(id=11)
-        self.members[2].voice = SimpleNamespace(channel=call)
-        self.members[2].move_to = AsyncMock()
+        target = self.members[2]
+        before = target.voice = SimpleNamespace(channel=call)
+        voice, _ = self.lobby_voice(call)
+        self.guild.voice_client = voice
         shortcut = self.message(mid=101)
         shortcut.content = "Atirar"
-        played, settle_now = asyncio.Event(), asyncio.Event()
+        played, kicked, settle_now = asyncio.Event(), asyncio.Event(), asyncio.Event()
         frames = []
         edit = game.message.edit
         settle = self.cog._settle_buckshot
@@ -937,24 +942,38 @@ class BuckshotTests(IsolatedAsyncioTestCase):
             frames.append(kwargs["view"].to_components()[0])
             return await edit(**kwargs)
 
-        async def sound(guild, channel):
-            self.assertEqual((guild, channel), (self.guild, call))
+        def sound(source):
             self.assertIn("💥<:armavermelha:1578513777492492308> <@1> disparou!", frames[-1]["components"][0]["content"])
+            voice.source = source
             played.set()
-            return True
+
+        async def kick(channel, *, reason):
+            self.assertTrue(voice.source.impact_at.done())
+            target.voice = SimpleNamespace(channel=None)
+            await self.cog.on_voice_state_update(target, before, target.voice)
+            kicked.set()
 
         async def delayed_settlement(*args):
             await settle_now.wait()
             return await settle(*args)
 
-        self.cog._play_buckshot_sfx = AsyncMock(side_effect=sound)
+        voice.play.side_effect = sound
+        target.move_to = AsyncMock(side_effect=kick)
         self.cog._settle_buckshot = delayed_settlement
         game.message.edit = record
+        clip = next(clip for clip in self.cog._buckshot_shot_clips if clip.impact_packet == 1)
         with (patch("cogs.games.games.buckshot.SHOT_ANIMATION_SECONDS", 0.6),
-              patch("cogs.games.games.buckshot.random.choice", return_value=2) as draw):
+              patch("cogs.games.games.buckshot.SHOT_AUDIO_START_TIMEOUT", 0.5),
+              patch("cogs.games.games.buckshot.random.choice", return_value=2) as draw,
+              patch("cogs.games.services.audio.choice", return_value=clip),
+              self.assertLogs("cogs.games.games.buckshot", level="INFO") as logs):
             try:
                 await self.cog._handle_gincana_message(shortcut)
                 await asyncio.wait_for(played.wait(), 1)
+                await asyncio.to_thread(voice.source.read)
+                target.move_to.assert_not_awaited()
+                await asyncio.to_thread(voice.source.read)
+                await asyncio.wait_for(kicked.wait(), 0.15)
                 active_finish = game.finish
                 await self.cog._handle_gincana_message(shortcut)
                 self.assertIs(game.finish, active_finish)
@@ -964,8 +983,11 @@ class BuckshotTests(IsolatedAsyncioTestCase):
             await asyncio.wait_for(asyncio.shield(game.finish), 2)
 
         draw.assert_called_once_with([1, 2])
-        self.cog._play_buckshot_sfx.assert_awaited_once_with(self.guild, call)
-        self.members[2].move_to.assert_awaited_once_with(None, reason="Buckshot")
+        voice.play.assert_called_once()
+        target.move_to.assert_awaited_once_with(None, reason="Buckshot")
+        self.assertTrue(any("evento=saida pedido_ate_saida_ms=" in line for line in logs.output))
+        self.assertTrue(any("evento=api som=" in line and "sucesso=True" in line for line in logs.output))
+        self.assertNotIn((44, 2), self.cog._buckshot_voice_requests)
         self.assertEqual([frame["accent_color"] for frame in frames], [0xED4245, 0x992D22])
         self.assertIn("**Eliminado** <@2>", frames[1]["components"][0]["content"])
         self.assertEqual(game.button_dots, 0)
@@ -1101,6 +1123,75 @@ class BuckshotTests(IsolatedAsyncioTestCase):
             allow_voice.set()
             await asyncio.wait_for(asyncio.shield(game.finish), 1)
         self.cog._buckshot_voice.assert_awaited_once()
+
+    async def test_button_keeps_target_in_a_new_call_if_they_switch_before_impact(self):
+        game = await self.open()
+        await game.view.join_round(self.interact(2))
+        call = SimpleNamespace(id=11)
+        target = self.members[2]
+        target.voice = SimpleNamespace(channel=call)
+        target.move_to = AsyncMock()
+        voice, _ = self.lobby_voice(call)
+        self.guild.voice_client = voice
+        played = asyncio.Event()
+
+        def play(source):
+            voice.source = source
+            played.set()
+
+        voice.play.side_effect = play
+        with (patch("cogs.games.games.buckshot.BUTTON_FRAME_SECONDS", 0.02),
+              patch("cogs.games.games.buckshot.SHOT_ANIMATION_SECONDS", 0.2),
+              patch("cogs.games.games.buckshot.SHOT_AUDIO_START_TIMEOUT", 0.5),
+              patch("cogs.games.games.buckshot.random.choice", return_value=2)):
+            await game.view.start_round(self.interact(1))
+            await asyncio.wait_for(played.wait(), 1)
+            target.voice = SimpleNamespace(channel=SimpleNamespace(id=12))
+            for _ in range(2):
+                await asyncio.to_thread(voice.source.read)
+            await asyncio.wait_for(asyncio.shield(game.finish), 1)
+
+        voice.play.assert_called_once()
+        target.move_to.assert_not_awaited()
+        self.assertIn("**Eliminado** <@2>", str(game.message.view.to_components()))
+
+    async def test_automatic_shot_releases_the_target_when_the_audio_stalls(self):
+        game = await self.open()
+        await game.view.join_round(self.interact(2))
+        call = SimpleNamespace(id=11)
+        voice, _ = self.lobby_voice(call)
+        self.guild.voice_client = voice
+        target = self.members[2]
+        target.voice = SimpleNamespace(channel=call)
+        kicked, allow_kick, published = asyncio.Event(), asyncio.Event(), asyncio.Event()
+        edit = game.message.edit.side_effect
+
+        async def kick(channel, *, reason):
+            voice.stop.assert_called_once()
+            kicked.set()
+            await allow_kick.wait()
+
+        async def observe(**kwargs):
+            await edit(**kwargs)
+            if kwargs["view"].to_components()[0]["accent_color"] == 0x992D22:
+                published.set()
+
+        target.move_to = AsyncMock(side_effect=kick)
+        game.message.edit.side_effect = observe
+        with (patch("cogs.games.games.buckshot.SHOT_AUDIO_START_TIMEOUT", 0.02),
+              patch("cogs.games.games.buckshot.random.choice", return_value=2)):
+            self.cog._begin_buckshot_finish(game, "deadline")
+            try:
+                await asyncio.wait_for(kicked.wait(), 1)
+                await asyncio.wait_for(published.wait(), 1)
+                self.assertEqual(self.db.get_user_chips(44, 1), 125)
+                self.assertNotIn("saiu da call", str(game.message.view.to_components()))
+            finally:
+                allow_kick.set()
+            await asyncio.wait_for(asyncio.shield(game.finish), 1)
+        voice.play.assert_called_once()
+        voice.disconnect.assert_not_awaited()
+        target.move_to.assert_awaited_once_with(None, reason="Buckshot")
 
     async def test_join_on_the_last_dot_is_included_in_the_draw(self):
         game = await self.open()

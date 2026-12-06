@@ -17,6 +17,9 @@ log = logging.getLogger(__name__)
 LOBBY_SECONDS = 30
 BUTTON_FRAME_SECONDS = 0.7
 SHOT_ANIMATION_SECONDS = 2.0
+SHOT_AUDIO_START_TIMEOUT = 0.08
+VOICE_MOVE_TIMEOUT = 3.0
+VOICE_OBSERVATION_SECONDS = VOICE_MOVE_TIMEOUT + 2.0
 SHOT_COLOR = discord.Color(0xED4245)
 RESULT_COLOR = discord.Color(0x992D22)
 NO_MENTIONS = discord.AllowedMentions.none()
@@ -39,6 +42,19 @@ def _prize_range(values, emoji):
     first_amount = f"+{low}" if low else "0"
     amount = first_amount if low == high else f"{first_amount} a +{high}"
     return f"**{amount}** {emoji}"
+
+
+def _elapsed_ms(start: float | None, end: float) -> str:
+    return "-" if start is None else f"{(end - start) * 1000:.1f}"
+
+
+@dataclass(frozen=True)
+class _VoiceMove:
+    round_id: int
+    channel_id: int
+    requested_at: float
+    impact_at: float | None
+    expires: asyncio.TimerHandle
 
 
 @dataclass
@@ -467,16 +483,12 @@ class GincanaBuckshotMixin:
                             )
 
                         if not cancelled and not game.recovered and not doc.get("voice_checked") and voice is None:
-                            if shot_frame is None:
-                                shot_frame = asyncio.Event()
                             voice = asyncio.create_task(self._apply_buckshot_voice_effect(game, doc["eliminated"], shot_frame))
                         report, unlocked, notices = await self._settle_buckshot(game, doc)
-                        if animation is None and shot_frame is not None:
-                            shot_frame.set()
                         if animation is not None:
                             await animation
                         left_call = bool(doc.get("voice_done"))
-                        if voice is not None and (animation is None or voice.done()):
+                        if voice is not None and voice.done():
                             left_call = await voice or left_call
                         if left_call:
                             report[1] += " · saiu da call"
@@ -640,36 +652,84 @@ class GincanaBuckshotMixin:
             shot_frame.set()
 
     async def _apply_buckshot_voice_effect(self, game, uid, shot_frame):
-        if shot_frame is not None:
-            await shot_frame.wait()
         moved = False
         try:
             await self.db.buckshot_rounds.update_one(game.identity, {"$set": {"voice_checked": True}})
-            moved = await self._buckshot_voice(game, uid)
+            moved = await self._buckshot_voice(game, uid, shot_frame)
             if moved:
                 await self.db.buckshot_rounds.update_one(game.identity, {"$set": {"voice_done": True}})
         except Exception:
             log.debug("Buckshot %s: efeito de voz indisponível", game.round_id, exc_info=True)
         return moved
 
-    async def _buckshot_voice(self, game, uid):
+    def _record_buckshot_voice_exit(self, member, before, after):
+        if before.channel is None or after.channel is not None:
+            return
+        key = (member.guild.id, member.id)
+        request = self._buckshot_voice_requests.get(key)
+        if request is None or before.channel.id != request.channel_id:
+            return
+        self._buckshot_voice_requests.pop(key)
+        request.expires.cancel()
+        now = time.monotonic()
+        log.info(
+            "Buckshot voz rodada=%s evento=saida pedido_ate_saida_ms=%s quadro_ate_saida_ms=%s",
+            request.round_id, _elapsed_ms(request.requested_at, now), _elapsed_ms(request.impact_at, now),
+        )
+
+    async def _buckshot_voice(self, game, uid, shot_frame=None):
         guild = self.bot.get_guild(game.guild_id)
         if guild is None:
             return False
         try:
             member = guild.get_member(uid) or await asyncio.wait_for(guild.fetch_member(uid), 2.0)
+            if shot_frame is not None:
+                await shot_frame.wait()
             channel = getattr(getattr(member, "voice", None), "channel", None)
             if not channel:
                 return False
+            sound = impact_at = None
             try:
-                if await asyncio.wait_for(self._play_buckshot_sfx(guild, channel), 2.5):
-                    await asyncio.sleep(0.2)
+                sound = self._play_buckshot_sfx(guild, channel)
+                if sound is not None:
+                    try:
+                        impact_at = await asyncio.wait_for(sound.impact_at, SHOT_AUDIO_START_TIMEOUT)
+                    finally:
+                        voice = guild.voice_client
+                        if getattr(voice, "source", None) is sound and (
+                            impact_at is None or not voice.is_connected() or voice.channel != channel
+                        ):
+                            voice.stop()
+                            impact_at = None
+            except asyncio.TimeoutError:
+                log.debug("Buckshot %s: quadro do disparo atrasou", game.round_id)
             except Exception:
                 log.debug("Buckshot %s: som indisponível", game.round_id, exc_info=True)
             if getattr(getattr(member, "voice", None), "channel", None) != channel:
                 return False
-            await asyncio.wait_for(member.move_to(None, reason="Buckshot"), 3.0)
-            return True
+
+            key = (guild.id, uid)
+            previous = self._buckshot_voice_requests.get(key)
+            if previous is not None:
+                previous.expires.cancel()
+            now = time.monotonic()
+            expires = asyncio.get_running_loop().call_later(
+                VOICE_OBSERVATION_SECONDS, self._buckshot_voice_requests.pop, key, None,
+            )
+            self._buckshot_voice_requests[key] = _VoiceMove(game.round_id, channel.id, now, impact_at, expires)
+            moved = False
+            try:
+                await asyncio.wait_for(member.move_to(None, reason="Buckshot"), VOICE_MOVE_TIMEOUT)
+                moved = True
+            finally:
+                log.info(
+                    "Buckshot voz rodada=%s evento=api som=%s play_ate_quadro_ms=%s "
+                    "quadro_ate_pedido_ms=%s pedido_ate_resposta_ms=%s sucesso=%s",
+                    game.round_id, sound.name if sound is not None else "-",
+                    _elapsed_ms(sound.play_at, impact_at) if impact_at is not None else "-",
+                    _elapsed_ms(impact_at, now), _elapsed_ms(now, time.monotonic()), moved,
+                )
+            return moved
         except Exception:
             return False
 
@@ -753,6 +813,9 @@ class GincanaBuckshotMixin:
         await asyncio.gather(*pending, return_exceptions=True)
         for guild_id in list(self._buckshot_lobby_voice):
             self._clear_buckshot_lobby_voice(guild_id)
+        for request in self._buckshot_voice_requests.values():
+            request.expires.cancel()
+        self._buckshot_voice_requests.clear()
         for game in games:
             async with game.lock:
                 pass

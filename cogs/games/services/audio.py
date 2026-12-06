@@ -1,9 +1,12 @@
 import asyncio
 import logging
+import subprocess
 import time
 from dataclasses import dataclass
+from io import BytesIO
 from pathlib import Path
 from random import choice
+from typing import BinaryIO
 
 import discord
 from discord.oggparse import OggStream
@@ -35,15 +38,24 @@ BUCKSHOT_SHOT_VARIANTS = (
     "buckshot-disparo-espingarda-4.ogg",
     "buckshot-disparo-sniper.ogg",
 )
+BUCKSHOT_ARCADE_OPUS = "buckshot-arcade.ogg"
+
+
+def _opus_packets(stream: BinaryIO) -> tuple[bytes, ...]:
+    packets = tuple(OggStream(stream).iter_packets())
+    if len(packets) < 3 or not packets[0].startswith(b"OpusHead") or not packets[1].startswith(b"OpusTags"):
+        raise ValueError("Som Opus inválido")
+    return packets[2:]
+
+
+def _read_opus_file(path: Path) -> tuple[bytes, ...]:
+    with path.open("rb") as stream:
+        return _opus_packets(stream)
 
 
 class _OpusSound(discord.AudioSource):
-    def __init__(self, path: Path):
-        with path.open("rb") as stream:
-            packets = list(OggStream(stream).iter_packets())
-        if len(packets) < 3 or not packets[0].startswith(b"OpusHead") or not packets[1].startswith(b"OpusTags"):
-            raise ValueError(f"Som Opus inválido: {path.name}")
-        self._packets = iter(packets[2:])
+    def __init__(self, packets: tuple[bytes, ...]):
+        self._packets = iter(packets)
         self.started = False
 
     def read(self) -> bytes:
@@ -59,6 +71,64 @@ class _OpusSound(discord.AudioSource):
 class _BuckshotLobbySound(_OpusSound):
     """Som de abertura ou recarga que pode ceder ao disparo."""
 
+    def __init__(self, path: Path):
+        super().__init__(_read_opus_file(path))
+
+
+@dataclass(frozen=True)
+class _BuckshotShotClip:
+    name: str
+    packets: tuple[bytes, ...]
+    impact_packet: int
+
+
+def _prepare_buckshot_shot(path: Path) -> _BuckshotShotClip | None:
+    if not path.is_file():
+        return None
+    try:
+        if path.suffix == ".ogg":
+            packets = _read_opus_file(path)
+        else:
+            encoded = subprocess.run(
+                [
+                    "ffmpeg", "-nostdin", "-v", "error", "-i", str(path), "-vn",
+                    "-af", "silenceremove=start_periods=1:start_threshold=-50dB:window=0.005",
+                    "-c:a", "libopus", "-application", "lowdelay", "-frame_duration", "20",
+                    "-ar", "48000", "-ac", "1", "-b:a", "48k", "-map_metadata", "-1",
+                    "-f", "ogg", "pipe:1",
+                ],
+                check=True, capture_output=True, timeout=4.0,
+            ).stdout
+            packets = _opus_packets(BytesIO(encoded))
+    except (OSError, ValueError, subprocess.SubprocessError, discord.DiscordException) as error:
+        log.warning("Buckshot: som %s indisponível (%s)", path.name, type(error).__name__)
+        return None
+    # Nessa variante o ataque atravessa o limite dos primeiros 20 ms do Opus.
+    impact_packet = min(int(path.name == "buckshot-disparo-distante-4.ogg"), len(packets) - 1)
+    return _BuckshotShotClip(path.name, packets, impact_packet)
+
+
+class _BuckshotShotSound(_OpusSound):
+    def __init__(self, clip: _BuckshotShotClip):
+        super().__init__(clip.packets)
+        self.name = clip.name
+        self.play_at = time.monotonic()
+        self._impact_packet = clip.impact_packet
+        self._loop = asyncio.get_running_loop()
+        self.impact_at: asyncio.Future[float] = self._loop.create_future()
+
+    def read(self) -> bytes:
+        packet = super().read()
+        if packet and self._impact_packet >= 0:
+            if self._impact_packet == 0:
+                self._loop.call_soon_threadsafe(self._mark_impact, time.monotonic())
+            self._impact_packet -= 1
+        return packet
+
+    def _mark_impact(self, when: float) -> None:
+        if not self.impact_at.done():
+            self.impact_at.set_result(when)
+
 
 @dataclass
 class _BuckshotLobbyVoice:
@@ -70,9 +140,23 @@ class _BuckshotLobbyVoice:
 class GincanaAudioMixin:
         def _sfx_path(self, filename: str) -> Path:
             return Path(__file__).resolve().parents[3] / "assets" / "sfx" / filename
+
         def _buckshot_sfx_path(self) -> Path:
-            original = self._sfx_path("buckshot.mp3")
-            return original if original.is_file() else self._sfx_path("buckshot-arcade.wav")
+            for name in ("buckshot.mp3", BUCKSHOT_ARCADE_OPUS):
+                path = self._sfx_path(name)
+                if path.is_file():
+                    return path
+            return self._sfx_path("buckshot-arcade.wav")
+
+        def _load_buckshot_shot_clips(self) -> tuple[_BuckshotShotClip, ...]:
+            original = self._buckshot_sfx_path()
+            packaged = self._sfx_path(BUCKSHOT_ARCADE_OPUS)
+            first = _prepare_buckshot_shot(original)
+            if first is None and original != packaged:
+                first = _prepare_buckshot_shot(packaged)
+            variants = (_prepare_buckshot_shot(self._sfx_path(name)) for name in BUCKSHOT_SHOT_VARIANTS)
+            return tuple(clip for clip in (first, *variants) if clip is not None)
+
         def _pinto_sfx_path(self) -> Path:
             return self._sfx_path("pinto.mp3")
         def _mass_disconnect_sfx_path(self) -> Path:
@@ -123,7 +207,10 @@ class GincanaAudioMixin:
                 except Exception:
                     pass
 
-                source = _OpusSound(sfx_path) if sfx_path.suffix == ".ogg" else discord.FFmpegPCMAudio(str(sfx_path))
+                source = (
+                    _OpusSound(_read_opus_file(sfx_path)) if sfx_path.suffix == ".ogg"
+                    else discord.FFmpegPCMAudio(str(sfx_path))
+                )
                 voice_client.play(source)
                 return True
             except Exception:
@@ -183,19 +270,21 @@ class GincanaAudioMixin:
             except Exception:
                 log.debug("Buckshot %s: som de abertura indisponível", game.round_id, exc_info=True)
 
-        async def _play_buckshot_sfx(self, guild: discord.Guild, voice_channel: discord.VoiceChannel) -> bool:
-            sounds = [self._buckshot_sfx_path()]
-            sounds.extend(self._sfx_path(name) for name in BUCKSHOT_SHOT_VARIANTS)
-            available = [path for path in sounds if path.is_file()]
-            if not available:
-                return False
+        def _play_buckshot_sfx(
+            self, guild: discord.Guild, voice_channel: discord.VoiceChannel,
+        ) -> _BuckshotShotSound | None:
             voice = guild.voice_client
-            if (voice is not None and voice.channel == voice_channel
-                and isinstance(getattr(voice, "source", None), _BuckshotLobbySound)):
+            if (not self._buckshot_shot_clips or voice is None
+                    or voice.channel != voice_channel or not voice.is_connected()):
+                return None
+            if isinstance(getattr(voice, "source", None), _BuckshotLobbySound):
                 voice.stop()
-            return await self._play_sfx_file(
-                guild, voice_channel, choice(available), only_if_idle=True, keep_connected=True,
-            )
+            if voice.is_playing() or voice.is_paused():
+                return None
+            sound = _BuckshotShotSound(choice(self._buckshot_shot_clips))
+            voice.play(sound)
+            return sound
+
         async def _play_pinto_sfx(self, guild: discord.Guild, voice_channel: discord.VoiceChannel) -> bool:
             return await self._play_sfx_file(guild, voice_channel, self._pinto_sfx_path())
         async def _play_disconnect_trigger_sfx(self, guild: discord.Guild, voice_channel: discord.VoiceChannel, *, target_count: int = 1) -> bool:
