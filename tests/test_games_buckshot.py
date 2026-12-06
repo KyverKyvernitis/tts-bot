@@ -130,7 +130,6 @@ class BuckshotTests(IsolatedAsyncioTestCase):
     def make_cog(self):
         cog = GamesCog(self.bot, self.db)
         cog._special_variant_chance_for_user = lambda *args: 0
-        cog._send_first_game_notices = AsyncMock()
         self.cogs.append(cog)
         return cog
 
@@ -224,6 +223,9 @@ class BuckshotTests(IsolatedAsyncioTestCase):
         self.assertIn("Entrada de volta", report)
         self.assertNotIn("saiu da call", report)
         self.assertEqual(self.db.get_user_game_stats(44, 2)["games_played"], 1)
+        for uid in (1, 2):
+            profile = await self.db.coll.find_one({"type": "user", "guild_id": 44, "user_id": uid})
+            self.assertIn("first_game", profile["game_achievements"]["unlocked"])
 
     async def test_private_ack_and_reply_precede_slow_panel_edit(self):
         game = await self.open()

@@ -280,6 +280,7 @@ class GincanaBase:
         "race_skill_0to1_last_entry_id",
         "race_ordinary_robberies",
     )
+    _ACHIEVEMENT_NOTICES_ENABLED = False
     _ACHIEVEMENT_THUMBNAIL_FILENAME = "achievement-unlocked.gif"
     _ACHIEVEMENT_THUMBNAIL_PATH = (
         Path(__file__).resolve().parents[1]
@@ -1462,6 +1463,8 @@ class GincanaBase:
         user_id: int,
         achievement_keys,
     ) -> bool:
+        if not self._ACHIEVEMENT_NOTICES_ENABLED:
+            return False
         if channel is None or not hasattr(channel, "send"):
             guild = self.bot.get_guild(int(guild_id)) if getattr(self, "bot", None) is not None else None
             channel = self._get_gincana_channel(guild) if guild is not None else None
