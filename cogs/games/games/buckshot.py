@@ -15,7 +15,6 @@ from ..services.buckshot_wallet import apply_step, awards, buckshot_group_bonus,
 
 log = logging.getLogger(__name__)
 LOBBY_SECONDS = 30
-BUTTON_FRAME_SECONDS = 0.7
 SHOT_ANIMATION_SECONDS = 2.0
 SHOT_AUDIO_START_TIMEOUT = 0.08
 VOICE_MOVE_TIMEOUT = 3.0
@@ -70,8 +69,6 @@ class _Round:
     forced: bool = False
     phase: str = "opening"
     closes_at: float = 0.0
-    button_closes_at: float = 0.0
-    button_dots: int = 0
     players: set = field(default_factory=set)
     interactions: dict = field(default_factory=dict)
     lock: asyncio.Lock = field(default_factory=asyncio.Lock)
@@ -134,8 +131,6 @@ class _Lobby(discord.ui.LayoutView):
         self.clear_items()
         count = len(game.players)
         self.start.disabled = count < 2 or game.phase != "open"
-        self.start.label = f"Escolhendo alvo{'.' * game.button_dots}" if game.button_dots else "Atirar"
-        self.start.style = discord.ButtonStyle.danger if game.button_dots else discord.ButtonStyle.secondary
         people = " · ".join(f"<@{uid}>" for uid in sorted(game.players)[:16])
         if count > 16:
             people += f" e mais {count - 16}"
@@ -178,8 +173,6 @@ class GincanaBuckshotMixin:
     def _admitting(self, game):
         if self._buckshot_sessions.get(game.guild_id) is not game:
             return False
-        if game.phase == "arming":
-            return time.monotonic() < game.button_closes_at
         return game.phase == "open" and time.time() < game.closes_at
 
     def _forget_buckshot(self, game):
@@ -298,8 +291,6 @@ class GincanaBuckshotMixin:
             return "As inscrições fecharam."
         if member.bot:
             return "Bots ficam de fora."
-        if game.phase == "arming":
-            return "O disparo já começou."
         if member.id != game.owner_id and not self._is_staff_member(member):
             return "Só quem abriu ou a staff pode atirar."
         if len(game.players) < 2:
@@ -329,16 +320,14 @@ class GincanaBuckshotMixin:
         refresh = False
         try:
             uid = interaction.user.id
-            if getattr(interaction.guild, "id", None) != game.guild_id:
+            if getattr(interaction.guild, "id", None) != game.guild_id or not self._admitting(game):
                 reply = "As inscrições fecharam."
             elif start:
                 async with game.lock:
                     reply = self._buckshot_shot_error(game, interaction.user)
                     if reply is None:
-                        self._start_buckshot_button(game, uid)
+                        self._begin_buckshot_finish(game, "manual", fired_by=uid)
                         return
-            elif not self._admitting(game):
-                reply = "As inscrições fecharam."
             elif interaction.user.bot:
                 reply = "Bots ficam de fora."
             else:
@@ -353,16 +342,7 @@ class GincanaBuckshotMixin:
         except discord.HTTPException:
             pass
         if refresh:
-            if game.phase == "arming":
-                try:
-                    await asyncio.wait_for(
-                        self._refresh_buckshot_panel(game),
-                        max(0.0, game.button_closes_at - time.monotonic()),
-                    )
-                except asyncio.TimeoutError:
-                    pass
-            else:
-                await self._refresh_buckshot_panel(game)
+            await self._refresh_buckshot_panel(game)
 
     async def _refresh_buckshot_panel(self, game):
         async with game.edit_lock:
@@ -401,42 +381,8 @@ class GincanaBuckshotMixin:
                 parts.append(f"**−{temporary}** {self._CHIP_BONUS_EMOJI} temp.")
             return "Você entrou! " + " · ".join(parts)
 
-    def _start_buckshot_button(self, game, uid):
-        game.phase = "arming"
-        game.button_closes_at = time.monotonic() + 3 * BUTTON_FRAME_SECONDS
-        if game.timer:
-            game.timer.cancel()
-        game.timer = asyncio.create_task(self._animate_buckshot_button(game, uid))
-
-    async def _animate_buckshot_button(self, game, uid):
-        try:
-            # Save who fired before showing the button. A restart can finish this
-            # round using the paid entries even if the draw hasn't been made yet.
-            await self.db.buckshot_rounds.update_one(
-                {**game.identity, "phase": "open"}, {"$set": {"phase": "arming", "fired_by": uid}}
-            )
-        except Exception:
-            log.warning("Buckshot %s: falha ao registrar disparo", game.round_id, exc_info=True)
-        try:
-            game.button_closes_at = time.monotonic() + 3 * BUTTON_FRAME_SECONDS
-            for dots in (1, 2, 3):
-                game.button_dots = dots
-                frame_end = game.button_closes_at - (3 - dots) * BUTTON_FRAME_SECONDS
-                remaining = frame_end - time.monotonic()
-                if remaining > 0:
-                    try:
-                        await asyncio.wait_for(self._refresh_buckshot_panel(game), remaining)
-                    except Exception:
-                        log.debug("Buckshot %s: quadro do botão indisponível", game.round_id, exc_info=True)
-                    await asyncio.sleep(max(0.0, frame_end - time.monotonic()))
-        finally:
-            if game.phase == "arming":
-                self._begin_buckshot_finish(game, "manual", fired_by=uid)
-
     def _begin_buckshot_finish(self, game, reason, *, fired_by=None, direct=False):
         if self._buckshot_sessions.get(game.guild_id) is not game or game.finish:
-            return
-        if reason == "deadline" and game.phase == "arming":
             return
         game.phase = "closing"
         # Late clicks can still get a private reply until Discord replaces the controls.
@@ -460,6 +406,7 @@ class GincanaBuckshotMixin:
                                 await game.channel.send("O Buckshot não abriu. Tenta de novo.")
                             return
                         phase = doc["phase"]
+                        # Versões anteriores registravam o disparo em "arming".
                         if phase in {"open", "arming"}:
                             eligible = sorted(await paid_entries(self.db, game))
                             if len(eligible) < 2 or (phase == "open" and reason not in {"deadline", "manual"}):
