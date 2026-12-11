@@ -29,8 +29,6 @@ def inicializar_integracao_updater(bot: object) -> None:
     """Inicializa somente o estado pertencente ao updater no objeto do bot."""
     bot._zip_update_lock = asyncio.Lock()
     bot._zip_update_reconcile_task = None
-    bot._phone_worker_unavailable_until_by_task = {}
-    bot._phone_worker_unavailable_last_log_by_task = {}
 
     repo_root = Path(bot._repo_root)
     bot._update_temp_root = Path("/tmp/discord-auto-update")

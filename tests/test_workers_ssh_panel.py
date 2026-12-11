@@ -55,7 +55,7 @@ def load_panel():
         "_telemetry_epoch", "_task_name", "_task_set", "_compact_failure",
     }
     constants = {
-        "CORE_WORKER_APK_REPLACES_TERMUX", "WORKERS_DEFAULT_ROLES", "WORKER_ACTION_SPECS",
+        "WORKERS_DEFAULT_ROLES", "WORKER_ACTION_SPECS",
         "WORKER_EDITABLE_FEATURES", "WORKER_PANEL_ACTION_ORDER", "WORKER_PANEL_ACTION_ORDER_INDEX",
         "WORKER_PANEL_ACTION_VALUES", "_SECRET_PATTERNS", "LEGACY_WORKER_ID", "AUTO_WORKER_ID",
     }
@@ -97,7 +97,6 @@ def load_panel():
         "asyncio": asyncio, "copy": copy, "dataclass": dataclass, "field": field,
         "hashlib": hashlib, "json": json, "os": os, "re": re, "shlex": shlex,
         "time": time, "Any": Any, "urllib": urllib, "discord": discord,
-        "_core_worker_app_normalize_job_type": lambda value: str(value or ""),
         "_automation_status_text": lambda _workers: "em dia",
         "_snapshot_has_online_worker": lambda snapshot: bool(snapshot.online),
         "_agent_version_label": lambda value: str(value or "sem versão"),
@@ -230,9 +229,7 @@ class PresentationTests(unittest.TestCase):
         view._registry_workers = lambda: [item]
         view._physical_group_for_worker_id = lambda _id: [item]
         view._group_parent = lambda _members: item
-        view._group_apk = lambda _members: None
         view._group_display_name = lambda _members: "Telefone"
-        view._physical_build_line = lambda _members: ""
         view._has_legacy_worker = lambda: False
         view._ensure_selected_worker = lambda: None
         view._clear_items = lambda: view.children.clear()

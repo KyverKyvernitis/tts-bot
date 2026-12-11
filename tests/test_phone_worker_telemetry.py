@@ -301,31 +301,6 @@ assert "tts_transport" not in sys.modules
     assert result.returncode == 0, result.stdout + result.stderr
 
 
-@pytest.mark.parametrize(("snapshot", "heavy_ok"), [
-    ({"level": 0, "percent": 99, "charging": False}, False),
-    ({"level": 0, "charging": False}, False),
-    ({"level": 11, "charging": False, "status": "discharging", "plugged": "unplugged"}, False),
-    ({"level": 11, "plugged": "battery"}, False),
-    ({"level": 11, "charging": True}, True),
-    ({"percent": 11, "status": "full"}, True),
-    ({"level": 11, "plugged": "plugged_usb"}, True),
-    ({"level": 80, "charging": False}, True),
-    ({"available": False, "level": None, "charging": None}, True),
-])
-def test_assist_readiness_respects_zero_level_and_actual_charging(battery_env, monkeypatch, snapshot, heavy_ok):
-    worker, _ = battery_env
-    monkeypatch.setattr(worker, "_battery_snapshot", lambda: snapshot)
-    monkeypatch.setattr(worker, "_network_snapshot", lambda: {"vps_reachable": True})
-    monkeypatch.setattr(worker, "_system_status", lambda: {})
-    monkeypatch.setattr(worker, "_current_core_worker_roles_and_capabilities", lambda: (["auxiliar"], ["apk-builder"]))
-    result = worker._assist_readiness_snapshot({"min_battery_for_heavy": 25})
-    assert result["heavy_ok"] is heavy_ok
-    assert ("apk_build_debug" in result["recommended_tasks"]) is heavy_ok
-    assert ("bateria baixa para tarefa pesada" in result["reasons"]) is (not heavy_ok)
-    assert result["battery"] is snapshot and result["ok"]
-    assert "hash_batch" in result["recommended_tasks"]
-
-
 def test_teto_hot_resource_guard_never_runs_termux_probe_inline(battery_env, monkeypatch):
     worker, battery = battery_env
     battery(capacity=77, status="Discharging", temp=355)

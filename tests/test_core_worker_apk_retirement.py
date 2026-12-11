@@ -48,3 +48,45 @@ def test_removed_apk_scripts_are_not_installed_by_termux():
         source = (ROOT / rel).read_text(encoding="utf-8")
         assert "accept-core-worker-on-device.sh" not in source
         assert "apk_identity.py" not in source
+
+
+def test_retired_jobs_do_not_block_termux_after_update(tmp_path):
+    import time
+
+    from utility.commands.workers_registry import CoreWorkersRegistry
+
+    registry = CoreWorkersRegistry(tmp_path / "workers.json")
+    pairing = registry.create_pairing(created_by_id=1)
+    current = registry.redeem_pairing({
+        "code": pairing["code"],
+        "worker_id": "phone-test",
+        "runtime_kind": "termux",
+        "source": "termux-phone-worker",
+        "roles": ["phone-worker", "bedrock", "vps-assist"],
+        "capabilities": ["phone-worker", "apk-builder"],
+        "supported_tasks": ["worker_update", "zip_audit"],
+    })
+    data = registry._load_unlocked()
+    data["workers"]["phone-test-apk"] = {
+        "worker_id": "phone-test-apk",
+        "runtime_kind": "apk",
+        "last_heartbeat_at": time.time(),
+    }
+    data["jobs"]["old-build"] = {
+        "job_id": "old-build",
+        "type": "apk_build_debug",
+        "worker_id": "phone-test",
+        "status": "running",
+        "lease_until": time.time() + 600,
+    }
+    registry._save_unlocked(data)
+
+    update = registry.create_job(job_type="worker_update", target_worker_id="phone-test")
+    claim = registry.poll_job({"worker_id": "phone-test"}, token=current["token"])
+    assert claim["job"]["job_id"] == update["job"]["job_id"]
+    assert registry.get_job("old-build")["job"]["status"] == "superseded"
+    snapshot = registry.snapshot()
+    assert snapshot["summary"]["registered"] == 1
+    assert snapshot["workers"][0]["supported_tasks"] == ["worker_update"]
+    assert current["worker"]["roles"] == ["phone-worker"]
+    assert current["worker"]["capabilities"] == ["phone-worker"]

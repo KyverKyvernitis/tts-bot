@@ -112,15 +112,11 @@ def internal_update_flush_logs():
 
 
 def _is_retired_app(payload: object) -> bool:
-    if not isinstance(payload, dict):
-        return False
-    source = str(payload.get("source") or "").lower()
-    runtime = str(payload.get("runtime_kind") or payload.get("runtime_mode") or "").lower()
-    return source.startswith("core-worker-apk") or runtime == "apk" or runtime.startswith("apk-")
+    from utility.commands.workers_registry import is_retired_app
+
+    return is_retired_app(payload)
 
 
-# The Termux agent update queue still needs heartbeat-triggered processing.
-# Only the former APK-build automation was removed.
 _automation_lock = threading.Lock()
 _automation_processes = {}
 _automation_last_started = {}
@@ -239,9 +235,7 @@ def _authenticate_core_worker_agent_request(worker_id: str) -> tuple[bool, tuple
     if status != 200 or not isinstance(body, dict) or not body.get("ok"):
         return False, (jsonify(body if isinstance(body, dict) else {"ok": False, "error": "não autorizado"}), status), ""
     worker = body.get("worker") if isinstance(body.get("worker"), dict) else {}
-    runtime_kind = str(worker.get("runtime_kind") or "").strip().lower()
-    source = str(worker.get("source") or "").strip().lower()
-    if runtime_kind == "apk" or source.startswith("core-worker-apk"):
+    if _is_retired_app(worker):
         return False, (jsonify({"ok": False, "error": "manifesto do agent é exclusivo do runtime Termux"}), 403), ""
     return True, None, token
 

@@ -371,7 +371,6 @@ def _build_worker_update_payload(*, scripts_only: bool = False) -> dict[str, Any
         "auto": True,
         "source": "vps-updater",
         "update_transport": "inline-b64-v1",
-        "ensure_apk_builder": _env_bool("CORE_WORKER_TERMUX_BOOTSTRAP_BUILDER_ENABLED", True),
         "files": files,
     }
 
@@ -668,8 +667,7 @@ def _registry_raw() -> dict[str, Any]:
 
 def _active_job_exists(*, job_type: str, target_worker_id: str = "", summary_contains: str = "") -> bool:
     # snapshot() limpa leases expirados antes da leitura. Se o lock estiver ocupado,
-    # caímos no JSON cru, mas ainda ignoramos jobs obviamente velhos. Isso evita
-    # build APK ficar travado por horas quando o phone worker caiu depois do Gradle.
+    # a leitura do JSON continua ignorando jobs e leases vencidos.
     with contextlib.suppress(Exception):
         get_core_workers_registry().snapshot(lock_timeout_seconds=0.4)
     data = _registry_raw()
@@ -678,7 +676,6 @@ def _active_job_exists(*, job_type: str, target_worker_id: str = "", summary_con
     target_worker_id = str(target_worker_id or "")
     summary_contains = str(summary_contains or "")
     now = time.time()
-    apk_running_grace = max(300, int(os.getenv("CORE_WORKER_APK_BUILD_STALE_RUNNING_SECONDS", "1500") or 1500))
     for job in jobs.values():
         if not isinstance(job, dict):
             continue
@@ -690,12 +687,9 @@ def _active_job_exists(*, job_type: str, target_worker_id: str = "", summary_con
             continue
         expires_at = float(job.get("expires_at") or 0.0)
         lease_until = float(job.get("lease_until") or 0.0)
-        updated_at = float(job.get("updated_at") or job.get("started_at") or job.get("created_at") or 0.0)
         if expires_at and expires_at <= now:
             continue
         if status == "running" and lease_until and lease_until <= now:
-            continue
-        if kind == "apk_build_debug" and status == "running" and updated_at and now - updated_at > apk_running_grace:
             continue
         if target_worker_id and str(job.get("target_worker_id") or job.get("worker_id") or "") not in {target_worker_id, ""}:
             continue
@@ -747,24 +741,6 @@ def _is_termux_bootstrap_worker(worker: dict[str, Any]) -> bool:
         or runtime_mode == "termux"
         or ("phone-worker" in roles and not source.startswith("core-worker-apk"))
     )
-
-
-def _bootstrap_worker_id_for_runtime(snapshot: dict[str, Any], worker_id: str) -> str:
-    """Mapeia o runtime APK filho de volta ao Termux do mesmo celular."""
-    wanted = str(worker_id or "").strip()
-    if not wanted:
-        return ""
-    workers = [item for item in snapshot.get("workers") or [] if isinstance(item, dict)]
-    selected = next((item for item in workers if str(item.get("worker_id") or "") == wanted), None)
-    if isinstance(selected, dict):
-        parent = str(selected.get("parent_worker_id") or selected.get("physical_worker_id") or "").strip()
-        if parent:
-            parent_record = next((item for item in workers if str(item.get("worker_id") or "") == parent), None)
-            if isinstance(parent_record, dict) and _is_termux_bootstrap_worker(parent_record):
-                return parent
-        if _is_termux_bootstrap_worker(selected):
-            return wanted
-    return wanted
 
 
 def _task_set(value: object) -> set[str]:
@@ -893,9 +869,16 @@ def _worker_needs_boot_repair(worker: dict[str, Any]) -> bool:
     return False
 
 
+def _termux_automation_enabled() -> bool:
+    return _env_bool(
+        "CORE_WORKER_TERMUX_AUTOMATION_ENABLED",
+        _env_bool("CORE_WORKER_TERMUX_BOOTSTRAP_BUILDER_ENABLED", True),
+    )
+
+
 def queue_boot_repairs(*, only_worker_id: str = "") -> dict[str, Any]:
-    if not _env_bool("CORE_WORKER_TERMUX_BOOTSTRAP_BUILDER_ENABLED", True):
-        return {"ok": True, "skipped": "termux_bootstrap_builder_disabled", "queued": 0, "workers": []}
+    if not _termux_automation_enabled():
+        return {"ok": True, "skipped": "termux_automation_disabled", "queued": 0, "workers": []}
     registry = get_core_workers_registry()
     snapshot = _load_registry_snapshot()
     workers = [w for w in snapshot.get("workers") or [] if isinstance(w, dict)]
@@ -939,16 +922,15 @@ def queue_boot_repairs(*, only_worker_id: str = "") -> dict[str, Any]:
 
 
 def queue_agent_updates(*, force: bool = False, only_worker_id: str = "") -> dict[str, Any]:
-    if not _env_bool("CORE_WORKER_TERMUX_BOOTSTRAP_BUILDER_ENABLED", True):
+    if not _termux_automation_enabled():
         pending = _load_pending()
         pending.pop("agent_update", None)
         _save_pending(pending)
-        return {"ok": True, "skipped": "termux_bootstrap_builder_disabled", "queued": 0, "workers": []}
+        return {"ok": True, "skipped": "termux_automation_disabled", "queued": 0, "workers": []}
     registry = get_core_workers_registry()
     snapshot = _load_registry_snapshot()
     workers = [w for w in snapshot.get("workers") or [] if isinstance(w, dict)]
     requested_worker_id = str(only_worker_id or "").strip()
-    bootstrap_worker_id = _bootstrap_worker_id_for_runtime(snapshot, requested_worker_id) if requested_worker_id else ""
     payload = _build_worker_update_payload()
     # O target persistente é publicado antes de olhar workers/jobs. Assim um
     # telefone offline durante o deploy sempre encontra a fonte correta ao voltar.
@@ -979,7 +961,7 @@ def queue_agent_updates(*, force: bool = False, only_worker_id: str = "") -> dic
         return artifact_payload
 
     direct_update = {}
-    direct_target = next((w for w in workers if str(w.get("worker_id") or "") == bootstrap_worker_id), None) if bootstrap_worker_id else None
+    direct_target = next((w for w in workers if str(w.get("worker_id") or "") == requested_worker_id), None) if requested_worker_id else None
     if not requested_worker_id or (isinstance(direct_target, dict) and _is_termux_bootstrap_worker(direct_target)):
         direct_update = _direct_phone_worker_update_if_needed(payload, target_version, force=force)
 
@@ -1004,10 +986,10 @@ def queue_agent_updates(*, force: bool = False, only_worker_id: str = "") -> dic
         name = str(worker.get("name") or worker_id)
         if not worker_id:
             continue
-        if bootstrap_worker_id and worker_id != bootstrap_worker_id:
+        if requested_worker_id and worker_id != requested_worker_id:
             continue
         if not _is_termux_bootstrap_worker(worker):
-            skipped.append(f"{name}: runtime APK não recebe worker_update")
+            skipped.append(f"{name}: runtime incompatível com worker_update")
             continue
         if not _worker_has_recovery_bootstrap(worker):
             skipped.append(f"{name}: bootstrap_required; execute repair-phone-worker.sh uma vez")

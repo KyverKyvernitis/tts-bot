@@ -5,9 +5,7 @@ import argparse
 import asyncio
 import base64
 import contextlib
-import colorsys
 import hashlib
-import http.client
 import io
 import importlib
 import json
@@ -133,12 +131,6 @@ def _phone_worker_music_bridge_module(name: str) -> Any:
         _PHONE_WORKER_MUSIC_BRIDGE_MODULES[clean] = module
         return module
 
-try:
-    from PIL import Image, ImageSequence  # type: ignore
-except Exception:
-    Image = None
-    ImageSequence = None
-
 START_TIME = time.time()
 JOBS_STARTED = 0
 JOBS_FAILED = 0
@@ -181,7 +173,7 @@ _PHONE_WORKER_MUSIC_BRIDGE_LOCK = threading.Lock()
 DEFAULT_MAX_BODY_MB = 32
 DEFAULT_MAX_OUTPUT_MB = 32
 DEFAULT_TIMEOUT_SECONDS = 45
-PHONE_WORKER_VERSION = "1.11.53"
+PHONE_WORKER_VERSION = "1.11.54"
 CORE_WORKER_RUNTIME_MODE = "termux"
 CORE_WORKER_INTERNAL_RUNTIME_STATE = "termux"
 DEFAULT_HEARTBEAT_INTERVAL_SECONDS = 30
@@ -261,7 +253,6 @@ SUPPORTED_DIRECT_TASKS = (
     "health",
     "log_extract",
     "log_summary",
-    "maintenance_plan",
     "music_ytdlp_resolve",
     "music_agent_command",
     "music_agent_status",
@@ -301,18 +292,11 @@ SUPPORTED_DIRECT_TASKS = (
     "worker_logs",
     "worker_self_check",
     "worker_update",
-    "vps_assist_probe",
-    "hash_batch",
-    "endpoint_probe",
-    "emoji_recolor",
     "media_probe",
     "audio_convert",
-    "log_digest",
-    "zip_audit",
     "boot_status",
     "boot_repair",
     "zip",
-    "zip_validate",
 )
 
 SUPPORTED_CORE_WORKER_JOB_TYPES = (
@@ -320,7 +304,6 @@ SUPPORTED_CORE_WORKER_JOB_TYPES = (
     "ffmpeg_check",
     "ffprobe_check",
     "log_summary",
-    "maintenance_plan",
     "music_ytdlp_resolve",
     "music_agent_command",
     "music_agent_status",
@@ -357,49 +340,32 @@ SUPPORTED_CORE_WORKER_JOB_TYPES = (
     "worker_logs",
     "worker_self_check",
     "worker_update",
-    "vps_assist_probe",
-    "hash_batch",
-    "endpoint_probe",
-    "emoji_recolor",
     "media_probe",
     "audio_convert",
-    "log_digest",
-    "zip_audit",
     "boot_status",
     "boot_repair",
-    "zip_validate",
 )
 
 CORE_WORKER_PROFILE_PRESETS: dict[str, dict[str, Any]] = {
     "leve": {
         "label": "Leve",
-        "roles": ["phone-worker", "diagnostics", "log-summary", "vps-assist"],
-        "capabilities": ["phone-worker", "diagnostics", "log-summary", "vps-assist", "hash-worker", "endpoint-probe", "worker-logs", "network-probe", "tailscale-status"],
+        "roles": ["phone-worker", "diagnostics", "log-summary"],
+        "capabilities": ["phone-worker", "diagnostics", "log-summary", "worker-logs", "network-probe", "tailscale-status"],
     },
     "midia": {
         "label": "Mídia",
-        "roles": ["phone-worker", "diagnostics", "log-summary", "zip-validate", "ffmpeg", "ffprobe", "tts-convert", "vps-assist"],
-        "capabilities": ["phone-worker", "diagnostics", "log-summary", "zip-validate", "ffmpeg", "ffprobe", "tts-convert", "vps-assist", "hash-worker", "endpoint-probe", "media-probe", "audio-convert", "worker-logs", "network-probe", "tailscale-status"],
+        "roles": ["phone-worker", "diagnostics", "log-summary", "ffmpeg", "ffprobe", "tts-convert"],
+        "capabilities": ["phone-worker", "diagnostics", "log-summary", "ffmpeg", "ffprobe", "tts-convert", "media-probe", "audio-convert", "worker-logs", "network-probe", "tailscale-status"],
     },
     "completo": {
         "label": "Completo",
-        "roles": ["phone-worker", "diagnostics", "log-summary", "maintenance-plan", "zip-validate", "ffmpeg", "ffprobe", "tts-convert", "vps-assist", "cache-worker"],
-        "capabilities": ["phone-worker", "diagnostics", "log-summary", "maintenance-plan", "zip-validate", "ffmpeg", "ffprobe", "tts-convert", "vps-assist", "cache-worker", "hash-worker", "endpoint-probe", "media-probe", "audio-convert", "worker-logs", "network-probe", "tailscale-status", "service-control"],
-    },
-    "builder": {
-        "label": "Builder",
-        "roles": ["phone-worker", "diagnostics", "log-summary", "maintenance-plan", "zip-validate", "vps-assist", "cache-worker"],
-        "capabilities": ["phone-worker", "diagnostics", "log-summary", "maintenance-plan", "zip-validate", "vps-assist", "cache-worker", "hash-worker", "endpoint-probe", "media-probe", "worker-logs", "network-probe", "tailscale-status", "boot-repair", "service-control"],
+        "roles": ["phone-worker", "diagnostics", "log-summary", "ffmpeg", "ffprobe", "tts-convert"],
+        "capabilities": ["phone-worker", "diagnostics", "log-summary", "ffmpeg", "ffprobe", "tts-convert", "media-probe", "audio-convert", "worker-logs", "network-probe", "tailscale-status", "service-control", "boot-repair"],
     },
     "turbo": {
         "label": "Turbo",
-        "roles": ["phone-worker", "diagnostics", "log-summary", "maintenance-plan", "zip-validate", "ffmpeg", "ffprobe", "tts-convert", "tts-synth", "tts-benchmark", "tts-agent", "voice-agent", "vps-assist", "cache-worker"],
-        "capabilities": ["phone-worker", "diagnostics", "log-summary", "maintenance-plan", "zip-validate", "ffmpeg", "ffprobe", "tts-convert", "tts-synth", "tts-benchmark", "tts-agent", "tts-gtts", "tts-edge", "tts-android-native", "tts-teto", "voice-agent", "worker-voice", "shared-voice-session", "vps-assist", "cache-worker", "hash-worker", "endpoint-probe", "media-probe", "audio-convert", "emoji-recolor", "worker-logs", "network-probe", "tailscale-status", "service-control"],
-    },
-    "bedrock": {
-        "label": "Bedrock",
-        "roles": ["phone-worker", "diagnostics", "log-summary", "bedrock", "bedrock-logs", "bedrock-backup"],
-        "capabilities": ["phone-worker", "diagnostics", "log-summary", "bedrock", "bedrock-logs", "bedrock-backup", "worker-logs", "network-probe", "tailscale-status"],
+        "roles": ["phone-worker", "diagnostics", "log-summary", "ffmpeg", "ffprobe", "tts-convert", "tts-synth", "tts-benchmark", "tts-agent", "voice-agent"],
+        "capabilities": ["phone-worker", "diagnostics", "log-summary", "ffmpeg", "ffprobe", "tts-convert", "tts-synth", "tts-benchmark", "tts-agent", "tts-gtts", "tts-edge", "tts-android-native", "tts-teto", "voice-agent", "worker-voice", "shared-voice-session", "media-probe", "audio-convert", "worker-logs", "network-probe", "tailscale-status", "service-control", "boot-repair"],
     },
 }
 
@@ -495,6 +461,8 @@ def _parse_env_list(value: Any, default: list[str] | None = None) -> list[str]:
 
 def _normalize_core_worker_profile(value: Any) -> str:
     profile = re.sub(r"[^a-z0-9_-]+", "-", str(value or "").strip().lower()).strip("-_")
+    if profile == "builder":
+        return "completo"
     if profile in CORE_WORKER_PROFILE_PRESETS:
         return profile
     return "midia"
@@ -516,18 +484,17 @@ def _core_worker_profile_capabilities(profile: Any) -> list[str]:
 
 
 def _merge_profile_contract(configured: list[str], required: list[str]) -> list[str]:
-    """Preserva extensões locais sem deixar o perfil perder capacidades-base.
-
-    Instalações antigas persistiram CORE_WORKER_ROLES/CAPABILITIES no env. Quando
-    um preset ganhou uma capacidade nova, esse snapshot antigo continuava
-    substituindo o preset inteiro e o painel mostrava Turbo enquanto o registry
-    não recebia apk-builder. O perfil escolhido passa a ser o contrato mínimo;
-    valores do env continuam aceitos como extensões.
-    """
+    """Mescla o perfil atual com extensões locais ainda suportadas."""
+    retired_roles = {
+        "apk-builder", "apk-bootstrap-builder", "apk-worker",
+        "bedrock", "bedrock-logs", "bedrock-backup",
+        "vps-assist", "maintenance-plan", "zip-validate", "cache-worker",
+        "hash-worker", "endpoint-probe", "emoji-recolor",
+    }
     merged: list[str] = []
     for item in list(required or []) + list(configured or []):
         clean = str(item or "").strip().lower()
-        if clean and clean not in merged:
+        if clean and clean not in retired_roles and clean not in merged:
             merged.append(clean)
     return merged
 
@@ -549,11 +516,6 @@ def _supported_core_worker_job_types() -> list[str]:
     roles, capabilities = _current_core_worker_roles_and_capabilities()
     caps = set(roles + capabilities)
     allowed = list(SUPPORTED_CORE_WORKER_JOB_TYPES)
-    # Funções de assistência só aparecem quando o perfil permite ajudar a VPS.
-    if "vps-assist" not in caps:
-        allowed = [item for item in allowed if item not in {"vps_assist_probe", "hash_batch", "endpoint_probe", "log_digest", "zip_audit"}]
-    if "maintenance-plan" not in caps and "cache-worker" not in caps:
-        allowed = [item for item in allowed if item != "maintenance_plan"]
     if "service-control" not in caps:
         allowed = [item for item in allowed if item not in {"service_status", "service_start", "service_stop", "service_restart"}]
     if "boot-repair" not in caps:
@@ -1420,7 +1382,7 @@ def _download_url_to_file(
     timeout: float = 35.0,
     max_bytes: int = 150 * 1024 * 1024,
     accept: str = "application/vnd.android.package-archive,*/*",
-    size_label: str = "APK",
+    size_label: str = "artefato",
 ) -> dict[str, Any]:
     headers = {
         "Accept": accept,
@@ -1884,8 +1846,6 @@ def _core_worker_payload(*, host: str, port: int) -> dict[str, Any]:
                 "mode": CORE_WORKER_RUNTIME_MODE,
                 "current_worker": "termux-phone-worker",
                 "internal_runtime": CORE_WORKER_INTERNAL_RUNTIME_STATE,
-                "migration_stage": "termux-bootstrap-builder",
-                "summary": "Termux executa jobs reais; APK prepara runtime interno gradualmente.",
             },
             "profile": profile,
             "profile_label": profile_label,
@@ -4562,7 +4522,6 @@ def _system_status() -> dict[str, Any]:
             "mode": CORE_WORKER_RUNTIME_MODE,
             "current_worker": "termux-phone-worker",
             "internal_runtime": CORE_WORKER_INTERNAL_RUNTIME_STATE,
-            "migration_stage": "termux-bootstrap-builder",
         },
         "worker_id": str(os.getenv("CORE_WORKER_ID") or os.getenv("CORE_WORKER_WORKER_ID") or _default_worker_id()).strip(),
         "name": _default_worker_name(),
@@ -4636,7 +4595,6 @@ def _local_agent_status_payload(*, host: str, port: int) -> dict[str, Any]:
             "mode": CORE_WORKER_RUNTIME_MODE,
             "current_worker": "termux-phone-worker",
             "internal_runtime": CORE_WORKER_INTERNAL_RUNTIME_STATE,
-            "migration_stage": "termux-bootstrap-builder",
         },
         "worker_id": str(os.getenv("CORE_WORKER_ID") or os.getenv("CORE_WORKER_WORKER_ID") or _default_worker_id()).strip(),
         "name": _default_worker_name(),
@@ -4667,7 +4625,7 @@ def _local_agent_status_payload(*, host: str, port: int) -> dict[str, Any]:
         "sshd_summary": ((status.get("sshd") or {}).get("summary") if isinstance(status.get("sshd"), dict) else None),
         "shell_autostart_ok": ((status.get("shell_autostart") or {}).get("ok") if isinstance(status.get("shell_autostart"), dict) else None),
         "shell_autostart_summary": ((status.get("shell_autostart") or {}).get("summary") if isinstance(status.get("shell_autostart"), dict) else None),
-        "note": "Rota local para o APK Core Worker; Termux segue como runtime oficial nesta etapa e não expõe token.",
+        "note": "Status local do Phone Worker.",
     }
 
 
@@ -4791,9 +4749,7 @@ class WorkerHandler(BaseHTTPRequestHandler):
 
     def _require_local_client(self) -> bool:
         if self._is_local_client():
-            # SSH reverse forwards also arrive from loopback. Keep the APK's
-            # legacy local access, but never treat a tunnel caller as trusted
-            # local maintenance without the existing worker credential.
+            # Encaminhamentos SSH também chegam pelo loopback e exigem o token.
             if _ssh_transport_enabled():
                 if not self.token:
                     _error(self, HTTPStatus.FORBIDDEN, "rota local exige token do worker no modo SSH")
@@ -4976,7 +4932,7 @@ class WorkerHandler(BaseHTTPRequestHandler):
                 result["roles"] = profile_result.get("roles") or result.get("roles")
                 result["capabilities"] = profile_result.get("capabilities") or result.get("capabilities")
                 result["synced_to_vps"] = bool(heartbeat_ok)
-                result["message"] = "worker local pareado; o APK não criou registro separado"
+                result["message"] = "worker Termux pareado"
                 _json_response(self, HTTPStatus.OK, result)
             except Exception as exc:
                 _error(self, HTTPStatus.BAD_REQUEST, f"{type(exc).__name__}: {exc}")
@@ -5085,24 +5041,18 @@ class WorkerHandler(BaseHTTPRequestHandler):
                 payload.setdefault("summary", "status direto coletado")
             elif task in {"diagnostic_basic", "worker_self_check"}:
                 payload = _execute_core_worker_job({"type": "worker_self_check", "payload": body}, max_body_bytes=self.max_body_bytes, max_output_bytes=self.max_output_bytes, job_timeout=self.job_timeout)
-            elif task in {"network_probe", "ssh_connection_diagnostic", "tailscale_status", "worker_logs", "worker_update", "vps_assist_probe", "hash_batch", "endpoint_probe", "media_probe", "audio_convert", "log_digest", "zip_audit", "boot_status", "boot_repair", "service_status", "service_start", "service_stop", "service_restart", "ffmpeg_check", "ffprobe_check"}:
+            elif task in {"network_probe", "ssh_connection_diagnostic", "tailscale_status", "worker_logs", "worker_update", "media_probe", "audio_convert", "boot_status", "boot_repair", "service_status", "service_start", "service_stop", "service_restart", "ffmpeg_check", "ffprobe_check"}:
                 payload = _execute_core_worker_job({"type": task, "payload": body}, max_body_bytes=self.max_body_bytes, max_output_bytes=self.max_output_bytes, job_timeout=self.job_timeout)
             elif task == "sha256":
                 payload = self._task_sha256(body)
             elif task == "zip":
                 payload = self._task_zip(body)
-            elif task == "zip_validate":
-                payload = self._task_zip_validate(body)
-            elif task == "maintenance_plan":
-                payload = self._task_maintenance_plan(body)
             elif task in {"music_agent_status", "music_agent_command"}:
                 payload = self._task_music_agent_proxy(body)
             elif task == "music_ytdlp_resolve":
                 payload = self._task_music_ytdlp_resolve(body)
             elif task == "text_stats":
                 payload = self._task_text_stats(body)
-            elif task == "emoji_recolor":
-                payload = self._task_emoji_recolor(body)
             elif task == "tts_cache_lookup":
                 payload = self._task_tts_cache_lookup(body)
             elif task == "tts_cache_store":
@@ -6679,374 +6629,6 @@ class WorkerHandler(BaseHTTPRequestHandler):
             "data_b64": _b64encode(data_out, max_bytes=self.max_output_bytes),
         }
 
-    def _task_zip_validate(self, body: dict[str, Any]) -> dict[str, Any]:
-        data = _b64decode(str(body.get("data_b64") or ""), max_bytes=self.max_body_bytes)
-        filename = _safe_name(body.get("filename"), fallback="update.zip")
-        max_entries = max(1, min(2000, int(body.get("max_entries") or 600)))
-        max_preview = max(1, min(80, int(body.get("max_preview") or 30)))
-        warnings: list[str] = []
-        errors: list[str] = []
-        extensions: Counter[str] = Counter()
-        total_uncompressed = 0
-        file_count = 0
-        dir_count = 0
-        py_files: list[str] = []
-        shell_files: list[str] = []
-        large_files: list[dict[str, Any]] = []
-        assets = 0
-        manifests = 0
-        service_files = 0
-        script_files = 0
-        top_level: Counter[str] = Counter()
-        preview: list[str] = []
-
-        try:
-            with zipfile.ZipFile(io.BytesIO(data)) as zf:
-                bad = zf.testzip()
-                if bad:
-                    errors.append(f"arquivo corrompido no ZIP: {bad}")
-                infos = zf.infolist()
-                if len(infos) > max_entries:
-                    warnings.append(f"muitos itens no ZIP: {len(infos)}")
-                for info in infos:
-                    raw_name = str(info.filename or "")
-                    normalized = raw_name.replace("\\", "/").lstrip("/")
-                    parts = [part for part in normalized.split("/") if part]
-                    if not parts:
-                        continue
-                    top_level[parts[0][:80]] += 1
-                    if len(preview) < max_preview:
-                        preview.append(normalized[:240])
-                    if normalized.startswith("/") or any(part == ".." for part in parts):
-                        errors.append(f"caminho inseguro: {raw_name}")
-                    mode = (info.external_attr >> 16) & 0o170000
-                    if mode == stat.S_IFLNK:
-                        errors.append(f"symlink não permitido: {raw_name}")
-                    if info.is_dir():
-                        dir_count += 1
-                        continue
-                    file_count += 1
-                    total_uncompressed += int(info.file_size or 0)
-                    suffix = Path(parts[-1]).suffix.lower() or "<sem_ext>"
-                    extensions[suffix] += 1
-                    path_lc = normalized.lower()
-                    if suffix == ".py":
-                        py_files.append(normalized)
-                    elif suffix in {".sh", ".bash", ".zsh"}:
-                        shell_files.append(normalized)
-                    if "/assets/" in f"/{path_lc}" or path_lc.startswith("assets/") or "/public/" in f"/{path_lc}":
-                        assets += 1
-                    if "manifest" in path_lc or path_lc.endswith(("package-lock.json", "pnpm-lock.yaml", "yarn.lock")):
-                        manifests += 1
-                    if path_lc.startswith("deploy/systemd/") or path_lc.endswith(".service") or path_lc.endswith(".timer"):
-                        service_files += 1
-                    if suffix in {".sh", ".py"} or path_lc.startswith("scripts/"):
-                        script_files += 1
-                    if int(info.file_size or 0) >= 1024 * 1024:
-                        large_files.append({"path": normalized[:240], "size": int(info.file_size or 0)})
-                    if total_uncompressed > self.max_output_bytes * 6:
-                        warnings.append("tamanho descompactado muito alto para validação leve")
-                        break
-        except zipfile.BadZipFile:
-            raise ValueError("ZIP inválido")
-
-        large_files.sort(key=lambda item: int(item.get("size") or 0), reverse=True)
-        risk = "ok"
-        if errors:
-            risk = "blocked"
-        elif warnings or large_files or service_files:
-            risk = "review"
-        return {
-            "ok": not errors,
-            "filename": filename,
-            "risk": risk,
-            "size": len(data),
-            "files": file_count,
-            "dirs": dir_count,
-            "total_uncompressed": total_uncompressed,
-            "extensions": dict(extensions.most_common(20)),
-            "top_level": dict(top_level.most_common(12)),
-            "python_files": len(py_files),
-            "shell_files": len(shell_files),
-            "assets": assets,
-            "manifests": manifests,
-            "service_files": service_files,
-            "script_files": script_files,
-            "large_files": large_files[:12],
-            "preview": preview,
-            "warnings": warnings[:20],
-            "errors": errors[:20],
-            "sha256": hashlib.sha256(data).hexdigest(),
-        }
-
-    def _task_maintenance_plan(self, body: dict[str, Any]) -> dict[str, Any]:
-        entries = body.get("entries") or []
-        if not isinstance(entries, list):
-            raise ValueError("entries precisa ser lista")
-        max_entries = max(1, min(5000, int(body.get("max_entries") or 1000)))
-        now = float(body.get("now") or time.time())
-        scanned = 0
-        total_size = 0
-        by_kind: dict[str, dict[str, Any]] = {}
-        old_temp: list[dict[str, Any]] = []
-        old_logs: list[dict[str, Any]] = []
-        largest: list[dict[str, Any]] = []
-        for item in entries[:max_entries]:
-            if not isinstance(item, dict):
-                continue
-            path = str(item.get("path") or "")[:260]
-            kind = str(item.get("kind") or "other")[:40]
-            try:
-                size = int(item.get("size") or 0)
-            except Exception:
-                size = 0
-            try:
-                raw_mtime = item.get("mtime")
-                mtime = float(now if raw_mtime is None else raw_mtime)
-            except Exception:
-                mtime = now
-            age_seconds = max(0, int(now - mtime))
-            scanned += 1
-            total_size += max(0, size)
-            bucket = by_kind.setdefault(kind, {"count": 0, "size": 0})
-            bucket["count"] += 1
-            bucket["size"] += max(0, size)
-            record = {"path": path, "size": size, "age_seconds": age_seconds, "kind": kind}
-            largest.append(record)
-            path_lc = path.lower()
-            if kind in {"tmp_audio", "cache", "temp"} or "tmp_audio" in path_lc or "/cache/" in path_lc:
-                if age_seconds >= 3600:
-                    old_temp.append(record)
-            if kind == "log" or path_lc.endswith((".log", ".txt")):
-                if age_seconds >= 7 * 86400:
-                    old_logs.append(record)
-        largest.sort(key=lambda item: int(item.get("size") or 0), reverse=True)
-        old_temp.sort(key=lambda item: (int(item.get("age_seconds") or 0), int(item.get("size") or 0)), reverse=True)
-        old_logs.sort(key=lambda item: (int(item.get("age_seconds") or 0), int(item.get("size") or 0)), reverse=True)
-        reclaimable_temp = sum(int(item.get("size") or 0) for item in old_temp)
-        reclaimable_logs = sum(int(item.get("size") or 0) for item in old_logs)
-        reclaimable = reclaimable_temp + reclaimable_logs
-        recommendations: list[str] = []
-        if old_temp:
-            recommendations.append(f"limpar {len(old_temp)} cache(s)/temporário(s) antigos com cerca de {_format_bytes(reclaimable_temp)}")
-        if old_logs:
-            recommendations.append(f"arquivar ou remover {len(old_logs)} log(s) antigos com cerca de {_format_bytes(reclaimable_logs)}")
-        if not recommendations:
-            recommendations.append("nenhuma limpeza automática necessária agora")
-        summary = f"{scanned} arquivo(s) analisados; {_format_bytes(reclaimable)} recuperável estimado; nada foi apagado"
-        return {
-            "ok": True,
-            "summary": summary,
-            "safe": True,
-            "note": "Plano apenas sugere limpeza; o worker não remove arquivos automaticamente.",
-            "scanned": scanned,
-            "total_size": total_size,
-            "by_kind": by_kind,
-            "largest": largest[:30],
-            "old_temp_candidates": old_temp[:80],
-            "old_log_candidates": old_logs[:80],
-            "estimated_reclaimable": reclaimable,
-            "estimated_reclaimable_temp": reclaimable_temp,
-            "estimated_reclaimable_logs": reclaimable_logs,
-            "recommendations": recommendations[:12],
-        }
-
-    def _emoji_cdn_url(self, emoji: dict[str, Any]) -> str:
-        emoji_id = str(emoji.get("id") or "")
-        ext = "gif" if bool(emoji.get("animated")) else "png"
-        return f"https://cdn.discordapp.com/emojis/{emoji_id}.{ext}?size=128&quality=lossless"
-
-    def _download_emoji_asset(self, emoji: dict[str, Any], *, limit: int = 900_000) -> bytes:
-        req = urllib.request.Request(self._emoji_cdn_url(emoji), headers={"User-Agent": "CorePhoneWorker/emoji-recolor"})
-        with urllib.request.urlopen(req, timeout=8.0) as resp:
-            data = resp.read(limit + 1)
-        if len(data) > limit:
-            raise ValueError("emoji base grande demais")
-        return data
-
-    def _rgb_from_hex_worker(self, value: Any) -> tuple[int, int, int]:
-        raw = str(value or "#5865F2").strip().upper()
-        if not raw.startswith("#"):
-            raw = "#" + raw
-        if not re.fullmatch(r"#[0-9A-F]{6}", raw):
-            raw = "#5865F2"
-        return int(raw[1:3], 16), int(raw[3:5], 16), int(raw[5:7], 16)
-
-    def _mix_rgb_worker(self, first: tuple[int, int, int], second: tuple[int, int, int], amount: float) -> tuple[int, int, int]:
-        amount = max(0.0, min(1.0, float(amount)))
-        return (
-            max(0, min(255, int(round(first[0] * (1.0 - amount) + second[0] * amount)))),
-            max(0, min(255, int(round(first[1] * (1.0 - amount) + second[1] * amount)))),
-            max(0, min(255, int(round(first[2] * (1.0 - amount) + second[2] * amount)))),
-        )
-
-    def _adjust_rgb_hsv_worker(self, rgb: tuple[int, int, int], *, sat_mul: float = 1.0, val_mul: float = 1.0, hue_shift: float = 0.0) -> tuple[int, int, int]:
-        h, sat, val = colorsys.rgb_to_hsv(rgb[0] / 255, rgb[1] / 255, rgb[2] / 255)
-        h = (h + hue_shift) % 1.0
-        sat = max(0.0, min(1.0, sat * sat_mul))
-        val = max(0.0, min(1.0, val * val_mul))
-        r, g, b = colorsys.hsv_to_rgb(h, sat, val)
-        return int(round(r * 255)), int(round(g * 255)), int(round(b * 255))
-
-    def _palette_from_hex_worker(self, values: Any, fallback: tuple[int, int, int]) -> list[tuple[int, int, int]]:
-        result: list[tuple[int, int, int]] = []
-        if isinstance(values, list):
-            for item in values[:8]:
-                try:
-                    result.append(self._rgb_from_hex_worker(item))
-                except Exception:
-                    continue
-        if result:
-            return result
-        return [
-            fallback,
-            self._adjust_rgb_hsv_worker(fallback, sat_mul=0.92, val_mul=1.24),
-            self._adjust_rgb_hsv_worker(fallback, sat_mul=1.06, val_mul=0.68),
-        ]
-
-    def _fit_emoji_canvas_frame(self, frame: Any, *, canvas_size: int = 128) -> Any:
-        if Image is None:
-            raise RuntimeError("Pillow não instalado no worker")
-        resampling = getattr(getattr(Image, "Resampling", Image), "LANCZOS", 1)
-        rgba = frame.convert("RGBA")
-        if rgba.size == (canvas_size, canvas_size):
-            return rgba.copy()
-        width, height = rgba.size
-        if width <= 0 or height <= 0:
-            return Image.new("RGBA", (canvas_size, canvas_size), (0, 0, 0, 0))
-        scale = min(canvas_size / float(width), canvas_size / float(height))
-        new_size = (max(1, int(round(width * scale))), max(1, int(round(height * scale))))
-        resized = rgba.resize(new_size, resampling)
-        canvas = Image.new("RGBA", (canvas_size, canvas_size), (0, 0, 0, 0))
-        canvas.alpha_composite(resized, ((canvas_size - resized.width) // 2, (canvas_size - resized.height) // 2))
-        return canvas
-
-    def _recolor_rgba_image(self, img: Any, rgb: tuple[int, int, int], palette: list[tuple[int, int, int]] | None = None) -> Any:
-        img = img.convert("RGBA")
-        px = img.load()
-        base = rgb
-        usable_palette = palette or [base]
-        light = usable_palette[1] if len(usable_palette) > 1 else self._adjust_rgb_hsv_worker(base, sat_mul=0.92, val_mul=1.22)
-        dark = usable_palette[2] if len(usable_palette) > 2 else self._adjust_rgb_hsv_worker(base, sat_mul=1.04, val_mul=0.68)
-        accents = usable_palette[3:] or [base]
-        width, height = img.size
-        for y in range(height):
-            for x in range(width):
-                r, g, b, a = px[x, y]
-                if a < 8:
-                    continue
-                lum = max(0.0, min(1.0, (r * 0.299 + g * 0.587 + b * 0.114) / 255.0))
-                if lum < 0.50:
-                    target = self._mix_rgb_worker(dark, base, lum / 0.50)
-                else:
-                    target = self._mix_rgb_worker(base, light, (lum - 0.50) / 0.50)
-                try:
-                    oh, osat, _oval = colorsys.rgb_to_hsv(r / 255, g / 255, b / 255)
-                    if accents and osat > 0.08:
-                        accent = accents[(int(oh * 12) + (x // 24) + (y // 24)) % len(accents)]
-                        target = self._mix_rgb_worker(target, accent, 0.10)
-                except Exception:
-                    pass
-                px[x, y] = (target[0], target[1], target[2], a)
-        return img
-
-    def _save_static_emoji_png(self, img: Any) -> bytes:
-        candidate = self._fit_emoji_canvas_frame(img, canvas_size=128)
-        out = io.BytesIO()
-        candidate.save(out, format="PNG", optimize=True)
-        data = out.getvalue()
-        if len(data) <= 256 * 1024:
-            return data
-        quantized = candidate.convert("P", palette=Image.Palette.ADAPTIVE, colors=96).convert("RGBA") if Image is not None else candidate
-        out = io.BytesIO()
-        quantized.save(out, format="PNG", optimize=True)
-        data = out.getvalue()
-        if len(data) <= 256 * 1024:
-            return data
-        raise RuntimeError("emoji estático ficou maior que 256 KiB")
-
-    def _save_animated_emoji_gif(self, frames: list[Any], durations: list[int]) -> bytes | None:
-        if not frames:
-            return None
-        normalized_frames = [self._fit_emoji_canvas_frame(frame, canvas_size=128) for frame in frames]
-        for step in (1, 2, 3, 4, 5, 6, 8, 10):
-            selected = [frame for idx, frame in enumerate(normalized_frames) if idx % step == 0]
-            selected_durations = [max(20, min(500, int((durations[idx] if idx < len(durations) else 80) * step))) for idx in range(len(normalized_frames)) if idx % step == 0]
-            if not selected:
-                continue
-            out = io.BytesIO()
-            selected[0].save(out, format="GIF", save_all=True, append_images=selected[1:], duration=selected_durations, loop=0, optimize=True, disposal=2)
-            data = out.getvalue()
-            if len(data) <= 256 * 1024:
-                return data
-        return None
-
-    def _recolor_emoji_bytes(self, raw: bytes, *, animated: bool, color: str, palette: list[tuple[int, int, int]] | None = None) -> tuple[bytes, str]:
-        if Image is None:
-            raise RuntimeError("Pillow não instalado no worker")
-        rgb = self._rgb_from_hex_worker(color)
-        subtle_palette = palette or self._palette_from_hex_worker([], rgb)
-        with Image.open(io.BytesIO(raw)) as img:
-            if animated and getattr(img, "is_animated", False) and ImageSequence is not None:
-                raw_frames = [frame.convert("RGBA") for frame in ImageSequence.Iterator(img)]
-                frames = [self._recolor_rgba_image(self._fit_emoji_canvas_frame(frame), rgb, subtle_palette) for frame in raw_frames]
-                durations = [int(getattr(frame, "info", {}).get("duration") or img.info.get("duration") or 80) for frame in ImageSequence.Iterator(img)]
-                data = self._save_animated_emoji_gif(frames, durations)
-                if data is not None:
-                    return data, "gif"
-                return self._save_static_emoji_png(frames[0]), "png"
-            fitted = self._fit_emoji_canvas_frame(img.convert("RGBA"))
-            out_img = self._recolor_rgba_image(fitted, rgb, subtle_palette)
-            return self._save_static_emoji_png(out_img), "png"
-
-    def _task_emoji_recolor(self, body: dict[str, Any]) -> dict[str, Any]:
-        emojis = body.get("emojis") or []
-        if not isinstance(emojis, list):
-            raise ValueError("emojis precisa ser lista")
-        color = str(body.get("color") or "#5865F2")
-        base_rgb = self._rgb_from_hex_worker(color)
-        monochrome = bool(body.get("monochrome", False))
-        palette = self._palette_from_hex_worker(body.get("palette"), base_rgb)
-        # A VPS já escolhe a cor/paleta efetiva da mensagem. O worker só executa
-        # o processamento pesado e não deve trocar essa decisão por outra cor.
-        # Quando o avatar é monocromático, a paleta recebida já vem coerente com isso.
-        if monochrome and not body.get("palette"):
-            palette = [
-                base_rgb,
-                self._adjust_rgb_hsv_worker(base_rgb, sat_mul=0.70, val_mul=1.18),
-                self._adjust_rgb_hsv_worker(base_rgb, sat_mul=0.85, val_mul=0.72),
-            ]
-        items: list[dict[str, Any]] = []
-        errors: list[dict[str, str]] = []
-        for raw in emojis[:4]:
-            if not isinstance(raw, dict):
-                continue
-            raw_variants = raw.get("raw_variants")
-            if not isinstance(raw_variants, list):
-                raw_variants = []
-            raw_variants = [str(item or "") for item in raw_variants if str(item or "")]
-            emoji = {
-                "raw": str(raw.get("raw") or ""),
-                "raw_variants": raw_variants,
-                "key": str(raw.get("key") or ""),
-                "id": str(raw.get("id") or ""),
-                "name": str(raw.get("name") or "emoji")[:32],
-                "animated": bool(raw.get("animated")),
-            }
-            if emoji["raw"] and emoji["raw"] not in emoji["raw_variants"]:
-                emoji["raw_variants"].insert(0, emoji["raw"])
-            if not re.fullmatch(r"\d{15,25}", emoji["id"]):
-                continue
-            try:
-                data = self._download_emoji_asset(emoji)
-                out, fmt = self._recolor_emoji_bytes(data, animated=bool(emoji.get("animated")), color=color, palette=palette)
-                items.append({**emoji, "format": fmt, "size": len(out), "data_b64": _b64encode(out, max_bytes=512 * 1024)})
-            except Exception as exc:
-                errors.append({"id": emoji["id"], "error": str(exc)[:160]})
-                continue
-        return {"ok": True, "items": items, "count": len(items), "errors": errors[:4], "monochrome": monochrome, "summary": f"{len(items)} emoji(s) recolorido(s)"}
-
-
     def _task_text_stats(self, body: dict[str, Any]) -> dict[str, Any]:
         text = str(body.get("text") or "")
         if len(text.encode("utf-8")) > self.max_body_bytes:
@@ -7141,60 +6723,6 @@ class WorkerHandler(BaseHTTPRequestHandler):
             "sha256": hashlib.sha256(text.encode("utf-8")).hexdigest(),
         }
 
-
-    def _task_hash_batch(self, body: dict[str, Any]) -> dict[str, Any]:
-        files = body.get("files") or []
-        if not isinstance(files, list) or not files:
-            raise ValueError("files vazio")
-        if len(files) > 64:
-            raise ValueError("arquivos demais para hash_batch")
-        total = 0
-        results: list[dict[str, Any]] = []
-        for index, item in enumerate(files, start=1):
-            if not isinstance(item, dict):
-                raise ValueError(f"files[{index}] inválido")
-            name = _safe_name(item.get("name"), fallback=f"file-{index}.bin")
-            data = _b64decode(str(item.get("data_b64") or ""), max_bytes=self.max_body_bytes)
-            total += len(data)
-            if total > self.max_body_bytes:
-                raise ValueError("entrada total grande demais")
-            results.append({"name": name, "bytes": len(data), "sha256": hashlib.sha256(data).hexdigest()})
-        return {"ok": True, "summary": f"{len(results)} hash(es) calculados", "files": results, "total_bytes": total}
-
-    def _task_endpoint_probe(self, body: dict[str, Any]) -> dict[str, Any]:
-        raw_targets = body.get("targets") or body.get("urls") or []
-        if isinstance(raw_targets, str):
-            raw_targets = [raw_targets]
-        if not isinstance(raw_targets, list) or not raw_targets:
-            base_url, _token, _worker_id = _core_worker_auth_parts()
-            raw_targets = [base_url.rstrip("/") + "/health"] if base_url else []
-        if not raw_targets:
-            raise ValueError("nenhum endpoint informado")
-        timeout = max(0.5, min(8.0, float(body.get("timeout_seconds") or 3.0)))
-        max_targets = max(1, min(8, int(body.get("max_targets") or 4)))
-        results: list[dict[str, Any]] = []
-        for raw_url in raw_targets[:max_targets]:
-            url = str(raw_url or "").strip()
-            parsed = urllib.parse.urlparse(url)
-            if parsed.scheme not in {"http", "https"} or not parsed.netloc:
-                results.append({"url": _short_text(url, limit=120), "ok": False, "error": "URL inválida"})
-                continue
-            started = time.perf_counter()
-            try:
-                req = urllib.request.Request(url, headers={"Accept": "application/json,text/plain,*/*", "User-Agent": f"CorePhoneWorker/{PHONE_WORKER_VERSION}"}, method="GET")
-                with urllib.request.urlopen(req, timeout=timeout) as resp:
-                    sample = resp.read(512)
-                    status = int(getattr(resp, "status", 200) or 200)
-                results.append({
-                    "url": _short_text(url, limit=160),
-                    "ok": 200 <= status < 500,
-                    "status": status,
-                    "latency_ms": round((time.perf_counter() - started) * 1000, 1),
-                    "bytes_sampled": len(sample),
-                })
-            except Exception as exc:
-                results.append({"url": _short_text(url, limit=160), "ok": False, "latency_ms": round((time.perf_counter() - started) * 1000, 1), "error": f"{type(exc).__name__}: {_short_text(exc, limit=120)}"})
-        return {"ok": any(item.get("ok") for item in results), "summary": "endpoints testados pelo worker", "results": results}
 
     def _task_music_agent_proxy(self, body: dict[str, Any]) -> dict[str, Any]:
         hooks = SimpleNamespace(
@@ -8640,62 +8168,6 @@ def _launch_deferred_phone_worker_action(result: dict[str, Any]) -> None:
         print(f"[core-worker-service] falha ao agendar {action}: {type(exc).__name__}: {_short_text(exc, limit=120)}", flush=True)
 
 
-def _assist_readiness_snapshot(payload: dict[str, Any] | None = None) -> dict[str, Any]:
-    payload = payload or {}
-    roles, capabilities = _current_core_worker_roles_and_capabilities()
-    battery = _safe_telemetry("battery", _battery_snapshot, _empty_battery_snapshot())
-    network = _safe_telemetry("network", _network_snapshot, {"type": "unknown", "source": "telemetry_failed"})
-    system = _safe_telemetry("system", _system_status, {"ok": False})
-    battery_values = battery if isinstance(battery, dict) else {}
-    level = None
-    raw_level = battery_values.get("level")
-    if raw_level is None:
-        raw_level = battery_values.get("percent")
-    try:
-        level = float(raw_level)
-    except (TypeError, ValueError):
-        pass
-    charging = battery_values.get("charging")
-    if not isinstance(charging, bool):
-        status = str(battery_values.get("status") or "").strip().lower()
-        plugged = str(battery_values.get("plugged") or "").strip().lower()
-        charging = status in {"charging", "full"} if status else plugged not in {"", "unplugged", "none", "unknown", "battery"}
-    heavy_ok = True
-    reasons: list[str] = []
-    if level is not None and level < float(payload.get("min_battery_for_heavy") or 25) and not charging:
-        heavy_ok = False
-        reasons.append("bateria baixa para tarefa pesada")
-    if not bool((network or {}).get("vps_reachable", True)) and _heartbeat_configured():
-        reasons.append("VPS instável vista do worker")
-    caps = set(capabilities) | set(roles)
-    recommended: list[str] = ["log_summary", "zip_validate", "hash_batch", "endpoint_probe"]
-    if "maintenance-plan" in caps or "cache-worker" in caps:
-        recommended.append("maintenance_plan")
-    if "ffprobe" in caps:
-        recommended.append("media_probe")
-    if "ffmpeg" in caps or "tts-convert" in caps:
-        recommended.append("audio_convert")
-    return {
-        "ok": True,
-        "summary": "worker auxiliar pronto" if heavy_ok else "worker auxiliar só para tarefas leves",
-        "assist_enabled": _env_bool("CORE_WORKER_ASSIST_ENABLED", True),
-        "heavy_ok": heavy_ok,
-        "reasons": reasons[:6],
-        "profile": _current_core_worker_profile(),
-        "roles": roles,
-        "capabilities": capabilities,
-        "recommended_tasks": recommended,
-        "battery": battery,
-        "network": network,
-        "system": {
-            "uptime_seconds": system.get("uptime_seconds"),
-            "disk_home": system.get("disk_home"),
-            "loadavg": system.get("loadavg"),
-            "ffmpeg": system.get("ffmpeg"),
-            "ffprobe": system.get("ffprobe"),
-        },
-    }
-
 def _worker_logs_snapshot(payload: dict[str, Any]) -> dict[str, Any]:
     lines = max(20, min(400, _env_int("CORE_WORKER_LOG_LINES", int(payload.get("lines") or 120))))
     path = Path(str(payload.get("path") or _phone_worker_log_file())).expanduser()
@@ -8782,8 +8254,6 @@ def _execute_core_worker_job(job: dict[str, Any], *, max_body_bytes: int, max_ou
                 "vps_http": _vps_tcp_ping_snapshot(cache_ttl=0.5) if _ssh_transport_enabled() else {"available": False, "source": "ssh_not_configured"},
                 "note": "A resposta HTTP comprova Phone→VPS. O painel verifica separadamente VPS→Phone.",
             }
-        elif kind == "vps_assist_probe":
-            result = _assist_readiness_snapshot(payload)
         elif kind == "tailscale_status":
             result = {"ok": True, "summary": "status Tailscale coletado", "tailscale": _safe_telemetry("tailscale", lambda: _tailscale_snapshot(probe_vps=True), {"connected": False, "state": "telemetry_failed"})}
         elif kind == "worker_logs":
@@ -8821,10 +8291,6 @@ def _execute_core_worker_job(job: dict[str, Any], *, max_body_bytes: int, max_ou
             runner = _task_runner(max_body_bytes, max_output_bytes, job_timeout)
             result = runner._task_music_ytdlp_resolve(payload)
             result.setdefault("summary", "música resolvida pelo worker")
-        elif kind == "emoji_recolor":
-            runner = _task_runner(max_body_bytes, max_output_bytes, job_timeout)
-            result = runner._task_emoji_recolor(payload)
-            result.setdefault("summary", "emojis recoloridos pelo worker")
         elif kind in {"media_probe", "ffprobe_media"}:
             runner = _task_runner(max_body_bytes, max_output_bytes, job_timeout)
             result = runner._task_ffprobe_media(payload)
@@ -8833,24 +8299,13 @@ def _execute_core_worker_job(job: dict[str, Any], *, max_body_bytes: int, max_ou
             runner = _task_runner(max_body_bytes, max_output_bytes, job_timeout)
             result = runner._task_ffmpeg_convert(payload)
             result.setdefault("summary", "áudio convertido pelo worker")
-        elif kind in {"zip_validate", "zip_audit", "log_summary", "log_digest", "text_stats", "maintenance_plan", "hash_batch", "endpoint_probe"}:
+        elif kind == "log_summary":
             runner = _task_runner(max_body_bytes, max_output_bytes, job_timeout)
-            if kind == "zip_validate":
-                result = runner._task_zip_validate(payload)
-            elif kind in {"log_summary", "log_digest"}:
-                result = runner._task_log_summary(payload)
-                result.setdefault("summary", "logs resumidos pelo worker")
-            elif kind == "zip_audit":
-                result = runner._task_zip_validate(payload)
-                result.setdefault("summary", "ZIP auditado pelo worker")
-            elif kind == "hash_batch":
-                result = runner._task_hash_batch(payload)
-            elif kind == "endpoint_probe":
-                result = runner._task_endpoint_probe(payload)
-            elif kind == "text_stats":
-                result = runner._task_text_stats(payload)
-            else:
-                result = runner._task_maintenance_plan(payload)
+            result = runner._task_log_summary(payload)
+            result.setdefault("summary", "logs resumidos pelo worker")
+        elif kind == "text_stats":
+            runner = _task_runner(max_body_bytes, max_output_bytes, job_timeout)
+            result = runner._task_text_stats(payload)
             result.setdefault("summary", kind)
         else:
             raise ValueError("job não permitido pelo worker")
@@ -9067,8 +8522,6 @@ def main() -> int:
     except Exception as exc:
         print(f"[phone-worker-runtime] aviso reparando launchers: {type(exc).__name__}: {_short_text(exc, limit=120)}", flush=True)
 
-    # Limpeza de housekeeping é feita antes de receber novos jobs. Mantemos
-    # apenas os APKs recentes e nunca removemos o artifact atual durante build.
     # O control plane é exclusivamente de saída e precisa sobreviver mesmo sem
     # nenhuma porta HTTP local disponível. Inicie-o antes de tentar bind.
     _write_runtime_status(control_plane_alive=True, heartbeat_ok=None, reason="control_plane_starting")

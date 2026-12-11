@@ -143,6 +143,9 @@ def test_complete_modular_release_is_accepted_by_original_bootstrap(publisher, t
                MUSIC_AGENT_AUTO_TOKEN="0", PYTHONDONTWRITEBYTECODE="1")
     code = r'''
 import importlib.util, sys
+from pathlib import Path
+# O launcher executa phone_worker.py como script, com a release em sys.path.
+sys.path.insert(0, str(Path(sys.argv[1]).resolve().parent))
 spec = importlib.util.spec_from_file_location("release_phone", sys.argv[1])
 worker = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(worker)

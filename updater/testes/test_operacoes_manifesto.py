@@ -241,8 +241,6 @@ def test_discord_delete_only_does_not_restage_removed_pathspec(
             from updater.utilitarios.seguranca import ZipLimits
             return ZipLimits()
 
-        def _phone_worker_validate_zip_sync(self, _zip_path):
-            return None
 
         def _write_local_update_candidate_sync(self, **kwargs):
             assert kwargs["changed_files"] == ["deploy/scripts/tts-bot-update.sh"]
@@ -293,8 +291,6 @@ def test_discord_absent_delete_only_produces_no_candidate(tmp_path: Path, prepar
             from updater.utilitarios.seguranca import ZipLimits
             return ZipLimits()
 
-        def _phone_worker_validate_zip_sync(self, _zip_path):
-            return None
 
         def _write_local_update_candidate_sync(self, **kwargs):
             pytest.fail("Um delete ausente não deve gerar candidato")

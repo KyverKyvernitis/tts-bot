@@ -367,21 +367,14 @@ presença agora usa `_presenca` (alias `_presence`).
 
 ## Limpeza e lifecycle 1.11.5
 
-O supervisor reconhece processos `phone_worker.py` de releases históricos dentro de `.core-worker-runtime/releases/` como pertencentes ao Core Worker. Isso permite encerrar somente agents antigos confirmados antes de iniciar o `current`, evitando listeners órfãos em 8766/8768 sem usar `pkill` amplo. O builder Termux também mantém por padrão apenas 4 APKs recentes, 12 logs e 1 workdir.
-
-
-## Pareamento automático do APK filho (1.11.5+)
-
-A partir do Phone Worker `1.11.5`, o Termux pareado vira a raiz de confiança do runtime APK do mesmo aparelho. Não é necessário gerar `CORE-XXXX` para o fluxo normal. O APK 0.8.4+ expõe um challenge efêmero **somente em `127.0.0.1:8767`**; o Termux autentica na VPS com a própria credencial, solicita uma credencial nova e exclusiva para `<worker-id>-apk` e entrega essa credencial ao APK pelo loopback. O token do Termux não é gravado no APK.
-
-O enrollment é idempotente por identidade lógica: reinstalar o APK mantém `<worker-id>-apk` e rotaciona a credencial. Se o APK ainda não estiver aberto, o Termux apenas continua verificando em background; não há job, shell remoto ou código manual necessário. `CORE-XXXX` permanece documentado abaixo apenas como recovery para instalações antigas/excepcionais.
+O supervisor reconhece processos `phone_worker.py` de releases históricos dentro de `.core-worker-runtime/releases/` como pertencentes ao Core Worker. Isso permite encerrar somente agents antigos confirmados antes de iniciar o `current`, evitando listeners órfãos em 8766/8768 sem usar `pkill` amplo.
 
 
 ## 1.11.0 — control plane recuperável e updater bootstrap independente
 
-A versão `1.11.0` elimina a dependência estrutural entre o agent Termux e a porta HTTP local. Heartbeat, polling de jobs, envio de resultados e pull de atualização iniciam antes do `ThreadingHTTPServer`; `8766` é apenas a porta direta principal do Termux, `8768` é recuperação explícita de conflito e o agent pode operar em `control-plane-only`. A porta `8767` permanece reservada ao runtime APK durante bootstrap compartilhado.
+A versão `1.11.0` elimina a dependência estrutural entre o agent Termux e a porta HTTP local. Heartbeat, polling de jobs, envio de resultados e pull de atualização iniciam antes do `ThreadingHTTPServer`; `8766` é apenas a porta direta principal do Termux, `8768` é recuperação explícita de conflito e o agent pode operar em `control-plane-only`.
 
-O supervisor valida o PID recém-iniciado, `/proc/<pid>/cmdline`, diretório de execução e identidade do `/health`. Respostas com `runtime_kind=apk` nunca são aceitas como saúde do Termux. Em modo sem endpoint HTTP, a saúde usa PID confirmado, `runtime-status.json` recente e último heartbeat bem-sucedido. O fallback SSH legado é opt-in e também só encerra PID previamente confirmado; não há `pkill -f phone_worker.py`.
+O supervisor valida o PID recém-iniciado, `/proc/<pid>/cmdline`, diretório de execução e identidade do `/health`. A saúde HTTP também comprova a identidade do runtime Termux. Em modo sem endpoint HTTP, a saúde usa PID confirmado, `runtime-status.json` recente e último heartbeat bem-sucedido. O fallback SSH legado é opt-in e também só encerra PID previamente confirmado; não há `pkill -f phone_worker.py`.
 
 O auto-update autoritativo agora é `phone_worker_bootstrap.py`, pequeno e baseado apenas na biblioteca padrão. Ele consulta um manifesto persistente autenticado, baixa uma release ZIP imutável por `source_hash`, valida HMAC/SHA-256/tamanho/manifesto/membros, extrai em staging com proteção contra traversal/symlink/zip bomb, roda `py_compile` e `bash -n`, promove a release atomicamente e só marca sucesso depois que o runtime reiniciado anuncia exatamente versão e hash esperados. Falha de boot/verificação restaura a release anterior. Estado, pareamento e `~/.phone-worker.env` permanecem fora da release.
 
@@ -397,62 +390,6 @@ bash repair-phone-worker.sh
 ```
 
 O script valida o env sem mostrar token, identifica listeners em 8766/8767/8768, executa o pull autoritativo, reinicia e confirma versão/hash; se a nova release não ficar saudável, restaura a anterior. Depois desse primeiro resgate, devices offline durante um deploy recuperam o target atual ao voltar, sem depender de job temporário.
-
-### Build Android 0.8.x
-
-O Termux continua sendo o builder bootstrap/fallback. O projeto exige Gradle Wrapper `8.9`, JDK `17`, AGP `8.7.3`, compileSdk `34`, build-tools `34.0.0`, Chaquopy `17.0.0` e `aapt2` Bionic. O preflight usa `GRADLE_USER_HOME` privado, calcula Xmx com a memória disponível e bloqueia antes do Gradle quando faltam RAM/espaço, a bateria está baixa sem carregamento, a temperatura está alta ou já existe build concorrente.
-
-O toolchain do self-builder **não entra mais nos assets do APK**. O Termux gera o toolchain mínimo, executa os cinco smokes (`java`, `javac`, `jar`, `gradle`, `aapt2`) e publica um artefato externo autenticado. O APK baixa esse artefato depois da instalação e só anuncia `apk-builder` depois de validar/promover/smoke. `.cwpart` antigo é aceito somente para migrar uma instalação que já o possua.
-
-> As seções abaixo são histórico de versões anteriores e podem descrever transportes substituídos em 1.11.0.
-
-## Patch 86.6: toolchain particionado para o Gradle no Android
-
-A versão `1.10.43` não entrega mais o toolchain do autobuilder como um único
-asset gigante. O ZIP validado é dividido em partes de 16 MiB, cada uma com
-tamanho e SHA-256 próprios, além do hash do conjunto completo. Isso evita que a
-task `compressDebugAssets` do Android Gradle Plugin tente carregar o bundle
-inteiro na heap. O APK reconstitui o ZIP em streaming e só o extrai depois de
-validar todas as partes e o SHA-256 total.
-
-## Patch 86.5: validação executável sem heurística de tamanho
-
-A versão `1.10.42` gera o bundle v7 e considera Java, Javac, Jar, Gradle e
-`aapt2` válidos pelo smoke real de cada comando, com `returncode=0`. Ela não
-rejeita mais os launchers compactos do OpenJDK/Termux por limites arbitrários de
-64 KiB ou 8 KiB. A existência, o caminho seguro, a permissão executável e o
-registro em `executablePaths` continuam obrigatórios; o `android.jar` mantém a
-validação estrutural mínima de 1 MiB.
-
-## Patch 86.4: javaagent do Gradle 9 preservado com APP_HOME seguro
-
-A versão `1.10.41` reconhece o `-javaagent:$APP_HOME/...` adicionado pelo Gradle
-9.6.1, valida que o JAR existe dentro da distribuição copiada e converte somente
-esse placeholder para `${APP_HOME}` na atribuição do launcher. Outras variáveis,
-substituições e metacaracteres continuam bloqueados. O bundle v6 evita tanto o
-erro de classe `"-Xmx64m"` quanto a remoção indevida do agente obrigatório.
-
-## Patch 86.3: launcher Gradle portátil no autobuilder
-
-A versão `1.10.40` normaliza o `DEFAULT_JVM_OPTS` no launcher Gradle que entra
-no toolchain privado. O `/system/bin/sh` do Android não preserva a mesma remoção
-de aspas do shell do Termux e podia entregar `"-Xmx64m"` ao Java como se fosse o
-nome da classe principal. O bundle v5 mantém os mesmos limites de memória sem
-aspas internas, executa o smoke no ambiente Android e rejeita bundles v4 antigos.
-
-## Patch 86.2: auto-update e autobuild recuperáveis
-
-A versão `1.10.39` faz a migração em dois estágios. Primeiro envia somente o núcleo
-`phone_worker.py`, abaixo dos limites e da allowlist dos agents antigos; após o
-reinício, esse núcleo anuncia suporte a `zip-v1` e baixa o runtime completo em um ZIP
-imutável, validado por tamanho, manifesto, allowlist e SHA-256. O heartbeat anuncia
-também o hash real do runtime instalado (sem README/exemplo), então uma correção não
-é ignorada só porque a versão ficou igual.
-
-Quando Java, Javac, Jar, Gradle, aapt2 e Android SDK 34 já estão válidos, o start
-repara apenas a role/capability `apk-builder`, sem trocar o perfil atual nem remover
-as funções de mídia. Isso permite retomar o build depois do upgrade do agent sem
-repetir imediatamente uma falha determinística do builder antigo.
 
 ## Patch 86.1: Kasane Teto leve no TTS Agent
 
@@ -477,20 +414,6 @@ python ~/phone-worker/scripts/validate-teto-assets.py \
   --resampler "$HOME/bin/straycat" \
   --render-test
 ```
-
-## Patch 86.0: self-builder e publicação de APK validados
-
-A versão `1.10.37` mantém o Termux como builder bootstrap e não move o Gradle para a VPS. Além da restauração de todos os executáveis do bundle, o pipeline agora aguarda a atualização do runtime antes de tentar o APK, trata ausência temporária de builder como pendência e recompõe as capacidades mínimas do perfil Turbo/Builder mesmo quando existe um snapshot antigo no arquivo de ambiente.
-
-Antes de persistir, recuperar ou publicar um artefato, o worker lê `packageName`, `versionName` e `versionCode` do `AndroidManifest.xml` contido no APK. Um arquivo antigo não pode mais ser anunciado como versão nova por metadados do job.
-
-## Patch 85.11: Android TTS nativo no APK
-
-A versão `1.10.28` do phone worker mantém o builder APK no worker/turbo, melhora rastreio de artifact/log e adiciona limpeza segura de artifacts antigos. A base ATTS do APK `0.5.54` mantêm a ponte ATTS rápida, adiciona catálogo de vozes Android para o painel do bot e registra métricas finas por etapa no caminho ATTS. O serviço persistente do APK mantém uma instância `TextToSpeech` aquecida e expõe somente em `127.0.0.1:8877` as rotas locais `GET /native-tts/status`, `POST /native-tts/synthesize` e `POST /native-tts/synthesize.raw`. O Termux/phone_worker usa a rota binária raw para evitar JSON/base64 gigante no caminho rápido, anuncia a engine `android_native` quando o APK estiver pronto e usa cache normal do worker depois da primeira síntese e retorna tempos de cache/Android/worker para diagnóstico de latência.
-
-O prefixo experimental `%texto` continua existindo, mas agora usa `android_native` por padrão via `TTS_PIPER_EXPERIMENT_ENGINE=android_native`. Piper não foi removido: ele fica como fallback legado se a variável for alterada para `piper` ou se uma chamada antiga ainda pedir essa engine. A ordem automática do TTS Agent passa a preferir `android_native`, depois `edge`, `gtts` e, por último, `piper` quando houver modelo local.
-
-Variáveis opcionais do worker: `PHONE_WORKER_ANDROID_TTS_ENABLED=true`, `PHONE_WORKER_ANDROID_TTS_URL=http://127.0.0.1:8877`, `PHONE_WORKER_ANDROID_TTS_STATUS_TIMEOUT_SECONDS=0.45`, `PHONE_WORKER_ANDROID_TTS_STATUS_CACHE_SECONDS=5` e `PHONE_WORKER_ANDROID_TTS_SYNTH_TIMEOUT_MS=4500`.
 
 ## Patch 85.9: TTS direto worker → Discord voice
 
@@ -528,7 +451,6 @@ A versão `1.10.15` passa a aceitar as tasks `voice_agent_register_session`, `vo
 
 O `voice_agent` agora mostra `shared_session_ready`, quantidade de sessões, guilds ativas e uma prévia da última sessão registrada. Enquanto `PHONE_WORKER_VOICE_AGENT_DIRECT_TTS_ENABLED=false`, isso serve só para estado/handoff e painel; a reprodução continua no caminho seguro atual.
 
-# Phone Worker Termux
 
 ## Patch 85.3: base do Worker Voice Agent
 
@@ -547,84 +469,30 @@ Textos longos passam a ser divididos em partes menores pela VPS. Isso permite co
 Variáveis principais da VPS: `TTS_WORKER_AGENT_ENABLED`, `TTS_WORKER_AGENT_HEALTH_INTERVAL_SECONDS`, `TTS_WORKER_AGENT_STALE_SECONDS`, `TTS_WORKER_AGENT_FAILURE_THRESHOLD`, `TTS_WORKER_AGENT_FAILURE_COOLDOWN_SECONDS`, `TTS_WORKER_AGENT_SYNTH_TIMEOUT_SECONDS`, `TTS_WORKER_AGENT_PREFERRED_ENGINE`, `TTS_LONG_TEXT_CHUNK_ENABLED`, `TTS_LONG_TEXT_CHUNK_MAX_CHARS` e `TTS_LONG_TEXT_CHUNK_MAX_PARTS`. No worker, use `PHONE_WORKER_TTS_AGENT_ENABLED`, `PHONE_WORKER_TTS_AGENT_ENGINE`, `PHONE_WORKER_TTS_AGENT_CONCURRENCY`, `PHONE_WORKER_TTS_AGENT_TIMEOUT_SECONDS` e `PHONE_WORKER_TTS_AGENT_MAX_TEXT_LENGTH`.
 
 
-## Patch 85.1: Piper Turbo Cache
+## Piper no Termux
 
-A versão `1.9.0` mantém a task direta `tts_synthesize_piper`, restrita ao perfil `turbo` com `tts-synth`, mas muda o prefixo experimental do bot para `%texto`. O Piper agora tem cache extra grande no worker turbo e cache separado/maior na VPS: a primeira síntese pode continuar lenta, mas repetições devem responder pelo caminho de cache.
-
-O benchmark `.teste` agora mede Piper em duas fases: cache miss/geração e cache hit. O resumo deve diferenciar “Piper funcional, mas lento ao gerar” de “Piper cacheado é rápido”.
-
-Piper/modelos continuam locais no celular: configure `PHONE_WORKER_PIPER_COMMAND`, `PHONE_WORKER_PIPER_MODEL` e, se necessário, `PHONE_WORKER_PIPER_CONFIG` no `~/.phone-worker.env`. Não coloque `.onnx`, `.json` de modelo, service account ou segredos no repositório. No perfil `turbo`, o `start-phone-worker.sh` pode instalar dependências faltantes de forma segura (`PHONE_WORKER_TURBO_DEPS_INSTALL=auto`) e baixar o modelo padrão se `PHONE_WORKER_PIPER_MODEL_AUTO_DOWNLOAD=true`. Para cache local grande, ajuste `PHONE_WORKER_PIPER_CACHE_MAX_MB`, `PHONE_WORKER_PIPER_CACHE_MAX_FILES`, `PHONE_WORKER_TTS_CACHE_MAX_MB` e `PHONE_WORKER_TTS_CACHE_MAX_FILES`. A VPS pode consultar esse cache TTS genérico do worker como segunda camada, sem depender dele para funcionar. A VPS também mantém um índice negativo curto de miss/erro para não consultar o celular repetidamente por chaves que acabaram de falhar; ajuste `TTS_TURBO_WORKER_CACHE_MISS_COOLDOWN_SECONDS`, `TTS_TURBO_WORKER_CACHE_ERROR_COOLDOWN_SECONDS` e `TTS_TURBO_WORKER_CACHE_INDEX_MAX_ENTRIES` no ambiente da VPS se precisar.
+O prefixo `%` seleciona o Piper no Termux. A voz Dii e seu cache são
+gerenciados pelo Worker. Veja [instalação e síntese](README-PIPER.md).
 
 ## Patch 84.7: benchmark TTS turbo
 
 A versão `1.8.9` adiciona a task direta `tts_synthesize_benchmark`, restrita ao perfil `turbo` com as capacidades `tts-synth` e `tts-benchmark`. Ela sintetiza áudio curto por `edge` ou `gtts` e devolve o MP3 para a VPS medir o tempo total real do worker, incluindo ida, síntese, retorno e validação. O worker não vira dependência do TTS: se estiver offline, lento ou sem dependência local, a VPS continua sintetizando sozinha e o relatório informa a falha curta.
 
-## Patch 84.6: resultados antigos, republicação e allowlist multi-worker
-
-A versão `1.8.8` fecha a limpeza de resultados pendentes antigos: quando a VPS responde que um job já não existe, o agent arquiva localmente o resultado e para de reenviar em loop. O registry também passa a aceitar `apk_publish_last` como tipo de job válido, permitindo republicar o último APK salvo em `~/core-worker-apk-builds/artifacts/` sem recompilar. Esse ajuste mantém o fluxo multi-worker: resultados ficam ligados ao worker/job quando possível, e resultados órfãos são registrados como descartados em vez de travarem heartbeat/poll.
-
-# Phone Worker
-
-## Patch 84.5: bootstrap direto e republicação sem rebuild
-
-A versão `1.8.7` reforça o fluxo multi-worker direto: a VPS pode recuperar um phone-worker direto confiável por host configurado quando o token antigo ainda está salvo no Termux, evitando o ciclo de `worker não encontrado` em heartbeat/poll/result/publish. O builder também passa a registrar metadados do APK persistente e expõe `apk_publish_last`, permitindo republicar o último APK gerado sem recompilar quando só a publicação falhou.
-
-## Patch 84.4: publicação do APK e multi-worker direto
-
-A versão `1.8.6` fecha o ciclo pós-build do APK: o APK gerado é copiado para `~/core-worker-apk-builds/artifacts/` antes de qualquer limpeza do workspace, o resultado separa build/artefato/publicação, e a VPS pode registrar automaticamente um phone-worker direto confiável quando ele usa o token local configurado. Isso evita o erro repetido `worker não encontrado` para heartbeat/poll/result/publish do builder direto e prepara o fluxo para vários workers com identidades estáveis.
-
-O build Android também evita tentar stripar `.so` com o `llvm-strip` x86_64 do NDK dentro do Termux, mantendo as bibliotecas nativas prebuilt empacotadas sem ruído.
-
 ## Patch 84.3: hotfix de atualização do agent e painel
 
-A versão `1.8.5` reforça o fluxo de atualização do phone-worker e evita que o painel/automação continuem usando um agent antigo depois de patches do APK. O painel da VPS agora mantém ações essenciais visíveis para o phone-worker direto, esconde o botão de acordar quando já existe worker online e deixa o build manual disponível mesmo quando ainda não há celular pareado pelo APK.
-
-## Patch 84.2: build APK com executor nativo prebuilt
-
-A versão `1.8.4` ajusta o builder Android para o Patch 84.2:
-
-- o executor nativo mínimo do APK é empacotado por `app/src/main/jniLibs/arm64-v8a/libcoreworker_executor.so`;
-- o phone worker não tenta mais tratar a existência de `src/main/cpp/CMakeLists.txt` como obrigação de CMake/NDK quando `externalNativeBuild` não está ativo;
-- falhas de Gradle passam a resumir melhor a causa principal no resultado do job;
-- o enfileiramento automático do mesmo APK/source recebe cooldown para evitar loop de builds repetidos.
-
-Isso evita o erro do CMake do Android SDK dentro do Termux/Android ARM64 (`Syntax error: ")" unexpected`) sem voltar a buildar APK na VPS Oracle.
-
-## v1.8.3 — hotfix build APK sem loop
-
-A versão `1.8.3` estabiliza o builder depois da entrada do NDK/CMake: agora o `apk_build_debug` usa lock local/cross-process para impedir dois Gradle ao mesmo tempo, grava o log persistente em `~/core-worker-apk-builds/logs/`, devolve `gradle_log_tail` no resultado do job e mantém metadados de versão/source mesmo quando o build falha. Isso evita retry automático cego e deixa o painel mostrar o erro real antes de tentar outro build.
-
-## v1.8.2 — build nativo APK/NDK
-
-A versão `1.8.2` adiciona diagnóstico explícito de NDK/CMake para o build do Core Worker quando o app passa a usar `externalNativeBuild`. O worker continua sendo o único ambiente que compila APK; a VPS apenas orquestra, publica e notifica.
-
-## v1.8.1 — assinatura compatível do APK
-
-A versão `1.8.1` alinha o agent ao Patch 57. O phone worker continua compilando o APK, mas agora recebe uma keystore compatível pelo payload autenticado do job e assina o APK no workspace temporário. Isso evita o erro do Android de conflito com pacote existente ao atualizar por cima.
-
-Regras de segurança:
-
-- a keystore não vem no ZIP público;
-- a keystore não vai para GitHub;
-- a keystore é apagada junto com o workspace temporário depois do build;
-- o phone worker não recebe a service account do Firebase;
-- se a keystore não vier no payload, o build falha em vez de gerar APK com assinatura incompatível.
-
-Worker opcional para usar o celular como ajudante da VPS em tarefas que não são críticas.
-
-Ele **não substitui a VPS**. Se o celular cair, a VPS continua funcionando e usa fallback local.
+A versão `1.8.5` reforça o fluxo de atualização do phone-worker e evita que o painel/automação continuem usando um agent antigo depois de aplicar um patch. O painel da VPS agora mantém ações essenciais visíveis para o phone-worker direto, esconde o botão de acordar quando já existe worker online e deixa o build manual disponível mesmo quando ainda não há celular pareado pelo APK.
 
 ## v1.7.8 — autostart ao abrir Termux e sshd auto-heal
 
 A versão `1.7.8` alinha o agent ao Patch 47. Além do Termux:Boot, o update/boot_repair agora instala um bloco gerenciado em `~/.bashrc` e `~/.profile` para disparar o watchdog silenciosamente quando o Termux é aberto. Isso corrige o caso em que o usuário abre o Termux e cai só na tela inicial sem `watch-phone-worker.sh`, `phone_worker.py` ou `sshd` rodando.
 
-O watchdog também tenta iniciar `sshd` automaticamente quando o binário existe e a porta configurada não está ouvindo. O heartbeat passa a reportar `shell_autostart` para o painel/APK diferenciar: VPN ok, Termux aberto, mas canal local parado.
+O watchdog também tenta iniciar `sshd` automaticamente quando o binário existe e a porta configurada não está ouvindo. O heartbeat passa a reportar `shell_autostart` para o painel diferenciar: VPN ok, Termux aberto, mas canal local parado.
 
 ## v1.7.7 — diagnóstico de wake e canal SSH/HTTP real
 
 A versão `1.7.7` alinha o agent ao Patch 46. O heartbeat agora informa melhor o canal de wake: watchdog local, `sshd`, porta configurada e resumo do SSH no Termux. A VPS passa a diferenciar `porta worker fechada`, `SSHD parado`, `sem rota`, `timeout`, `token errado` e `SSH/auth falhou`, em vez de mostrar apenas “SSH falhou”.
 
-O botão **Acordar phone-worker** usa o watchdog oficial quando consegue entrar por SSH e registra probes HTTP/SSH redigidos no painel. Se o Android matar Termux/SSHD, o painel deve explicar que o canal remoto está indisponível e que o watchdog/local/APK precisam manter o worker vivo.
+O botão **Acordar phone-worker** usa o watchdog oficial quando consegue entrar por SSH e registra probes HTTP/SSH redigidos no painel. Se o Android matar Termux/SSHD, o painel deve explicar que o canal remoto está indisponível e que o watchdog local precisa manter o worker vivo.
 
 ## v1.7.6 — comunicação confiável e auto-update garantido
 
@@ -632,32 +500,11 @@ A versão `1.7.6` alinha o agent ao Patch 45. O worker continua usando watchdog 
 
 O `worker_update` aplica os arquivos whitelisted em `~/phone-worker`, repara o boot para apontar ao watchdog, persiste resultados pendentes em disco e reinicia mesmo se a rota para a VPS cair antes da confirmação. Ao reconectar, o worker reenvia o resultado pendente e o painel consegue mostrar versão atual vs. versão esperada. Diretórios duplicados como `~/phone-worker-install` são reportados com caminho exato; se estiverem inativos, não bloqueiam o estado principal do worker.
 
-## v1.7.3 — pipeline automático, rede e boot mais confiáveis
-
-A versão `1.7.3` mantém o agent alinhado ao Patch 42: o worker informa estado de rede/rota até a VPS, detecta instalações duplicadas no Termux, usa boot oficial em `~/phone-worker` e envia metadados de build/notificação para a VPS validar APK, `latest.json` e entrega de atualização no app.
-
-Na VPS, o painel/loop de Core Workers usa `scripts/phone-worker-watch.sh` com confirmação real: código 0 do script não é tratado como “acordou”; o painel só mostra sucesso quando o worker volta a responder pelo registry/health.
-
-## v1.7.1 — resultados úteis e limpeza de jobs
-
-A versão `1.7.1` melhora os resultados enviados ao painel `workers`: `maintenance_plan` agora devolve resumo, bytes recuperáveis estimados e sugestões seguras; `boot_status` detalha script, permissão, conteúdo e Termux:Boot; a matriz de jobs continua alinhada aos perfis `builder`/`turbo`; e o agent mantém estado local do último job para reenviar resultado se a VPS oscilar, evitando jobs presos como `running`.
-
-O painel Discord deve editar uma única mensagem ephemeral por fluxo e usar **Ver último resultado** para mostrar dados completos, não apenas tipo/status.
-
-## v1.6.6 — auto-update por jobs da VPS
-
-A versão `1.6.6` foi preparada para o fluxo automático pós-update da VPS:
-
-- quando o updater detectar mudanças em `deploy/termux/phone-worker/`, ele agenda jobs `worker_update` para agents online compatíveis depois que o bot reiniciar e passar no healthcheck;
-- o worker valida os arquivos recebidos, confere SHA-256, aplica apenas alvos permitidos e reinicia de forma adiada/segura;
-- quando o updater detectar mudanças no APK, a VPS agenda um job `apk_build_debug` para workers com perfil/capability `apk-builder`;
-- builds de APK rodam em diretório temporário no celular builder e publicam o resultado na VPS, sem sujar o repositório principal.
-
 ## O que ele expõe
 
 - `GET /health` e `GET /status`: saúde do worker.
-- `GET /local/status`: status básico para o APK, aceitando apenas localhost.
-- `POST /local/profile`: atualiza o perfil/roles/capabilities deste próprio worker pelo APK, aceitando apenas localhost.
+- `GET /local/status`: status local do agent.
+- `POST /local/profile`: atualiza o perfil e as capacidades locais do agent.
 - `POST /task`: tarefas opcionais diretas usadas por partes antigas da VPS.
 - polling seguro no registry da VPS:
   - `POST /core-worker/jobs/poll` na VPS para buscar job pendente;
@@ -672,7 +519,7 @@ A versão `1.6.6` foi preparada para o fluxo automático pós-update da VPS:
   - `ffprobe_media` quando `ffprobe` estiver disponível junto do ffmpeg
   - `ffmpeg_convert` quando `ffmpeg` estiver instalado no Termux.
 
-As rotas remotas (`/health`, `/status` e `/task`) usam token. As rotas `/local/*` são exclusivas de localhost para integração com o APK e não retornam tokens. Para rotas remotas, use:
+As rotas remotas (`/health`, `/status` e `/task`) usam token. As rotas `/local/*` exigem localhost e, em modo SSH, o token do worker. Para rotas remotas, use:
 
 ```txt
 Authorization: Bearer <PHONE_WORKER_TOKEN>
@@ -684,32 +531,6 @@ ou:
 X-Phone-Worker-Token: <PHONE_WORKER_TOKEN>
 ```
 
-
-## Ponte local com o APK Core Worker
-
-O APK usa apenas rotas locais, sempre em `127.0.0.1`, para não transformar o app em painel avançado:
-
-```txt
-GET  http://127.0.0.1:8766/local/status
-POST http://127.0.0.1:8766/local/profile
-POST http://127.0.0.1:8766/local/pair
-POST http://127.0.0.1:8766/local/heartbeat
-```
-
-Essas rotas:
-
-- só aceitam chamadas vindas de localhost/`127.x.x.x`/`::1`;
-- não exigem o `PHONE_WORKER_TOKEN`, porque não devem sair do próprio celular;
-- não retornam tokens;
-- não executam shell livre;
-- não expõem fila completa nem controle pesado;
-- só mostram status básico e permitem trocar o perfil do próprio worker (`leve`, `midia`, `completo`, `bedrock`).
-
-Quando o perfil é atualizado, o worker salva `CORE_WORKER_PROFILE`, `CORE_WORKER_ROLES` e `CORE_WORKER_CAPABILITIES` no `~/.phone-worker.env` e tenta mandar um heartbeat para a VPS se o registry já estiver configurado.
-
-Desde a versão `1.6.0`, o APK também pode pedir pareamento local por `POST /local/pair`. Essa rota recebe `vps_url`, `code`, `name` e `profile`, chama o pareamento real da VPS a partir do próprio Termux worker e salva `CORE_WORKER_ID`/`CORE_WORKER_TOKEN` apenas no `~/.phone-worker.env`. O token não volta para o APK. Assim o APK não cria um registro `apk-*` duplicado no registry.
-
-`POST /local/heartbeat` apenas pede para o Termux worker enviar um heartbeat imediato para a VPS. O APK não envia heartbeat próprio.
 
 ## Instalação no Termux
 
@@ -758,7 +579,7 @@ PHONE_WORKER_LOG_SUMMARY_MAX_INPUT_MB=8
 PHONE_WORKER_LOG_SUMMARY_MAX_RECENT=12
 PHONE_WORKER_LOG_SUMMARY_MAX_TOP=12
 ```
-## Uso fora do `/vps`
+## Conversão de áudio para TTS
 
 Além dos diagnósticos, a VPS pode usar o phone-worker para preparar áudio curto de TTS e alimentar o fluxo direto do Music Agent/FFmpeg. Lavalink/NodeLink não fazem mais parte do worker. Isso é opcional e tem fallback local automático.
 
@@ -771,16 +592,6 @@ MUSIC_TTS_PHONE_WORKER_CONVERT_MAX_MB=8
 Se o celular estiver offline, lento ou falhar no `ffmpeg`, a VPS converte localmente e o TTS continua funcionando.
 
 
-## Tarefas extras v5
-
-O worker também pode ajudar fora do `/vps` em tarefas auxiliares da VPS:
-
-- `zip_validate`: valida ZIPs de update antes de aplicar, detectando caminhos inseguros, symlinks, arquivos grandes, services/scripts e resumo por extensão.
-- `maintenance_plan`: analisa uma lista de arquivos enviada pela VPS e devolve candidatos de limpeza/maiores arquivos sem apagar nada sozinho.
-- `log_summary`: resume logs grandes para auto-update, rollback futuro e diagnósticos internos.
-
-Essas tarefas são sempre opcionais. Se o celular estiver offline, a VPS continua usando o caminho local normal.
-
 ## Pareamento no Core Worker registry
 
 Depois do painel `workers`, o phone-worker pode entrar no registry multi-worker da VPS e deixar de aparecer apenas como worker direto/legacy.
@@ -788,18 +599,18 @@ Depois do painel `workers`, o phone-worker pode entrar no registry multi-worker 
 Fluxo recomendado:
 
 1. No Discord, use `workers` na guild privada.
-2. Clique em **Parear worker** para gerar um código temporário.
+2. No guia do painel, siga a configuração SSH. Gere um código temporário caso precise fazer o pareamento manual.
 3. No Termux atualizado, rode:
 
 ```bash
-~/phone-worker/pair-phone-worker.sh CORE-XXXX http://IP_TAILSCALE_DA_VPS:10000
+~/phone-worker/pair-phone-worker.sh CORE-XXXX http://127.0.0.1:19000
 ```
 
 Também é possível fazer direto pelo Python:
 
 ```bash
 cd ~/phone-worker
-python phone_worker.py --pair CORE-XXXX --vps-url http://IP_TAILSCALE_DA_VPS:10000
+python phone_worker.py --pair CORE-XXXX --vps-url http://127.0.0.1:19000
 ```
 
 O script chama `POST /core-worker/pair`, salva `CORE_WORKER_ID`, `CORE_WORKER_TOKEN`, `CORE_WORKER_VPS_URL`, ativa heartbeat/jobs em `~/.phone-worker.env` e nunca imprime o token. Depois do pareamento, inicie o watchdog oficial:
@@ -816,8 +627,9 @@ python phone_worker.py --heartbeat-once
 python phone_worker.py --jobs-once
 ```
 
-O heartbeat envia status, bateria real via Termux:API quando disponível, ping TCP até a VPS, rede, ffmpeg/ffprobe, disco, saúde básica e um resumo do Tailscale quando a CLI existir. Com jobs habilitados, o worker consulta a VPS por polling e executa somente jobs whitelisted (`ping`, `status`, `diagnostic_basic`, `worker_self_check`, `worker_logs`, `network_probe`, `tailscale_status`, `service_status`, `service_start`, `service_stop`, `service_restart`, `ffmpeg_check`, `ffprobe_check`, `worker_update`, `boot_status`, `boot_repair`, `zip_validate`, `zip_audit`, `log_summary`, `log_digest`, `text_stats`, `maintenance_plan`, `vps_assist_probe`, `hash_batch`, `endpoint_probe`, `media_probe`, `audio_convert`, `apk_build_debug`). Não existe execução de shell livre pelo registry. O token fica só no `~/.phone-worker.env`; o registry da VPS guarda apenas hash.
-
+O heartbeat envia saúde, bateria, rede e status dos serviços. O registry
+distribui tarefas de áudio, diagnóstico, manutenção do agent e reparo do boot.
+O token local fica no `~/.phone-worker.env`. A VPS guarda apenas seu hash.
 
 ## Supervisor local e anti-duplicação
 
@@ -887,6 +699,11 @@ Ações no painel privado `workers`:
 
 ## Auto-update seguro do phone-worker
 
+A VPS publica a release sempre que o updater altera os arquivos do Worker.
+`CORE_WORKER_TERMUX_AUTOMATION_ENABLED` pode controlar essa automação e o
+reparo de boot. Instalações existentes ainda aceitam
+`CORE_WORKER_TERMUX_BOOTSTRAP_BUILDER_ENABLED` como nome de configuração antigo.
+
 O painel privado `workers` agora tem **Atualizar worker**. Esse botão executa `scripts/sync-phone-worker.sh` na VPS para copiar a versão atual desta pasta para o Termux via SSH e reiniciar o worker. Ele não copia `~/.phone-worker.env` e não envia tokens para o GitHub.
 
 Workers pareados no registry que já declaram suporte a `worker_update` também podem receber o job **Atualizar agent**. Esse job só grava arquivos whitelisted:
@@ -910,130 +727,19 @@ CORE_WORKER_JSON_RESPONSE_MAX_BYTES=4194304
 ```
 
 
-## Atualização do APK Core Worker
-
-A atualização do APK ficou simples e centrada no app:
-
-```text
-VPS publica /core-worker/app/latest.json
-APK consulta a VPS quando abre ou quando o usuário pede verificação
-APK mostra notificação local se existir versão nova
-APK mostra o botão Atualizar no topo apenas quando houver update
-usuário toca em Atualizar
-APK baixa, valida SHA-256 quando informado e abre o instalador do Android
-```
-
-O phone-worker não baixa nem instala o APK pelo painel `workers`. O painel continua focado em controlar/monitorar workers; o app cuida da própria atualização. No Android comum, a instalação ainda precisa da confirmação do usuário.
-
 ## Onboarding rápido de novo celular
 
-Este fluxo é temporário enquanto o APK **Core Worker** não existe. No APK, o pareamento, token, start do agent, heartbeat, boot automático e seleção de perfil serão feitos automaticamente por botão/QR.
-
-Para adicionar um segundo celular hoje:
-
-1. Conecte o celular no Tailscale.
-2. Copie/instale esta pasta como `~/phone-worker`.
-3. No painel privado `workers`, use **Parear novo worker**.
-4. O painel já gera um comando pronto com código temporário e URL real da VPS. Copie esse comando no Termux do novo celular.
-
-Exemplo do comando gerado:
+Use o [guia SSH](../../oci/SSH-PHONE.md) para preparar um segundo telefone.
+O pareamento manual usa um código temporário do painel `workers`. Execute no
+Termux depois de ativar a conexão SSH.
 
 ```bash
-cd ~/phone-worker && bash ./bootstrap-phone-worker.sh CORE-XXXX http://100.x.x.x:10000 "Core Worker 2" midia
+bash ~/phone-worker/bootstrap-phone-worker.sh CORE-XXXX http://127.0.0.1:19000 "Core Worker 2" turbo
 ```
 
-O bootstrap instala/repara dependências básicas, pareia, salva `~/.phone-worker.env`, inicia o worker e tenta um heartbeat. Se o worker já estiver instalado, o painel também mostra o comando curto com `pair-phone-worker.sh`.
-
-Perfis aceitos pelo `pair-phone-worker.sh` e pelo bootstrap:
-
-- `leve`: `phone-worker, diagnostics, log-summary`
-- `midia`: `phone-worker, diagnostics, log-summary, zip-validate, ffmpeg, ffprobe, tts-convert`
-- `completo`: `phone-worker, diagnostics, log-summary, maintenance-plan, zip-validate, ffmpeg, ffprobe, tts-convert`
-- `builder`: `phone-worker, diagnostics, log-summary, maintenance-plan, apk-builder, zip-validate, vps-assist, cache-worker`
-- `turbo`: mídia + manutenção + APK builder + assistência máxima para acelerar a VPS
-- `bedrock`: reservado para o futuro worker Bedrock (`bedrock`, `bedrock-logs`, `bedrock-backup`), não assume Java.
-
-Também é possível passar uma lista customizada no lugar do perfil:
-
-```bash
-~/phone-worker/pair-phone-worker.sh CORE-XXXX http://100.x.x.x:10000 "Worker Logs" "phone-worker,diagnostics,log-summary"
-```
+O bootstrap grava a credencial em `~/.phone-worker.env`, inicia o agent e envia
+o heartbeat. Os perfis disponíveis são `leve`, `midia`, `completo` e `turbo`.
+O perfil `turbo` habilita a rota de áudio com Music Agent e TTS. Instalações com
+o perfil antigo `builder` carregam as capacidades de `completo`.
 
 Com 2 ou mais workers online, o painel `workers` libera **Melhor worker disponível** e **Teste failover**. Jobs sem alvo fixo são entregues para qualquer worker compatível; se um job em execução perder lease, ele volta para a fila e outro worker compatível pode assumir.
-
-
-## Builder de APK em worker
-
-O worker pode ser marcado como `builder`/`apk-builder` para compilar o APK Core Worker fora da VPS. Isso é pensado para aliviar a VPS Oracle de 1 GB RAM.
-
-Fluxo:
-
-```text
-painel workers -> job apk_build_debug
-VPS cria source-core-worker-app.zip leve
-worker builder baixa o source zip
-worker roda gradle assembleDebug
-worker envia o APK + sha256 para /core-worker/app/publish
-VPS publica latest.json
-APK mostra Atualizar no topo quando abrir/verificar
-```
-
-Segurança:
-
-- não existe shell livre;
-- só job whitelisted `apk_build_debug`;
-- só worker com role/capability `apk-builder` recebe esse job;
-- o endpoint de publicação exige token do worker;
-- a VPS só aceita publicação de worker autenticado e com `apk-builder`.
-
-Requisitos no celular builder:
-
-- Java/Gradle/Android SDK command-line tools instalados no Termux ou ambiente compatível;
-- espaço livre suficiente;
-- perfil `builder` aplicado no APK ou funções `apk-builder` adicionadas pelo painel.
-
-Variáveis úteis:
-
-```env
-PHONE_WORKER_APK_BUILD_ENABLED=true
-PHONE_WORKER_APK_BUILD_TIMEOUT_SECONDS=3600
-PHONE_WORKER_APK_BUILD_DIR=/data/data/com.termux/files/home/core-worker-apk-builds
-```
-
-
-## Builder de APK
-
-Na versão `1.8.0`, o worker pode continuar usando o perfil `builder`/`apk-builder` para compilar o Core Worker fora da VPS. A VPS envia o `google-services.json` local apenas no payload autenticado do job; ele é gravado no workspace temporário de build e não vai para GitHub nem para o ZIP público. O worker compila e envia o APK debug já assinado pelo Gradle para a VPS, que só valida e publica. A service account do Firebase fica somente na VPS e nunca deve ir para o Termux.
-
-O builder em Termux tende a funcionar melhor com Android SDK 34 e `aapt2` do próprio Termux. Se o build falhar com `aapt2` ou `android.jar`, prepare o ambiente com SDK 34 e mantenha `android.aapt2FromMavenOverride` apontando para `/data/data/com.termux/files/usr/bin/aapt2`.
-
-## Worker Assist / aceleração da VPS
-
-A partir do phone-worker 1.6.7/1.7.x, o celular pode ajudar a VPS de forma oportunista, sem virar dependência obrigatória do bot.
-
-Novas capacidades seguras:
-
-- `vps-assist`: permite que a VPS envie tarefas auxiliares quando o worker estiver online.
-- `hash-worker`: cálculo de hashes em lote.
-- `endpoint-probe`: teste de endpoints da VPS visto do celular.
-- `media-probe`: análise de mídia com `ffprobe` quando disponível.
-- `audio-convert`: conversão curta com `ffmpeg` quando disponível.
-- `cache-worker`: preparação/validação de pacotes e caches.
-
-Novos jobs permitidos:
-
-- `vps_assist_probe`
-- `hash_batch`
-- `endpoint_probe`
-- `media_probe`
-- `audio_convert`
-- `log_digest`
-- `zip_audit`
-- `maintenance_plan`
-- `apk_build_debug` quando o worker tem `apk-builder`
-
-A VPS continua sendo o cérebro. Se nenhum worker estiver online, a VPS deve usar fallback local. Não existe shell livre nem execução arbitrária; apenas jobs whitelist.
-
-Perfil novo opcional:
-
-- `turbo`: modo forte para celular confiável, combinando mídia, builder e auxílio à VPS.

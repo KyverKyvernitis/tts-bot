@@ -53,13 +53,13 @@ case "${PROFILE_OR_ROLES,,}" in
     ROLES="phone-worker,diagnostics,log-summary"
     ;;
   midia|media)
-    ROLES="phone-worker,diagnostics,log-summary,zip-validate,ffmpeg,ffprobe,tts-convert"
+    ROLES="phone-worker,diagnostics,log-summary,ffmpeg,ffprobe,tts-convert"
     ;;
-  completo|full)
-    ROLES="phone-worker,diagnostics,log-summary,maintenance-plan,zip-validate,ffmpeg,ffprobe,tts-convert"
+  completo|full|builder)
+    ROLES="phone-worker,diagnostics,log-summary,ffmpeg,ffprobe,tts-convert"
     ;;
   bedrock)
-    ROLES="phone-worker,diagnostics,log-summary,bedrock,bedrock-logs,bedrock-backup"
+    ROLES="phone-worker,diagnostics,log-summary,ffmpeg,ffprobe,tts-convert"
     ;;
   *)
     ROLES="$PROFILE_OR_ROLES"

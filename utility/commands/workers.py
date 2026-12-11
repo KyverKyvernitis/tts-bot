@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import asyncio
-import base64
 import hashlib
 import contextlib
 import copy
@@ -15,7 +14,6 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
-import zipfile
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -23,7 +21,6 @@ from typing import Any
 import discord
 from discord.ext import commands
 
-from utility.apk_identity import assert_expected_apk_identity, inspect_apk_identity
 from utility.commands.workers_registry import get_core_workers_registry
 from utility.interaction_safety import (
     safe_defer_interaction,
@@ -33,7 +30,6 @@ from utility.interaction_safety import (
 
 logger = logging.getLogger(__name__)
 
-CORE_WORKER_APK_REPLACES_TERMUX = False  # Retired Android app: Termux is the sole runtime
 
 WORKERS_COMMAND_GUILD_ID = 927002914449424404
 WORKERS_COMMAND_GUILD = discord.Object(id=WORKERS_COMMAND_GUILD_ID)
@@ -42,40 +38,23 @@ WORKERS_DEFAULT_ROLES = (
     "vps",
     "diagnostics",
     "log-summary",
-    "maintenance-plan",
-    "zip-validate",
     "ffmpeg",
     "ffprobe",
     "tts-convert",
 )
 CORE_WORKER_AUTO_WAKE_DEFAULT_INTERVAL_SECONDS = 180.0
-CORE_WORKER_AUTO_WAKE_APK_ONLINE_MAX_AGE_SECONDS = 300
-CORE_WORKER_AUTO_WAKE_APK_MIN_VERSION_CODE = 74
-CORE_WORKER_AUTO_WAKE_APK_SKIP_LOG_INTERVAL_SECONDS = 900.0
 CORE_WORKER_IMPORTANT_WAKE_ROLES = {
     "diagnostics",
     "log-summary",
-    "maintenance-plan",
-    "zip-validate",
     "ffmpeg",
     "ffprobe",
     "tts-convert",
-    "vps-assist",
-    "cache-worker",
     "service-control",
     "boot-repair",
-    "bedrock",
 }
 CORE_WORKER_IMPORTANT_WAKE_TASKS = {
     "worker_self_check",
     "worker_logs",
-    "log_digest",
-    "zip_audit",
-    "zip_validate",
-    "maintenance_plan",
-    
-    "vps_assist_probe",
-    "endpoint_probe",
     "service_status",
     "service_start",
     "service_stop",
@@ -86,29 +65,18 @@ CORE_WORKER_IMPORTANT_WAKE_TASKS = {
 
 WORKER_ROLE_PROFILES: dict[str, tuple[str, ...]] = {
     "leve": ("phone-worker", "diagnostics", "log-summary"),
-    "midia": ("phone-worker", "diagnostics", "log-summary", "zip-validate", "ffmpeg", "ffprobe", "tts-convert"),
-    "completo": ("phone-worker", "diagnostics", "log-summary", "maintenance-plan", "zip-validate", "ffmpeg", "ffprobe", "tts-convert"),
-    "builder": ("phone-worker", "diagnostics", "log-summary", "maintenance-plan", "zip-validate", "vps-assist", "cache-worker"),
-    "turbo": ("phone-worker", "diagnostics", "log-summary", "maintenance-plan", "zip-validate", "ffmpeg", "ffprobe", "tts-convert", "vps-assist", "cache-worker"),
-    "bedrock": ("phone-worker", "diagnostics", "log-summary", "bedrock", "bedrock-logs", "bedrock-backup"),
+    "midia": ("phone-worker", "diagnostics", "log-summary", "ffmpeg", "ffprobe", "tts-convert"),
+    "completo": ("phone-worker", "diagnostics", "log-summary", "ffmpeg", "ffprobe", "tts-convert"),
+    "turbo": ("phone-worker", "diagnostics", "log-summary", "ffmpeg", "ffprobe", "tts-convert"),
 }
 
 WORKER_ROLE_LABELS: dict[str, str] = {
     "phone-worker": "Phone Worker Termux",
     "diagnostics": "Diagnósticos",
     "log-summary": "Resumo de logs",
-    "maintenance-plan": "Plano de manutenção",
-    "zip-validate": "Validar ZIP",
     "ffmpeg": "FFmpeg",
     "ffprobe": "FFprobe",
     "tts-convert": "Converter/cache TTS",
-    "bedrock": "Minecraft Bedrock",
-    "bedrock-logs": "Logs Bedrock",
-    "bedrock-backup": "Backup Bedrock",
-        "vps-assist": "Ajudar VPS",
-    "cache-worker": "Cache auxiliar",
-    "hash-worker": "Hashes",
-    "endpoint-probe": "Teste de endpoint",
     "media-probe": "Análise de mídia",
     "audio-convert": "Converter áudio",
     "worker-logs": "Logs do worker",
@@ -121,24 +89,18 @@ WORKER_ROLE_LABELS: dict[str, str] = {
 WORKER_ROLE_PROFILE_DESCRIPTIONS: dict[str, str] = {
     "leve": "economia, diagnósticos e logs",
     "midia": "perfil normal recomendado",
-    "completo": "tarefas extras e manutenção segura",
-    "builder": "Phone Worker Termux",
-    "turbo": "máximo desempenho para acelerar a VPS",
-    "bedrock": "Minecraft Bedrock futuro",
+    "completo": "monitoramento e reparo de boot",
+    "turbo": "música e síntese de áudio no celular",
 }
 
 WORKER_EDITABLE_FEATURES: tuple[dict[str, Any], ...] = (
     {"value": "diagnostics", "label": "Diagnóstico", "description": "Saúde e checks básicos", "emoji": "🩺", "roles": ("diagnostics",), "capabilities": ("diagnostics",), "tasks": ("diagnostic_basic", "worker_self_check")},
-    {"value": "log-summary", "label": "Logs", "description": "Resumo e leitura de logs", "emoji": "🧾", "roles": ("log-summary",), "capabilities": ("log-summary", "worker-logs"), "tasks": ("log_summary", "log_digest", "worker_logs", "text_stats")},
-    {"value": "maintenance-plan", "label": "Manutenção", "description": "Plano seguro de limpeza/cache", "emoji": "🧹", "roles": ("maintenance-plan",), "capabilities": ("maintenance-plan", "cache-worker"), "tasks": ("maintenance_plan",)},
-    {"value": "zip-validate", "label": "ZIP / patch", "description": "Validar e auditar ZIP", "emoji": "🧪", "roles": ("zip-validate",), "capabilities": ("zip-validate",), "tasks": ("zip_validate", "zip_audit")},
-    {"value": "vps-assist", "label": "Ajudar VPS", "description": "Offload seguro quando disponível", "emoji": "🧠", "roles": ("vps-assist",), "capabilities": ("vps-assist", "hash-worker", "endpoint-probe"), "tasks": ("vps_assist_probe", "hash_batch", "endpoint_probe")},
+    {"value": "log-summary", "label": "Logs", "description": "Resumo e leitura de logs", "emoji": "🧾", "roles": ("log-summary",), "capabilities": ("log-summary", "worker-logs"), "tasks": ("log_summary", "worker_logs", "text_stats")},
     {"value": "ffmpeg", "label": "FFmpeg", "description": "Conversão de áudio curta", "emoji": "🎚️", "roles": ("ffmpeg",), "capabilities": ("ffmpeg", "audio-convert"), "tasks": ("ffmpeg_check", "audio_convert")},
     {"value": "ffprobe", "label": "FFprobe", "description": "Analisar mídia", "emoji": "🔎", "roles": ("ffprobe",), "capabilities": ("ffprobe", "media-probe"), "tasks": ("ffprobe_check", "media_probe")},
     {"value": "tts-convert", "label": "TTS/cache", "description": "Preparar áudio para TTS", "emoji": "🔊", "roles": ("tts-convert",), "capabilities": ("tts-convert", "audio-convert"), "tasks": ("audio_convert",)},
-    {"value": "network-probe", "label": "Rede", "description": "Teste de rede/endpoint", "emoji": "📡", "roles": (), "capabilities": ("network-probe", "endpoint-probe"), "tasks": ("network_probe", "endpoint_probe")},
+    {"value": "network-probe", "label": "Rede", "description": "Teste de rede", "emoji": "📡", "roles": (), "capabilities": ("network-probe",), "tasks": ("network_probe",)},
     {"value": "tailscale-status", "label": "Tailscale", "description": "Status da rede privada", "emoji": "🌐", "roles": (), "capabilities": ("tailscale-status",), "tasks": ("tailscale_status",)},
-    {"value": "bedrock", "label": "Bedrock", "description": "Minecraft Bedrock futuro", "emoji": "🧱", "roles": ("bedrock", "bedrock-logs", "bedrock-backup"), "capabilities": ("bedrock", "bedrock-logs", "bedrock-backup"), "tasks": ()},
 )
 
 _FEATURE_BY_VALUE: dict[str, dict[str, Any]] = {str(item["value"]): item for item in WORKER_EDITABLE_FEATURES}
@@ -150,22 +112,11 @@ WORKER_ACTION_SPECS: tuple[dict[str, Any], ...] = (
     {"label": "Diagnóstico da conexão", "value": "ssh_connection_diagnostic", "job_type": "ssh_connection_diagnostic", "payload": {}, "summary": "diagnóstico seguro da conexão SSH", "description": "Canais, rede e recuperação", "emoji": "🔎", "requires_declared": True, "ssh_only": True, "category": "quick"},
     {"label": "Saúde", "value": "worker_self_check", "job_type": "worker_self_check", "payload": {}, "summary": "saúde completa pelo painel workers", "description": "Bateria, rede e sistema", "emoji": "🩺", "category": "quick"},
     {"label": "Atualizar agent", "value": "worker_update_quick", "job_type": "worker_update", "payload": {}, "summary": "atualizar arquivos do phone-worker", "description": "Corrige agent antigo", "emoji": "⬆️", "category": "quick"},
-    {"label": "Buildar APK", "value": "apk_build_debug_quick", "job_type": "apk_build_debug", "payload": {"source_zip_url": "auto", "publish": True}, "summary": "compilar APK Core Worker em worker builder", "description": "Retry manual do APK", "emoji": "🏗️", "category": "quick"},
-    {"label": "Republicar APK", "value": "apk_publish_last_quick", "job_type": "apk_publish_last", "payload": {}, "summary": "republicar último APK Core Worker", "description": "Sem rebuild", "emoji": "📤", "category": "quick"},
     {"label": "Atualizar agent", "value": "worker_update", "job_type": "worker_update", "payload": {}, "summary": "atualizar arquivos do phone-worker", "description": "Atualiza e reinicia", "emoji": "⬆️", "requires_declared": True, "category": "maintenance"},
     {"label": "Reparar scripts", "value": "worker_repair_scripts", "job_type": "worker_update", "payload": {"scripts_only": True}, "summary": "reinstalar scripts auxiliares do worker", "description": "Reinstala scripts", "emoji": "🛠️", "requires_declared": True, "category": "maintenance"},
-    {"label": "Buildar APK", "value": "apk_build_debug", "job_type": "apk_build_debug", "payload": {"source_zip_url": "auto", "publish": True}, "summary": "compilar APK Core Worker em worker builder", "description": "APK fora da VPS", "emoji": "🏗️", "requires_declared": True, "category": "maintenance"},
-    {"label": "Republicar APK", "value": "apk_publish_last", "job_type": "apk_publish_last", "payload": {}, "summary": "republicar último APK gerado", "description": "Só publicação", "emoji": "📤", "requires_declared": True, "category": "maintenance"},
-    {"label": "Teste auxiliar", "value": "vps_assist_probe", "job_type": "vps_assist_probe", "payload": {}, "summary": "medir se este worker pode ajudar a VPS", "description": "Pronto para ajudar", "emoji": "🧠", "requires_declared": True, "category": "assist"},
-    {"label": "Resumir logs VPS", "value": "vps_log_digest", "job_type": "log_digest", "payload": {"source": "vps_logs_auto"}, "summary": "resumir logs recentes da VPS em worker", "description": "Logs fora da VPS", "emoji": "🧾", "requires_declared": True, "category": "assist"},
-    {"label": "Auditar patch ZIP", "value": "vps_zip_audit", "job_type": "zip_audit", "payload": {"source": "latest_update_zip"}, "summary": "auditar ZIP recente usando worker", "description": "Valida ZIP", "emoji": "🧪", "requires_declared": True, "category": "assist"},
-    {"label": "Plano de limpeza", "value": "vps_maintenance_plan", "job_type": "maintenance_plan", "payload": {"source": "vps_scan_auto"}, "summary": "planejar limpeza/caches com worker", "description": "Sugestão segura", "emoji": "🧹", "requires_declared": True, "category": "assist"},
-    {"label": "Testar VPS pelo celular", "value": "endpoint_probe", "job_type": "endpoint_probe", "payload": {"targets": ["auto"]}, "summary": "testar endpoints da VPS a partir do worker", "description": "Ping HTTP real", "emoji": "📡", "requires_declared": True, "category": "assist"},
     {"label": "Reparar boot automático", "value": "boot_repair", "job_type": "boot_repair", "payload": {}, "summary": "reparar inicialização automática no Termux:Boot", "description": "Auto-start pós-reboot", "emoji": "🚀", "requires_declared": True, "category": "maintenance"},
-    {"label": "Status boot", "value": "boot_status", "job_type": "boot_status", "payload": {}, "summary": "verificar inicialização automática", "description": "BootReceiver do APK", "emoji": "🔎", "requires_declared": True, "category": "monitor"},
-    {"label": "Logs", "value": "worker_logs", "job_type": "worker_logs", "payload": {"lines": 140}, "summary": "logs recentes do Core Worker APK", "description": "Mostra logs recentes", "emoji": "📜", "category": "quick"},
+    {"label": "Logs", "value": "worker_logs", "job_type": "worker_logs", "payload": {"lines": 140}, "summary": "logs recentes do Phone Worker", "description": "Mostra logs recentes", "emoji": "📜", "category": "quick"},
     {"label": "Tailscale", "value": "tailscale_status", "job_type": "tailscale_status", "payload": {}, "summary": "status Tailscale e alcance da VPS", "description": "Rede privada/VPS", "emoji": "🌐", "category": "monitor"},
-    {"label": "Status serviços", "value": "service_status", "job_type": "service_status", "payload": {"service": "core-worker-apk"}, "summary": "status do serviço do APK", "description": "Serviços permitidos", "emoji": "🧰", "category": "monitor"},
     {"label": "Iniciar watchdog", "value": "service_start_watch", "job_type": "service_start", "payload": {"service": "phone-worker-watch"}, "summary": "iniciar watchdog do phone-worker", "description": "Inicia watchdog", "emoji": "▶️", "category": "maintenance"},
     {"label": "Parar watchdog", "value": "service_stop_watch", "job_type": "service_stop", "payload": {"service": "phone-worker-watch"}, "summary": "parar watchdog do phone-worker", "description": "Para watchdog", "emoji": "⏹️", "category": "maintenance"},
     {"label": "Reiniciar worker", "value": "service_restart_worker", "job_type": "service_restart", "payload": {"service": "phone-worker"}, "summary": "reiniciar phone-worker no celular", "description": "Reinicia agent", "emoji": "🔁", "category": "maintenance"},
@@ -177,22 +128,10 @@ WORKER_ACTION_CATEGORIES: tuple[dict[str, str], ...] = (
     {"label": "Ações rápidas", "value": "quick", "description": "Teste, saúde, logs", "emoji": "⚡"},
     {"label": "Monitoramento", "value": "monitor", "description": "Rede, Tailscale, serviços", "emoji": "📊"},
     {"label": "Manutenção", "value": "maintenance", "description": "Reparar, reiniciar e boot", "emoji": "🛠️"},
-    {"label": "Ajudar VPS", "value": "assist", "description": "Tarefas auxiliares seguras", "emoji": "🧠"},
     {"label": "Organizar", "value": "organize", "description": "Nome, funções, pausar/remover", "emoji": "🧩"},
     {"label": "Adicionar celular", "value": "add", "description": "Pareamento e guia simples", "emoji": "📲"},
 )
 
-
-# A interface principal dos workers fica propositalmente enxuta.
-# Ações internas/diagnósticas continuam existindo no backend, mas não aparecem
-# no select normal para não lotar o painel com tarefas que raramente são usadas.
-# Hide retired app commands from the Discord worker panel.
-WORKER_EDITABLE_FEATURES = tuple(feature for feature in WORKER_EDITABLE_FEATURES
-    if "apk" not in str(feature.get("value") or "").lower() and feature.get("value") != "retired-builder")
-WORKER_ACTION_SPECS = tuple(spec for spec in WORKER_ACTION_SPECS
-    if "apk" not in str(spec.get("value") or "").lower()
-    and "apk" not in str(spec.get("job_type") or "").lower()
-    and "core-worker-apk" not in str((spec.get("payload") or {}).get("service") or "").lower())
 
 WORKER_PANEL_ACTION_ORDER: tuple[str, ...] = (
     "_connection_details",
@@ -201,7 +140,6 @@ WORKER_PANEL_ACTION_ORDER: tuple[str, ...] = (
     "ssh_connection_diagnostic",
     "worker_self_check",
     "worker_logs",
-    "endpoint_probe",
     "_show_last_result",
     "_rename_worker",
     "_pause_worker",
@@ -314,17 +252,6 @@ def _expected_phone_worker_version() -> str:
     return match.group(1) if match else ""
 
 
-def _expected_apk_version() -> tuple[str, int]:
-    path = _repo_root() / "android" / "core-worker-app" / "app" / "build.gradle"
-    try:
-        text = path.read_text(encoding="utf-8", errors="ignore")
-    except Exception:
-        return "", 0
-    name = re.search(r'versionName\s+["\']([^"\']+)["\']', text)
-    code = re.search(r"versionCode\s+(\d+)", text)
-    return (name.group(1) if name else "", int(code.group(1)) if code else 0)
-
-
 def _version_tuple(value: object) -> tuple[int, ...]:
     parts = re.findall(r"\d+", str(value or ""))
     return tuple(int(part) for part in parts[:4]) if parts else (0,)
@@ -404,11 +331,11 @@ def _normalize_worker_profile(value: object, *, default: str = "midia") -> str:
         "completo": "completo",
         "complete": "completo",
         "full": "completo",
-                "turbo": "turbo",
+        "builder": "completo",
+        "turbo": "turbo",
         "max": "turbo",
         "rapido": "turbo",
         "rápido": "turbo",
-        "bedrock": "bedrock",
     }
     clean = aliases.get(clean, clean)
     if clean not in WORKER_ROLE_PROFILES:
@@ -438,7 +365,6 @@ def _worker_profile_label(worker: dict[str, Any] | None) -> str:
         "midia": "Normal",
         "completo": "Completo",
         "turbo": "Turbo",
-        "bedrock": "Bedrock",
     }
     return labels.get(profile, "Normal")
 
@@ -451,790 +377,15 @@ def _worker_runtime_label(worker: dict[str, Any] | None) -> str:
     runtime = status.get("runtime") if isinstance(status.get("runtime"), dict) else worker.get("runtime") if isinstance(worker.get("runtime"), dict) else {}
     raw = str(worker.get("runtime_mode") or status.get("runtime_mode") or runtime.get("mode") or "").strip().lower()
     source = str(worker.get("source") or "").strip().lower()
-    internal = str(runtime.get("internal_runtime") or status.get("internal_runtime_state") or worker.get("internal_runtime_state") or "").strip().lower()
     if not raw and "termux" in source:
         raw = "termux"
     if raw in {"termux", "termux-phone-worker"}:
-        if internal and internal not in {"", "none", "unknown"}:
-            return "Termux atual · interno em preparação"
         return "Termux atual"
     if raw in {"internal", "core-runtime", "internal-runtime"}:
         return "Runtime interno"
     if raw in {"internal_preview", "preview"}:
         return "Runtime interno preview"
     return raw or "desconhecido"
-
-def _core_worker_app_runtime_record(worker_id: str) -> dict[str, Any] | None:
-    worker_id = str(worker_id or "").strip()
-    if not worker_id:
-        return None
-
-    # Preferir o snapshot compacto criado pelo webserver. Ele evita carregar o
-    # heartbeat grande em caminhos frequentes do painel/auto-wake.
-    snapshot_path = _repo_root() / "data" / "core_worker_app_runtime_snapshot.json"
-    try:
-        snapshot = json.loads(snapshot_path.read_text(encoding="utf-8")) if snapshot_path.exists() else {}
-    except Exception:
-        snapshot = {}
-    latest_snapshot = snapshot.get("latest") if isinstance(snapshot, dict) else None
-    if isinstance(latest_snapshot, dict) and str(latest_snapshot.get("workerId") or "").strip() == worker_id:
-        return latest_snapshot
-
-    path = _repo_root() / "data" / "core_worker_app_heartbeats.json"
-    try:
-        data = json.loads(path.read_text(encoding="utf-8")) if path.exists() else {}
-    except Exception:
-        data = {}
-    latest = data.get("latestByWorkerId") if isinstance(data, dict) and isinstance(data.get("latestByWorkerId"), dict) else {}
-    record = latest.get(worker_id) if isinstance(latest, dict) else None
-    return record if isinstance(record, dict) else None
-
-
-def _core_worker_record_age_seconds(record: dict[str, Any], *, now: float | None = None) -> float | None:
-    if not isinstance(record, dict):
-        return None
-    if now is None:
-        now = time.time()
-    candidates = (
-        record.get("receivedAt"),
-        record.get("updatedAt"),
-        record.get("lastSeenAt"),
-    )
-    for candidate in candidates:
-        try:
-            seen = float(candidate or 0)
-        except Exception:
-            seen = 0
-        if seen > 0:
-            return max(0.0, now - seen)
-    return None
-
-
-def _core_worker_apk_runtime_record_is_online(
-    record: dict[str, Any],
-    *,
-    now: float | None = None,
-    max_age_seconds: int | float | None = None,
-    min_version_code: int | None = None,
-) -> bool:
-    if not isinstance(record, dict):
-        return False
-    if now is None:
-        now = time.time()
-    if max_age_seconds is None:
-        max_age_seconds = int(_env_float("CORE_WORKER_AUTO_WAKE_APK_ONLINE_MAX_AGE_SECONDS", CORE_WORKER_AUTO_WAKE_APK_ONLINE_MAX_AGE_SECONDS))
-    if min_version_code is None:
-        min_version_code = int(_env_float("CORE_WORKER_AUTO_WAKE_APK_MIN_VERSION_CODE", CORE_WORKER_AUTO_WAKE_APK_MIN_VERSION_CODE))
-
-    age = _core_worker_record_age_seconds(record, now=now)
-    if age is None or age > float(max_age_seconds):
-        return False
-
-    source = str(record.get("source") or "").strip().lower()
-    internal_runtime = str(record.get("internalRuntime") or record.get("internal_runtime") or "").strip().lower()
-    runtime_mode = str(record.get("runtimeMode") or record.get("runtime_mode") or "").strip().lower()
-    looks_like_apk = (
-        source.startswith("core-worker-apk")
-        or internal_runtime.startswith("apk-")
-        or "apk-native" in runtime_mode
-    )
-    if not looks_like_apk:
-        return False
-
-    try:
-        version_code = int(record.get("appVersionCode") or 0)
-    except Exception:
-        version_code = 0
-    if version_code < int(min_version_code):
-        return False
-
-    capabilities = {str(item) for item in (record.get("capabilities") or [])}
-    supported = {str(item) for item in (record.get("supported_tasks") or record.get("supportedTasks") or record.get("appJobs") or [])}
-    core_linux = record.get("coreLinux") if isinstance(record.get("coreLinux"), dict) else {}
-    prepared = bool(record.get("coreLinuxPrepared") or core_linux.get("prepared"))
-    state = str(record.get("coreLinuxState") or core_linux.get("state") or "").strip().lower()
-    summary = str(record.get("coreLinuxSummary") or core_linux.get("summary") or "").strip().lower()
-
-    has_runtime_v1 = "core-linux-runtime-v1" in capabilities
-    has_smoke_job = "apk_core_linux_runtime_smoke_test" in supported
-    state_ready = state in {"runtime_v1_ready", "ready", "ok", "rootfs_ready", "executor_ready", "rootfs_real_validated"}
-    summary_ready = "runtime v1" in summary and "pronto" in summary
-
-    return bool(prepared and (has_runtime_v1 or has_smoke_job or state_ready or summary_ready))
-
-
-def _core_worker_iter_apk_runtime_records() -> list[dict[str, Any]]:
-    """Lê registros compactos do APK sem depender do payload grande de heartbeat.
-
-    O snapshot compacto é a fonte preferida. O heartbeat fica como fallback para
-    bases antigas/primeiro ciclo depois de restart.
-    """
-    root = _repo_root()
-    records: list[dict[str, Any]] = []
-
-    snapshot_path = root / "data" / "core_worker_app_runtime_snapshot.json"
-    try:
-        snapshot = json.loads(snapshot_path.read_text(encoding="utf-8")) if snapshot_path.exists() else {}
-    except Exception:
-        snapshot = {}
-    if isinstance(snapshot, dict):
-        latest = snapshot.get("latest")
-        if isinstance(latest, dict):
-            if not latest.get("updatedAt") and snapshot.get("updatedAt"):
-                latest = dict(latest)
-                latest.setdefault("updatedAt", snapshot.get("updatedAt"))
-            records.append(latest)
-
-    heartbeat_path = root / "data" / "core_worker_app_heartbeats.json"
-    try:
-        data = json.loads(heartbeat_path.read_text(encoding="utf-8")) if heartbeat_path.exists() else {}
-    except Exception:
-        data = {}
-    if isinstance(data, dict):
-        for bucket_name in ("latestByInstallId", "latestByWorkerId"):
-            bucket = data.get(bucket_name)
-            if isinstance(bucket, dict):
-                records.extend(item for item in bucket.values() if isinstance(item, dict))
-
-    # Dedupe simples preservando prioridade snapshot -> latest heartbeat.
-    seen: set[tuple[str, str, str]] = set()
-    unique: list[dict[str, Any]] = []
-    for record in records:
-        key = (
-            str(record.get("installId") or ""),
-            str(record.get("workerId") or ""),
-            str(record.get("receivedAt") or record.get("updatedAt") or ""),
-        )
-        if key in seen:
-            continue
-        seen.add(key)
-        unique.append(record)
-    return unique
-
-
-def _core_worker_any_apk_runtime_online(max_age_seconds: int | float | None = None) -> bool:
-    """Retorna True quando o APK/Core Linux interno atual está online.
-
-    O auto-wake legado serve para acordar Termux/phone-worker. Quando o Core
-    Worker APK interno já está online e pronto, tentar acordar Termux só gera
-    SSH/timeout/log e lag na VPS pequena.
-    """
-    if max_age_seconds is None:
-        max_age_seconds = int(_env_float("CORE_WORKER_AUTO_WAKE_APK_ONLINE_MAX_AGE_SECONDS", CORE_WORKER_AUTO_WAKE_APK_ONLINE_MAX_AGE_SECONDS))
-    now = time.time()
-    for record in _core_worker_iter_apk_runtime_records():
-        if _core_worker_apk_runtime_record_is_online(record, now=now, max_age_seconds=max_age_seconds):
-            return True
-    return False
-
-
-CORE_WORKER_APP_JOB_ALIASES = {
-    "apk_clear_app_cache": "apk_cache_cleanup",
-    "apk_cleanup_runtime_cache": "apk_cache_cleanup",
-    "apk_report_logs": "apk_upload_app_logs",
-    "apk_status_refresh": "apk_sync_runtime_state",
-    "apk_trim_runtime_cache": "apk_trim_cache",
-    "apk_cleanup_update_storage": "apk_update_storage_cleanup",
-    "apk_clear_update_downloads": "apk_update_storage_cleanup",
-    "apk_refresh_status": "apk_refresh_runtime",
-}
-CORE_WORKER_APP_AUTO_JOB_TYPES = {
-    "apk_ping",
-    "apk_diagnostic",
-    "apk_check_update",
-    "apk_upload_app_logs",
-    "apk_runtime_diagnostic",
-    "apk_worker_bridge_status",
-    "apk_device_diagnostic",
-    "apk_push_diagnostic",
-    "apk_update_diagnostic",
-    "apk_job_history",
-    "apk_native_worker_status",
-    "apk_native_boot_status",
-    "apk_local_shell_probe",
-    "apk_core_linux_native_executor_probe",
-    "apk_core_linux_native_executor_test",
-    "apk_core_linux_native_runtime_status",
-    "apk_core_linux_rootfs_status",
-    "apk_core_linux_rootfs_validate",
-    "apk_core_linux_runtime_smoke_test",
-}
-
-CORE_WORKER_APP_MANUAL_JOB_TYPES = {
-    "apk_download_small",
-    "apk_verify_file",
-    "apk_upload_report",
-    "apk_test_vps_connection",
-    "apk_sync_profile",
-    "apk_sync_runtime_state",
-    "apk_refresh_runtime",
-    "apk_force_status_bundle",
-    "apk_test_notification",
-    "apk_repair_local_state",
-    "apk_reset_job_history",
-    "apk_trim_cache",
-    "apk_update_storage_cleanup",
-    "apk_sync_profile_now",
-    "apk_verify_update_state",
-    "apk_native_worker_status",
-    "apk_native_boot_status",
-    "apk_local_shell_probe",
-    "apk_python_runtime_probe",
-    "apk_python_health_check",
-    "apk_python_runtime_info",
-    "apk_python_status_bundle",
-    "apk_python_storage_check",
-    "apk_python_log_summary",
-    "apk_python_network_diagnostic",
-    "apk_python_runtime_files_check",
-    "apk_linux_runtime_probe",
-    "apk_linux_rootfs_probe",
-    "apk_core_linux_rootfs_status",
-    "apk_core_linux_rootfs_preflight",
-    "apk_core_linux_rootfs_prepare",
-    "apk_core_linux_rootfs_validate",
-    "apk_core_linux_rootfs_repair",
-    "apk_core_linux_rootfs_clean_staging",
-    "apk_core_linux_rootfs_import_status",
-    "apk_core_linux_rootfs_import_validate",
-    "apk_core_linux_rootfs_import_abort",
-    "apk_core_linux_rootfs_real_status",
-    "apk_core_linux_runner_status",
-    "apk_core_linux_runner_preflight",
-    "apk_core_linux_runner_requirements",
-    "apk_linux_box64_probe",
-    "apk_linux_provisioner_probe",
-    "apk_linux_prepare_directories",
-    "apk_linux_generate_setup_plan",
-    "apk_core_linux_internal_probe",
-    "apk_core_linux_internal_bootstrap",
-    "apk_core_linux_executor_probe",
-    "apk_core_linux_rootfs_manifest",
-    "apk_core_linux_box64_manifest",
-    "apk_core_linux_bedrock_preflight",
-    "apk_core_linux_native_executor_probe",
-    "apk_core_linux_native_executor_test",
-    "apk_core_linux_native_runtime_status",
-    "apk_core_linux_internal_repair",
-    "apk_minecraft_bedrock_probe",
-    "apk_minecraft_bedrock_status",
-    "apk_minecraft_bedrock_requirements",
-    "apk_minecraft_bedrock_install_plan",
-    "apk_minecraft_bedrock_properties_template",
-    "apk_runtime_foreground_probe",
-    "apk_runtime_foreground_start",
-    "apk_runtime_foreground_stop",
-    "apk_linux_strategy_plan",
-    "apk_linux_manifest_plan",
-    "apk_minecraft_bedrock_assisted_install_plan",
-    "apk_minecraft_bedrock_prepare_files",
-    "apk_minecraft_bedrock_start_plan",
-    "apk_minecraft_bedrock_stop_plan",
-    "apk_minecraft_bedrock_logs_status",
-    "apk_minecraft_bedrock_installer_status",
-    "apk_minecraft_bedrock_validate_device",
-    "apk_minecraft_bedrock_choose_strategy_plan",
-    "apk_minecraft_bedrock_prepare_environment_plan",
-    "apk_minecraft_bedrock_download_manifest",
-    "apk_minecraft_bedrock_final_preflight",
-    "apk_minecraft_bedrock_runtime_status",
-    "apk_minecraft_bedrock_runtime_start",
-    "apk_minecraft_bedrock_runtime_stop",
-    "apk_minecraft_bedrock_runtime_logs",
-    "apk_minecraft_bedrock_runner_status",
-    "apk_minecraft_bedrock_runner_preflight",
-    "apk_minecraft_bedrock_runner_start",
-    "apk_minecraft_bedrock_runner_stop",
-    "apk_minecraft_bedrock_console_tail",
-    "apk_minecraft_bedrock_console_command",
-    "apk_minecraft_bedrock_runtime_repair",
-}
-CORE_WORKER_APP_JOB_LABELS = {
-    "apk_ping": "ping interno",
-    "apk_diagnostic": "diagnóstico geral",
-    "apk_check_update": "checagem de atualização",
-    "apk_upload_app_logs": "logs internos",
-    "apk_runtime_diagnostic": "runtime",
-    "apk_worker_bridge_status": "ponte APK/Termux",
-    "apk_storage_diagnostic": "armazenamento",
-    "apk_collect_status_bundle": "pacote completo",
-    "apk_device_diagnostic": "aparelho",
-    "apk_network_diagnostic": "rede",
-    "apk_push_diagnostic": "push",
-    "apk_update_diagnostic": "update",
-    "apk_job_history": "histórico",
-    "apk_cache_cleanup": "limpeza de cache",
-    "apk_refresh_runtime": "atualizar runtime",
-    "apk_force_status_bundle": "pacote de status",
-    "apk_test_notification": "teste de notificação",
-    "apk_repair_local_state": "reparar estado local",
-    "apk_reset_job_history": "limpar histórico",
-    "apk_trim_cache": "limpar cache",
-    "apk_update_storage_cleanup": "limpar updates",
-    "apk_sync_profile_now": "sincronizar perfil agora",
-    "apk_verify_update_state": "verificar atualização",
-    "apk_native_worker_status": "worker nativo",
-    "apk_native_boot_status": "boot nativo",
-    "apk_local_shell_probe": "shell controlado",
-    "apk_python_runtime_probe": "python interno",
-    "apk_python_health_check": "Python health check",
-    "apk_python_runtime_info": "Python runtime info",
-    "apk_python_status_bundle": "Python status bundle",
-    "apk_python_storage_check": "Python storage check",
-    "apk_python_log_summary": "Python resumo de logs",
-    "apk_python_network_diagnostic": "Python diagnóstico de rede",
-    "apk_python_runtime_files_check": "Python arquivos runtime",
-    "apk_linux_runtime_probe": "Core Linux runtime",
-    "apk_linux_rootfs_probe": "Linux rootfs",
-    "apk_core_linux_rootfs_status": "rootfs status",
-    "apk_core_linux_rootfs_preflight": "rootfs preflight",
-    "apk_core_linux_rootfs_prepare": "preparar rootfs",
-    "apk_core_linux_rootfs_validate": "validar rootfs",
-    "apk_core_linux_rootfs_repair": "reparar rootfs",
-    "apk_core_linux_rootfs_clean_staging": "limpar staging rootfs",
-    "apk_core_linux_rootfs_import_status": "status import rootfs",
-    "apk_core_linux_rootfs_import_validate": "validar rootfs real",
-    "apk_core_linux_rootfs_import_abort": "cancelar import rootfs",
-    "apk_core_linux_rootfs_real_status": "rootfs real",
-    "apk_core_linux_runner_status": "runner Core Linux status",
-    "apk_core_linux_runner_preflight": "runner Core Linux preflight",
-    "apk_core_linux_runner_requirements": "runner Core Linux requisitos",
-    "apk_linux_box64_probe": "Box64",
-    "apk_linux_provisioner_probe": "Linux provisioner",
-    "apk_linux_prepare_directories": "preparar diretórios Linux",
-    "apk_linux_generate_setup_plan": "plano setup Linux",
-    "apk_core_linux_internal_probe": "Core Linux interno",
-    "apk_core_linux_internal_bootstrap": "bootstrap interno",
-    "apk_core_linux_executor_probe": "executor interno",
-    "apk_core_linux_rootfs_manifest": "manifesto rootfs interno",
-    "apk_core_linux_box64_manifest": "manifesto Box64 interno",
-    "apk_core_linux_bedrock_preflight": "preflight Bedrock interno",
-    "apk_core_linux_native_executor_probe": "executor nativo interno",
-    "apk_core_linux_native_executor_test": "teste executor nativo",
-    "apk_core_linux_native_runtime_status": "runtime nativo interno",
-    "apk_core_linux_runtime_smoke_test": "smoke test Core Linux",
-    "apk_core_linux_internal_repair": "reparar Core Linux interno",
-    "apk_minecraft_bedrock_probe": "Bedrock diagnóstico",
-    "apk_minecraft_bedrock_status": "Bedrock status",
-    "apk_minecraft_bedrock_requirements": "Bedrock requisitos",
-    "apk_minecraft_bedrock_install_plan": "Bedrock plano instalação",
-    "apk_minecraft_bedrock_properties_template": "Bedrock template propriedades",
-    "apk_runtime_foreground_probe": "runtime persistente",
-    "apk_runtime_foreground_start": "iniciar runtime persistente",
-    "apk_runtime_foreground_stop": "parar runtime persistente",
-    "apk_linux_strategy_plan": "estratégia Linux",
-    "apk_linux_manifest_plan": "manifesto Linux",
-    "apk_minecraft_bedrock_assisted_install_plan": "Bedrock assistido",
-    "apk_minecraft_bedrock_prepare_files": "Bedrock preparar arquivos",
-    "apk_minecraft_bedrock_start_plan": "Bedrock plano start",
-    "apk_minecraft_bedrock_stop_plan": "Bedrock plano stop",
-    "apk_minecraft_bedrock_logs_status": "Bedrock logs status",
-    "apk_minecraft_bedrock_installer_status": "Bedrock instalador status",
-    "apk_minecraft_bedrock_validate_device": "Bedrock validar aparelho",
-    "apk_minecraft_bedrock_choose_strategy_plan": "Bedrock escolher estratégia",
-    "apk_minecraft_bedrock_prepare_environment_plan": "Bedrock preparar ambiente",
-    "apk_minecraft_bedrock_download_manifest": "Bedrock manifesto downloads",
-    "apk_minecraft_bedrock_final_preflight": "Bedrock preflight final",
-    "apk_minecraft_bedrock_runtime_status": "Bedrock runtime status",
-    "apk_minecraft_bedrock_runtime_start": "Bedrock runtime start",
-    "apk_minecraft_bedrock_runtime_stop": "Bedrock runtime stop",
-    "apk_minecraft_bedrock_runtime_logs": "Bedrock runtime logs",
-    "apk_minecraft_bedrock_runner_status": "Bedrock runner status",
-    "apk_minecraft_bedrock_runner_preflight": "Bedrock runner preflight",
-    "apk_minecraft_bedrock_runner_start": "Bedrock runner start",
-    "apk_minecraft_bedrock_runner_stop": "Bedrock runner stop",
-    "apk_minecraft_bedrock_console_tail": "Bedrock console tail",
-    "apk_minecraft_bedrock_console_command": "Bedrock console comando",
-    "apk_minecraft_bedrock_runtime_repair": "Bedrock runtime reparar",
-}
-
-
-def _core_worker_app_normalize_job_type(value: Any) -> str:
-    raw = str(value or "").strip()
-    return CORE_WORKER_APP_JOB_ALIASES.get(raw, raw)
-
-
-def _core_worker_scrub_eula_public_text(value: Any) -> str:
-    text = str(value or "").replace("\r", " ").replace("\n", " ").strip()
-    if "eula" in text.lower():
-        return ""
-    return text
-
-
-def _core_worker_app_job_key_from_record(record: dict[str, Any]) -> str:
-    return str(record.get("installId") or record.get("workerId") or "unknown")
-
-
-def _core_worker_app_jobs_summary_for_worker(worker_id: str) -> dict[str, Any]:
-    worker_id = str(worker_id or "").strip()
-    path = _repo_root() / "data" / "core_worker_app_jobs.json"
-    try:
-        data = json.loads(path.read_text(encoding="utf-8")) if path.exists() else {}
-    except Exception:
-        data = {}
-    if not isinstance(data, dict):
-        return {}
-    hb = _core_worker_app_runtime_record(worker_id) or {}
-    install_id = str(hb.get("installId") or "")
-    summaries = data.get("summaryByInstallId") if isinstance(data.get("summaryByInstallId"), dict) else {}
-    for key in (install_id, worker_id, "unknown"):
-        summary = summaries.get(key) if key else None
-        if isinstance(summary, dict):
-            return _core_worker_app_refine_jobs_summary(summary)
-    # Compatibilidade se o arquivo ainda não foi regravado pelo Patch 65.
-    latest_by_type: dict[str, dict[str, Any]] = {}
-    for item in data.get("results") or []:
-        if not isinstance(item, dict):
-            continue
-        if worker_id or install_id:
-            item_worker = str(item.get("workerId") or "")
-            item_install = str(item.get("installId") or "")
-            if not ((worker_id and item_worker == worker_id) or (install_id and item_install == install_id)):
-                continue
-        typ = _core_worker_app_normalize_job_type(item.get("type"))
-        previous = latest_by_type.get(typ)
-        if previous is None or float(item.get("receivedAt") or 0) >= float(previous.get("receivedAt") or 0):
-            latest_by_type[typ] = item
-    auto_ok = sum(1 for typ in CORE_WORKER_APP_AUTO_JOB_TYPES if bool((latest_by_type.get(typ) or {}).get("ok")))
-    auto_failed = sum(1 for typ in CORE_WORKER_APP_AUTO_JOB_TYPES if isinstance(latest_by_type.get(typ), dict) and not bool((latest_by_type.get(typ) or {}).get("ok")))
-    auto_missing = [typ for typ in sorted(CORE_WORKER_APP_AUTO_JOB_TYPES) if typ not in latest_by_type]
-    return _core_worker_app_refine_jobs_summary({"autoTotal": len(CORE_WORKER_APP_AUTO_JOB_TYPES), "autoOk": auto_ok, "autoFailed": auto_failed, "autoMissing": auto_missing, "manualTotal": len(CORE_WORKER_APP_MANUAL_JOB_TYPES), "pending": len(data.get("pending") or []), "running": len(data.get("runningByJobId") or {}), "latestByType": {k: {"ok": bool(v.get("ok")), "message": _core_worker_scrub_eula_public_text(v.get("message") or v.get("error") or ""), "receivedAt": int(v.get("receivedAt") or 0)} for k, v in latest_by_type.items()}})
-
-
-
-
-def _core_worker_app_job_issue_is_expected(job_type: str, item: dict[str, Any]) -> bool:
-    """Classifica estados esperados para não virarem falha no painel principal."""
-    if not isinstance(item, dict):
-        return False
-    joined_parts: list[str] = []
-    for key in ("state", "status", "message", "error", "summary"):
-        value = item.get(key)
-        if value:
-            joined_parts.append(str(value))
-    result = item.get("result") if isinstance(item.get("result"), dict) else {}
-    diagnostic = item.get("diagnostic") if isinstance(item.get("diagnostic"), dict) else {}
-    for source in (result, diagnostic):
-        for key in ("state", "status", "message", "error", "summary", "native_worker_state", "bedrock_state"):
-            value = source.get(key)
-            if value:
-                joined_parts.append(str(value))
-        missing = source.get("missing")
-        if isinstance(missing, (list, tuple)):
-            joined_parts.extend(str(x) for x in missing[:8])
-    text = " ".join(joined_parts).lower()
-    typ = _core_worker_app_normalize_job_type(job_type).lower()
-    expected_needles = (
-        "not-configured",
-        "não configurado",
-        "nao configurado",
-        "bedrockserver",
-        "serverproperties",
-        "worldsdir",
-        "logsdir",
-        "token nativo ausente",
-        "native token missing",
-        "ponte aguardando",
-        "aguardando",
-        "blocked",
-        "isolado",
-        "isolated",
-        "manual-only",
-        "manual only",
-    )
-    if any(needle in text for needle in expected_needles):
-        return True
-    if typ.startswith("apk_minecraft_bedrock_") and ("missing" in text or "falt" in text):
-        return True
-    return False
-
-
-def _core_worker_app_job_ok(job_type: str, item: Any) -> bool | None:
-    if not isinstance(item, dict):
-        return None
-    if _core_worker_app_job_issue_is_expected(job_type, item):
-        return True
-    for key in ("ok", "success", "succeeded"):
-        if key in item:
-            return bool(item.get(key))
-    result = item.get("result") if isinstance(item.get("result"), dict) else {}
-    if "ok" in result:
-        return bool(result.get("ok")) or _core_worker_app_job_issue_is_expected(job_type, result)
-    state = str(item.get("state") or item.get("status") or "").strip().lower()
-    if state in {"ok", "success", "succeeded", "not-configured", "não configurado", "nao configurado"}:
-        return True
-    if state in {"failed", "error", "erro"}:
-        return False
-    return None
-
-
-def _core_worker_app_refine_jobs_summary(summary: dict[str, Any]) -> dict[str, Any]:
-    refined = dict(summary or {})
-    latest = refined.get("latestByType") if isinstance(refined.get("latestByType"), dict) else {}
-    if latest:
-        total = int(refined.get("autoTotal") or len(CORE_WORKER_APP_AUTO_JOB_TYPES))
-        ok_count = 0
-        failed_count = 0
-        missing: list[str] = []
-        expected_pending: list[str] = []
-        failed_details: list[dict[str, Any]] = []
-        for typ in sorted(CORE_WORKER_APP_AUTO_JOB_TYPES):
-            item = latest.get(typ)
-            state = _core_worker_app_job_ok(typ, item)
-            if state is True:
-                ok_count += 1
-                if isinstance(item, dict) and _core_worker_app_job_issue_is_expected(typ, item):
-                    expected_pending.append(typ)
-            elif state is False:
-                failed_count += 1
-                message = ""
-                if isinstance(item, dict):
-                    result = item.get("result") if isinstance(item.get("result"), dict) else {}
-                    message = str(item.get("message") or item.get("error") or result.get("summary") or result.get("error") or "").strip()
-                failed_details.append({
-                    "type": typ,
-                    "label": CORE_WORKER_APP_JOB_LABELS.get(typ, typ),
-                    "message": _shorten(message, limit=160),
-                    "receivedAt": int((item or {}).get("receivedAt") or 0) if isinstance(item, dict) else 0,
-                })
-            else:
-                missing.append(typ)
-        refined["autoTotal"] = total
-        refined["autoOk"] = ok_count
-        refined["autoFailed"] = failed_count
-        refined["autoMissing"] = missing
-        refined["autoExpectedPending"] = expected_pending
-        refined["autoFailedDetails"] = failed_details
-    return refined
-
-def _queue_core_worker_app_internal_runtime_test(worker_id: str) -> dict[str, Any]:
-    worker_id = str(worker_id or "").strip()
-    if not worker_id:
-        return {"ok": False, "error": "worker não selecionado"}
-    registry = get_core_workers_registry()
-    created: list[str] = []
-    errors: list[str] = []
-    for typ in sorted(CORE_WORKER_APP_AUTO_JOB_TYPES):
-        try:
-            result = registry.create_job(
-                job_type=typ,
-                payload={"reason": "manual-runtime-test", "source": "workers-panel"},
-                target_worker_id=worker_id,
-                ttl_seconds=1800,
-                lease_seconds=180,
-                max_attempts=2,
-                summary=CORE_WORKER_APP_JOB_LABELS.get(typ, typ),
-            )
-            job = result.get("job") if isinstance(result, dict) else {}
-            if isinstance(job, dict) and job.get("job_id"):
-                created.append(typ)
-        except Exception as exc:
-            errors.append(f"{typ}: {type(exc).__name__}: {exc}")
-    return {
-        "ok": bool(created) and not errors,
-        "created": len(created),
-        "createdTypes": created,
-        "errors": errors[:5],
-        "workerId": worker_id,
-        "protocol": "core-worker-registry-v1",
-    }
-
-
-def _queue_core_worker_app_manual_job(worker_id: str, job_type: str, *, payload: dict[str, Any] | None = None, reason: str = "manual-apk-command") -> dict[str, Any]:
-    worker_id = str(worker_id or "").strip()
-    job_type = _core_worker_app_normalize_job_type(job_type)
-    if not worker_id:
-        return {"ok": False, "error": "worker não selecionado"}
-    if job_type not in CORE_WORKER_APP_MANUAL_JOB_TYPES and job_type not in CORE_WORKER_APP_AUTO_JOB_TYPES:
-        return {"ok": False, "error": f"job APK não permitido: {job_type}"}
-    try:
-        result = get_core_workers_registry().create_job(
-            job_type=job_type,
-            payload=dict(payload or {}),
-            target_worker_id=worker_id,
-            ttl_seconds=1800,
-            lease_seconds=180,
-            max_attempts=2,
-            summary=CORE_WORKER_APP_JOB_LABELS.get(job_type, job_type),
-        )
-        job = result.get("job") if isinstance(result, dict) else {}
-        return {
-            "ok": True,
-            "created": 1,
-            "type": job_type,
-            "workerId": worker_id,
-            "jobId": str((job or {}).get("job_id") or ""),
-            "protocol": "core-worker-registry-v1",
-            "reason": reason,
-        }
-    except Exception as exc:
-        return {"ok": False, "error": f"{type(exc).__name__}: {exc}", "type": job_type, "workerId": worker_id}
-
-
-def _core_worker_app_jobs_text(worker_id: str) -> str:
-    worker_id = str(worker_id or "").strip()
-    summary = _core_worker_app_jobs_summary_for_worker(worker_id)
-    if not summary:
-        return "jobs internos: aguardando"
-    total = int(summary.get("autoTotal") or len(CORE_WORKER_APP_AUTO_JOB_TYPES))
-    ok = int(summary.get("autoOk") or 0)
-    failed = int(summary.get("autoFailed") or 0)
-    pending = int(summary.get("pending") or 0)
-    running = int(summary.get("running") or 0)
-    missing = summary.get("autoMissing") if isinstance(summary.get("autoMissing"), list) else []
-    failed_details = summary.get("autoFailedDetails") if isinstance(summary.get("autoFailedDetails"), list) else []
-    expected_pending = summary.get("autoExpectedPending") if isinstance(summary.get("autoExpectedPending"), list) else []
-    if failed:
-        label = f"jobs internos: {ok}/{total} ok · {failed} falha(s)"
-    elif ok >= total and total:
-        label = f"jobs internos: {ok}/{total} ok"
-    elif ok:
-        label = f"jobs internos: {ok}/{total} ok · aquecendo"
-    else:
-        label = "jobs internos: aguardando cobertura"
-    extra: list[str] = []
-    if running:
-        extra.append(f"{running} rodando")
-    if pending:
-        extra.append(f"{pending} pend")
-    if missing and ok < total:
-        extra.append(f"faltam {len(missing)}")
-    if expected_pending and not failed:
-        extra.append(f"{len(expected_pending)} pendência(s) esperada(s)")
-    if failed_details:
-        first = failed_details[0] if isinstance(failed_details[0], dict) else {}
-        detail = _shorten(first.get("label") or first.get("type") or "job", limit=34)
-        message = _shorten(first.get("message") or "", limit=52)
-        extra.append(f"última falha: {detail}" + (f" ({message})" if message else ""))
-    manual_total = int(summary.get("manualTotal") or len(CORE_WORKER_APP_MANUAL_JOB_TYPES))
-    if manual_total:
-        extra.append(f"{manual_total} manuais")
-    return " · ".join([label] + extra)
-
-
-def _core_worker_app_queue_text_for_runtime(worker_id: str, record: dict[str, Any]) -> str:
-    summary = _core_worker_app_jobs_summary_for_worker(worker_id)
-    try:
-        running = int(summary.get("running") or 0) if isinstance(summary, dict) else 0
-    except Exception:
-        running = 0
-    try:
-        pending = int(summary.get("pending") or 0) if isinstance(summary, dict) else 0
-    except Exception:
-        pending = 0
-    if running or pending:
-        parts: list[str] = []
-        if running:
-            parts.append(f"{running} rodando")
-        if pending:
-            parts.append(f"{pending} pendentes")
-        return " · ".join(parts)
-    raw = _shorten(record.get("internalJobsQueue") or "", limit=40) if isinstance(record, dict) else ""
-    # Patch 68 podia manter no heartbeat um texto transitório como "6 rodando · 0 pendentes"
-    # mesmo depois de a VPS já ter recebido todos os resultados. Quando o resumo oficial
-    # por instalação diz 0/0, tratamos a fila como vazia.
-    if raw and "rodando" in raw.lower():
-        return "fila vazia"
-    return raw or "fila vazia"
-
-
-def _core_worker_app_runtime_detail_text(worker_id: str) -> str:
-    record = _core_worker_app_runtime_record(str(worker_id or ""))
-    if not isinstance(record, dict):
-        return "APK interno: sem heartbeat direto ainda"
-    diag = _shorten(record.get("diagnosticsSummary") or "diagnóstico aguardando", limit=90)
-    storage = _shorten(record.get("storageSummary") or "armazenamento aguardando", limit=80)
-    bridge = _shorten(record.get("bridgeSummary") or "ponte aguardando", limit=80)
-    core_linux = record.get("coreLinux") if isinstance(record.get("coreLinux"), dict) else {}
-    linux = _shorten(core_linux.get("runnerPhaseSummary") or record.get("coreLinuxSummary") or "Linux runtime aguardando", limit=90)
-    bedrock = _shorten(record.get("bedrockSummary") or "Bedrock aguardando", limit=80)
-    perm = _shorten(record.get("notificationPermission") or "notificação ?", limit=32)
-    jobs = _core_worker_app_jobs_text(worker_id)
-    supported = record.get("supported_tasks") or record.get("supportedTasks") or record.get("appJobs") or []
-    supported_count = len(supported) if isinstance(supported, list) else 0
-    support_text = f" · ações {supported_count}" if supported_count else ""
-    return f"APK interno: diagnóstico {diag} · {storage} · {bridge} · {linux} · {bedrock} · notif {perm}{support_text} · {jobs}"
-
-
-def _core_worker_app_runtime_text(worker_id: str) -> str:
-    """Resumo curto para o card principal do Discord.
-
-    O painel é snapshot manual; detalhes completos ficam no app e na ação
-    "Detalhes do celular". Aqui evitamos despejar estado técnico/truncado.
-    """
-    worker_id = str(worker_id or "").strip()
-    if not worker_id:
-        return "aguardando vínculo"
-    record = _core_worker_app_runtime_record(worker_id)
-    if not isinstance(record, dict):
-        return "sem heartbeat direto"
-    try:
-        seen = float(record.get("receivedAt") or 0)
-    except Exception:
-        seen = 0.0
-    age = max(0.0, time.time() - seen) if seen else None
-    online = age is not None and age <= 180
-    app_version = _shorten(record.get("appVersion") or "APK", limit=16)
-    status = "online" if online else "visto " + _format_age(age)
-    parts = [status, app_version]
-
-    # Estados principais, em português natural.
-    python_ok = False
-    jobs_runtime = str(record.get("jobsRuntime") or record.get("runtimeMode") or "").lower()
-    if "python" in jobs_runtime or "chaquopy" in str(record.get("diagnosticsSummary") or "").lower():
-        python_ok = True
-    parts.append("Python ok" if python_ok else "Python preparando")
-
-    fg = str(record.get("foregroundRuntimeSummary") or "").strip().lower()
-    fg_active = bool(record.get("foregroundRuntimeActive"))
-    if fg_active or "ativo" in fg:
-        parts.append("runtime persistente ativo")
-    elif fg:
-        parts.append("runtime persistente parado")
-
-    core_linux = record.get("coreLinux") if isinstance(record.get("coreLinux"), dict) else {}
-    linux_state = str(record.get("coreLinuxState") or core_linux.get("state") or "").lower()
-    linux_summary = str(record.get("coreLinuxSummary") or core_linux.get("summary") or "").lower()
-    rootfs_state = str(core_linux.get("rootfsState") or core_linux.get("rootfsImportState") or "").lower()
-    rootfs_level = str(core_linux.get("rootfsValidationLevel") or "").lower()
-    if "rootfs_real_validated" in linux_state or "rootfs_real_validated" in rootfs_state or rootfs_level == "real":
-        parts.append("Rootfs real validado")
-        if core_linux.get("termuxReductionReady") or core_linux.get("runnerBaseRequirementsReady"):
-            parts.append("base sem Termux pronta")
-            parts.append("smoke test pendente")
-        elif core_linux.get("baseToolsReady"):
-            parts.append("base tools pronta")
-            parts.append("runner bloqueado")
-        else:
-            parts.append("runner bloqueado")
-    elif record.get("coreLinuxPrepared") or "pronto" in linux_summary or "plan" in linux_state:
-        parts.append("Linux pronto")
-    elif linux_summary:
-        parts.append("Linux preparando")
-
-    bedrock_summary = str(record.get("bedrockSummary") or "")
-    bedrock_installer = str(record.get("bedrockInstallerSummary") or "")
-    bedrock_runtime = str(record.get("bedrockRuntimeSummary") or "")
-    bedrock_joined = (bedrock_summary + " " + bedrock_installer + " " + bedrock_runtime).lower()
-    if record.get("bedrockRuntimeServiceActive") or "serviço bedrock ativo" in bedrock_joined:
-        parts.append("Bedrock runtime ativo")
-    elif record.get("bedrockReady") or "pronto para iniciar" in bedrock_joined:
-        parts.append("Bedrock pronto")
-    elif "servidor não instalado" in bedrock_joined or "não instalado" in bedrock_joined:
-        parts.append("Bedrock não instalado")
-    elif "instalador" in bedrock_joined or "bedrock" in bedrock_joined:
-        parts.append("Bedrock assistido")
-
-    q = _core_worker_app_queue_text_for_runtime(worker_id, record)
-    if q and q != "fila vazia":
-        parts.append(f"fila {q}")
-    jobs_text = _core_worker_app_jobs_text(worker_id)
-    if jobs_text and "aguardando" not in jobs_text:
-        # Compacta "jobs internos: 19/19 ok · 47 manuais" para caber melhor.
-        jobs_text = jobs_text.replace("jobs internos: ", "jobs ")
-        parts.append(jobs_text)
-
-    return " · ".join(str(x) for x in parts if x)
 
 def _profile_feature_values(profile: str) -> set[str]:
     values: set[str] = {"phone-worker"}
@@ -1245,7 +396,7 @@ def _profile_feature_values(profile: str) -> set[str]:
         if value == "phone-worker" or value in roles or roles.intersection(feature_roles | feature_caps):
             values.add(value)
     if profile == "turbo":
-        values.update(str(item["value"]) for item in WORKER_EDITABLE_FEATURES if str(item.get("value")) != "bedrock")
+        values.update(_FEATURE_BY_VALUE)
     return values
 
 
@@ -1321,47 +472,6 @@ def _load_worker_update_automation():
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
     return module
-
-
-def _verified_latest_apk_manifest() -> dict[str, Any]:
-    """Lê latest.json, mas substitui a versão declarada pela identidade do APK."""
-    release_dir = _repo_root() / "android" / "core-worker-app" / "releases"
-    latest_path = release_dir / "latest.json"
-    try:
-        latest = json.loads(latest_path.read_text(encoding="utf-8"))
-        if not isinstance(latest, dict):
-            return {}
-        filename = str(latest.get("filename") or "").strip()
-        if not filename:
-            apk_url = str(latest.get("apkUrl") or latest.get("downloadUrl") or "").split("?", 1)[0].rstrip("/")
-            filename = apk_url.rsplit("/", 1)[-1]
-        if not filename or "/" in filename or "\\" in filename or not filename.lower().endswith(".apk"):
-            return {}
-        apk_path = (release_dir / filename).resolve()
-        if apk_path.parent != release_dir.resolve() or not apk_path.is_file():
-            return {}
-        identity = inspect_apk_identity(apk_path)
-        assert_expected_apk_identity(identity, expected_package="dev.core.worker")
-        digest = hashlib.sha256()
-        with apk_path.open("rb") as fh:
-            while True:
-                block = fh.read(1024 * 1024)
-                if not block:
-                    break
-                digest.update(block)
-        actual_sha = digest.hexdigest()
-        declared_sha = str(latest.get("sha256") or "").strip().lower()
-        if declared_sha and declared_sha != actual_sha:
-            return {}
-        latest["filename"] = filename
-        latest["packageName"] = str(identity["packageName"])
-        latest["versionName"] = str(identity["versionName"])
-        latest["versionCode"] = int(identity["versionCode"])
-        latest["sha256"] = actual_sha
-        latest["compiledIdentityVerified"] = True
-        return latest
-    except Exception:
-        return {}
 
 
 def _public_base_url() -> str:
@@ -1998,231 +1108,6 @@ def _compact_failure(exc: BaseException) -> str:
 
 
 
-def _core_worker_notification_status_text() -> str:
-    root = _repo_root()
-    notif_path = root / "data" / "core_worker_app_notifications.json"
-    expected_name, expected_code = _expected_apk_version()
-    latest = _verified_latest_apk_manifest()
-    if not isinstance(latest, dict) or not latest:
-        return f"APK: aguardando publicação ({expected_name or '?'})" if expected_name else ""
-    version = str(latest.get("versionName") or expected_name or "?")
-    try:
-        latest_code = int(latest.get("versionCode") or 0)
-    except Exception:
-        latest_code = 0
-    if expected_code and latest_code and latest_code < expected_code:
-        return f"APK: build pendente ({expected_name or expected_code}; VPS ainda em {version})"
-    if not latest.get("notificationRequested"):
-        return "APK: publicado"
-    notification_id = str(latest.get("notificationId") or "").strip()
-    published_at = latest.get("publishedAt")
-    try:
-        data = json.loads(notif_path.read_text(encoding="utf-8")) if notif_path.exists() else {}
-    except Exception:
-        data = {}
-    latest_by_id = data.get("latestById") if isinstance(data, dict) and isinstance(data.get("latestById"), dict) else {}
-    record = latest_by_id.get(notification_id) if notification_id else None
-    if isinstance(record, dict):
-        state = str(record.get("state") or "recebida")
-        delivered = bool(record.get("delivered")) or state in {"displayed", "background_displayed", "fcm_received", "fcm_displayed", "duplicate", "background_duplicate", "already_displayed", "download_started", "download_verified", "install_intent_opened", "app_opened"}
-        app_version = str(record.get("appVersion") or "").strip()
-        try:
-            app_code = int(record.get("appVersionCode") or 0)
-        except Exception:
-            app_code = 0
-        installed_latest = bool(latest_code and app_code >= latest_code)
-        if installed_latest or (state == "app_opened" and app_version == version):
-            return f"APK: instalado {app_version or version}"
-        if delivered:
-            labels = {
-                "displayed": "instalação pendente",
-                "background_displayed": "instalação pendente",
-                "fcm_received": "push recebido · instalação pendente",
-                "fcm_displayed": "push exibido · instalação pendente",
-                "duplicate": "instalação pendente",
-                "background_duplicate": "instalação pendente",
-                "download_started": "download iniciado",
-                "download_verified": "baixado · instalação pendente",
-                "install_intent_opened": "instalador aberto · instalação pendente",
-            }
-            return f"APK: {labels.get(state, 'instalação pendente')} ({version})"
-        if state in {"permission_missing", "background_permission_missing"}:
-            return "APK: sem permissão de notificação"
-        if state == "fcm_sent":
-            return f"APK: push enviado ({version})"
-        if state == "fcm_failed":
-            return "APK: push falhou"
-        if state == "manifest_seen":
-            return f"APK: aviso visto ({version})"
-        if state == "install_permission_missing":
-            return "APK: sem permissão de instalar"
-        if state in {"download_failed", "install_intent_failed", "background_failed"}:
-            return "APK: falha no update"
-        return f"APK: {state}"
-    if published_at:
-        try:
-            age = _format_age(max(0, time.time() - float(published_at)))
-            return f"APK: aguardando app ver versão {version} · {age}"
-        except Exception:
-            pass
-    return f"APK: aguardando app ver versão {version}"
-
-def _core_worker_fcm_status_summary(worker_id: str = "") -> dict[str, Any]:
-    path = _repo_root() / "data" / "core_worker_app_fcm_tokens.json"
-    try:
-        data = json.loads(path.read_text(encoding="utf-8")) if path.exists() else {}
-    except Exception:
-        data = {}
-    tokens = data.get("tokens") if isinstance(data, dict) and isinstance(data.get("tokens"), dict) else {}
-    now = time.time()
-    runtime = _core_worker_app_runtime_record(worker_id) if worker_id else None
-    runtime_code = 0
-    try:
-        runtime_code = int((runtime or {}).get("appVersionCode") or 0)
-    except Exception:
-        runtime_code = 0
-    runtime_seen = 0.0
-    try:
-        runtime_seen = float((runtime or {}).get("receivedAt") or 0)
-    except Exception:
-        runtime_seen = 0.0
-    runtime_install_id = str((runtime or {}).get("installId") or "")
-    records: list[dict[str, Any]] = []
-    invalidated: list[dict[str, Any]] = []
-    stale: list[dict[str, Any]] = []
-    incomplete: list[dict[str, Any]] = []
-    for record in tokens.values():
-        if not isinstance(record, dict):
-            continue
-        if worker_id and str(record.get("workerId") or "") != str(worker_id):
-            if not runtime_install_id or str(record.get("installId") or "") != runtime_install_id:
-                continue
-        token = str(record.get("token") or "").strip()
-        if len(token) < 20:
-            incomplete.append(record)
-            continue
-        if str(record.get("lastErrorCode") or "").upper() == "UNREGISTERED" or record.get("invalidatedAt"):
-            invalidated.append(record)
-        if not record.get("active"):
-            continue
-        try:
-            seen = float(record.get("lastSeenAt") or record.get("registeredAt") or 0)
-        except Exception:
-            seen = 0.0
-        if seen and now - seen > 120 * 86400:
-            continue
-        try:
-            record_code = int(record.get("appVersionCode") or 0)
-        except Exception:
-            record_code = 0
-        if runtime_code > 0 and record_code > 0 and record_code < runtime_code:
-            stale.append(record)
-            continue
-        if runtime_code > 0 and record_code <= 0 and runtime_seen and seen and seen < runtime_seen - 300:
-            stale.append(record)
-            continue
-        records.append(record)
-    last = None
-    for group in (records, invalidated, stale, incomplete):
-        for record in group:
-            candidate_seen = float(record.get("lastSeenAt") or record.get("invalidatedAt") or record.get("registeredAt") or 0)
-            last_seen = float((last or {}).get("lastSeenAt") or (last or {}).get("invalidatedAt") or (last or {}).get("registeredAt") or 0)
-            if last is None or candidate_seen > last_seen:
-                last = record
-    if not records and not invalidated and not stale and not incomplete:
-        return {"active": 0}
-    return {
-        "active": len(records),
-        "needsRefresh": bool(not records and invalidated),
-        "invalidated": len(invalidated),
-        "stale": len(stale),
-        "incomplete": len(incomplete),
-        "lastSeenAt": (last or {}).get("lastSeenAt"),
-        "lastPushAt": (last or {}).get("lastPushAt"),
-        "lastPushStatus": str((last or {}).get("lastPushStatus") or ""),
-        "lastError": str((last or {}).get("lastError") or ""),
-        "lastErrorCode": str((last or {}).get("lastErrorCode") or ""),
-        "lastAppVersion": str((last or {}).get("appVersion") or ""),
-        "lastAppVersionCode": int((last or {}).get("appVersionCode") or 0),
-        "permission": str((last or {}).get("permission") or ""),
-    }
-
-
-
-def _core_worker_push_status_text(worker_id: str = "") -> str:
-    summary = _core_worker_fcm_status_summary(worker_id)
-    active = int(summary.get("active") or 0)
-    if active <= 0:
-        if summary.get("needsRefresh"):
-            return "Push: token expirado · aguardando renovação pelo APK"
-        if int(summary.get("stale") or 0):
-            return "Push: token antigo · aguardando renovação pelo APK"
-        if int(summary.get("incomplete") or 0):
-            return "Push: token incompleto · aguardando confirmação do APK"
-        return "Push: aguardando APK registrar FCM"
-    permission = str(summary.get("permission") or "").lower()
-    suffix = ""
-    last_push = summary.get("lastPushAt")
-    if last_push:
-        try:
-            suffix = f" · último push {_format_age(max(0, time.time() - float(last_push)))}"
-        except Exception:
-            suffix = ""
-    status = str(summary.get("lastPushStatus") or "")
-    if status == "unregistered" or str(summary.get("lastErrorCode") or "").upper() == "UNREGISTERED":
-        return "Push: token expirado · aguardando renovação"
-    if status == "failed":
-        detail = str(summary.get("lastError") or "").strip()
-        return "Push: falhou no último envio" + (f" · {_shorten(detail, limit=80)}" if detail else " · detalhes no celular")
-    if permission == "missing":
-        return f"Push: token ativo · sem permissão visível{suffix}"
-    if status == "sent":
-        return f"Push: ativo · enviado{suffix}"
-    return f"Push: ativo ({active}){suffix}"
-
-def _apk_build_effectively_published(apk: dict[str, Any]) -> tuple[bool, str]:
-    if not isinstance(apk, dict) or not apk:
-        return False, ""
-    latest = _verified_latest_apk_manifest()
-    if not isinstance(latest, dict) or not latest:
-        return False, ""
-    want_version = str(apk.get("versionName") or apk.get("version_name") or "").strip()
-    try:
-        want_code = int(apk.get("versionCode") or apk.get("version_code") or 0)
-    except Exception:
-        want_code = 0
-    try:
-        got_code = int(latest.get("versionCode") or 0)
-    except Exception:
-        got_code = 0
-    got_version = str(latest.get("versionName") or "").strip()
-    if want_code and got_code and got_code < want_code:
-        return False, ""
-    if want_version and got_version and got_version != want_version and not (want_code and got_code >= want_code):
-        return False, ""
-    source_obj = apk.get("source") if isinstance(apk.get("source"), dict) else {}
-    expected_fp = str(
-        apk.get("sourceFingerprint")
-        or apk.get("source_fingerprint")
-        or apk.get("sourceSha256")
-        or apk.get("source_sha256")
-        or source_obj.get("sha256")
-        or ""
-    ).strip().lower()
-    if expected_fp:
-        values = {
-            str(latest.get("sourceFingerprint") or "").strip().lower(),
-            str(latest.get("source_fingerprint") or "").strip().lower(),
-            str(latest.get("sourceSha256") or "").strip().lower(),
-            str(latest.get("source_sha256") or "").strip().lower(),
-        }
-        short = expected_fp[:12]
-        if expected_fp not in values and short and not any(short in value for value in values if value):
-            return False, ""
-    label = got_version or want_version or str(got_code or want_code or "")
-    return True, label
-
-
 def _automation_failure_hint(item: dict[str, Any]) -> str:
     detail = _shorten(_redact(item.get("last_failure_detail") or item.get("error") or ""), limit=72)
     if not detail:
@@ -2231,183 +1116,69 @@ def _automation_failure_hint(item: dict[str, Any]) -> str:
     return detail
 
 
-def _dedupe_automation_parts(parts: list[str]) -> list[str]:
-    """Mantém um único estado por pipeline e evita o APK aparecer duas vezes."""
-    selected: dict[str, tuple[int, int, str]] = {}
-    order: list[str] = []
-    for index, raw in enumerate(parts):
-        value = re.sub(r"\s+", " ", str(raw or "")).strip(" ·")
-        if not value:
-            continue
-        prefix = value.split(":", 1)[0].strip().lower() if ":" in value else value.lower()
-        key = prefix if prefix in {"apk", "worker", "push"} else value.lower()
-        lowered = value.lower()
-        priority = 0
-        if any(token in lowered for token in ("falhou", "erro", "correção necessária")):
-            priority = 4
-        elif any(token in lowered for token in ("em andamento", "na fila", "publicação pendente")):
-            priority = 3
-        elif "pendente" in lowered:
-            priority = 2
-        elif any(token in lowered for token in ("publicado", "em dia", "ativo")):
-            priority = 1
-        previous = selected.get(key)
-        if previous is None:
-            selected[key] = (priority, index, value)
-            order.append(key)
-        elif priority > previous[0] or (priority == previous[0] and len(value) > len(previous[2])):
-            selected[key] = (priority, previous[1], value)
-    return [selected[key][2] for key in sorted(order, key=lambda item: selected[item][1])]
-
-
-def _automation_phase_label(kind: str, item: dict[str, Any], *, target: object = "") -> str:
-    """Traduz o estado persistido sem apagar a causa real do pipeline."""
+def _automation_phase_label(item: dict[str, Any], *, target: object = "") -> str:
     phase = str(item.get("phase") or item.get("state") or "").strip().lower()
-    version = _shorten(item.get("versionName") or target or "?", limit=24)
-    blocked_key = _shorten(item.get("blocked_key") or item.get("blockedKey") or item.get("block_reason") or "", limit=36)
-    hint = _automation_failure_hint(item)
-    if kind == "agent":
-        labels = {
-            "target_published": f"Worker: alvo {version} publicado",
-            "waiting_device": f"Worker: aguardando celular ({version})",
-            "waiting_worker": f"Worker: aguardando celular ({version})",
-            "job_queued": f"Worker: atualização na fila ({version})",
-            "downloading": f"Worker: baixando {version}",
-            "validating": f"Worker: validando {version}",
-            "installing": f"Worker: instalando {version}",
-            "restart_pending": f"Worker: reinício pendente ({version})",
-            "verifying_runtime": f"Worker: verificando runtime {version}",
-            "succeeded": f"Worker: {version} em dia",
-            "rolled_back": f"Worker: rollback de {version}",
-            "port_conflict_control_plane_alive": "Worker: conflito de porta · control plane ativo",
-            "failed": f"Worker: atualização falhou ({version})",
-        }
-        if phase == "blocked_by_config":
-            return f"Worker: bloqueado pela configuração{f' · {blocked_key}' if blocked_key else ''}"
-        value = labels.get(phase)
-        if value and phase in {"rolled_back", "failed"} and hint:
-            value += f" · {hint}"
-        return value or ""
+    version = _shorten(target or "?", limit=24)
+    if phase == "blocked_by_config":
+        key = _shorten(item.get("blocked_key") or item.get("block_reason") or "", limit=36)
+        return f"Worker: bloqueado pela configuração{f' · {key}' if key else ''}"
     labels = {
-        "waiting_agent": f"APK: aguardando agent ({version})",
-        "waiting_toolchain": f"APK: aguardando toolchain ({version})",
-        "waiting_apk_readiness": f"APK: preparando ambiente ({version})",
-        "waiting_apk_builder": f"APK: aguardando retorno ({version})",
-        "toolchain_downloading": f"APK: baixando toolchain ({version})",
-        "preflight_blocked": f"APK: preflight bloqueado ({version})",
-        "queued": f"APK: na fila ({version})",
-        "job_queued": f"APK: na fila ({version})",
-        "building": f"APK: build em andamento ({version})",
-        "publish_pending": f"APK: publicação pendente ({version})",
-        "published": f"APK: publicado {version}",
-        "succeeded": f"APK: publicado {version}",
-        "failed_transient": f"APK: falha transitória ({version})",
-        "failed_deterministic": f"APK: falha determinística ({version})",
-        "failed": f"APK: falhou ({version})",
+        "target_published": f"Worker: alvo {version} publicado",
+        "waiting_device": f"Worker: aguardando celular ({version})",
+        "waiting_worker": f"Worker: aguardando celular ({version})",
+        "job_queued": f"Worker: atualização na fila ({version})",
+        "downloading": f"Worker: baixando {version}",
+        "validating": f"Worker: validando {version}",
+        "installing": f"Worker: instalando {version}",
+        "restart_pending": f"Worker: reinício pendente ({version})",
+        "verifying_runtime": f"Worker: verificando runtime {version}",
+        "succeeded": f"Worker: {version} em dia",
+        "rolled_back": f"Worker: rollback de {version}",
+        "port_conflict_control_plane_alive": "Worker: conflito de porta · control plane ativo",
+        "failed": f"Worker: atualização falhou ({version})",
     }
-    value = labels.get(phase) or ""
-    if value and (phase.startswith("failed") or phase == "preflight_blocked") and hint:
-        value += f" · {hint}"
+    value = labels.get(phase, "")
+    if phase in {"rolled_back", "failed"}:
+        hint = _automation_failure_hint(item)
+        if hint:
+            value += f" · {hint}"
     return value
 
 
 def _automation_status_text(snapshot_workers: list[dict[str, Any]] | None = None) -> str:
-    """Resumo curto e humano do pipeline agent/APK para o painel.
-
-    Importante: esta função roda durante a renderização do painel. Ela não pode
-    chamar o registry nem esperar locks, porque isso bloqueia o event loop do
-    Discord quando o registry está ocupado com heartbeat/jobs. Use sempre o
-    snapshot já coletado fora do layout.
-    """
+    """Renderiza a automação com o snapshot já coletado, sem esperar o registry."""
     root = _repo_root()
-    pending_path = root / "data" / "core_worker_automation_pending.json"
-    status_path = root / "data" / "core_worker_automation_status.json"
-    parts: list[str] = []
-    try:
-        pending = json.loads(pending_path.read_text(encoding="utf-8")) if pending_path.exists() else {}
-    except Exception:
-        pending = {}
-    snapshot_workers = [w for w in (snapshot_workers or []) if isinstance(w, dict)]
-    if isinstance(pending, dict):
-        agent = pending.get("agent_update") if isinstance(pending.get("agent_update"), dict) else {}
-        apk = pending.get("apk_build") if isinstance(pending.get("apk_build"), dict) else {}
-        if agent:
-            target = agent.get('target_version') or _expected_phone_worker_version() or '?'
-            phase_text = _automation_phase_label("agent", agent, target=target)
-            if phase_text:
-                parts.append(phase_text)
-            elif _active_workers_need_agent_version(snapshot_workers, target):
-                parts.append(f"Worker: atualização pendente ({target})")
-        if apk:
-            phase_text = _automation_phase_label("apk", apk)
-            published, label = _apk_build_effectively_published(apk)
-            if phase_text:
-                parts.append(phase_text)
-            elif published:
-                parts.append(f"APK: publicado {label or apk.get('versionName') or '?'}")
-            elif apk.get("blocked_by_recent_failure") or (apk.get("ok") is False and not apk.get("pending")):
-                retry = apk.get("retry_after_seconds")
-                if apk.get("permanent_failure"):
-                    extra = " · correção necessária"
-                else:
-                    extra = f" · retry em {int(retry)}s" if retry else ""
-                hint = _automation_failure_hint(apk)
-                parts.append(f"APK: {apk.get('versionName') or '?'} falhou{extra}{f' · {hint}' if hint else ''}")
-            else:
-                parts.append(f"APK: build pendente ({apk.get('versionName') or '?'})")
-    if not parts:
+    for name in ("core_worker_automation_pending.json", "core_worker_automation_status.json"):
         try:
-            status = json.loads(status_path.read_text(encoding="utf-8")) if status_path.exists() else {}
-        except Exception:
-            status = {}
+            data = json.loads((root / "data" / name).read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            continue
+        if not isinstance(data, dict):
+            continue
+        status = data.get("process_pending")
         if isinstance(status, dict):
-            root_status = status.get("process_pending") if isinstance(status.get("process_pending"), dict) else status
-            agent = root_status.get("agent_update") if isinstance(root_status.get("agent_update"), dict) else {}
-            apk = root_status.get("apk_build") if isinstance(root_status.get("apk_build"), dict) else {}
-            if agent:
-                queued = agent.get("queued") or []
-                target = agent.get("target_version") or _expected_phone_worker_version() or "?"
-                phase_text = _automation_phase_label("agent", agent, target=target)
-                if phase_text:
-                    parts.append(phase_text)
-                elif queued:
-                    parts.append(f"Worker: {len(queued)} atualização(ões) na fila")
-                elif agent.get("pending") and _active_workers_need_agent_version(snapshot_workers, target):
-                    parts.append(f"Worker: atualização pendente ({target})")
-            if apk:
-                phase_text = _automation_phase_label("apk", apk)
-                published, label = _apk_build_effectively_published(apk)
-                if phase_text:
-                    parts.append(phase_text)
-                elif apk.get("already_published") or published:
-                    parts.append(f"APK: publicado {label or apk.get('versionName') or '?'}")
-                elif apk.get("blocked_by_recent_failure") or (apk.get("ok") is False and not apk.get("pending")):
-                    suffix = " · correção necessária" if apk.get("permanent_failure") else ""
-                    hint = _automation_failure_hint(apk)
-                    parts.append(f"APK: {apk.get('versionName') or '?'} falhou{suffix}{f' · {hint}' if hint else ''}")
-                elif apk.get("job"):
-                    parts.append(f"APK: build em andamento ({apk.get('versionName') or '?'})")
-                else:
-                    parts.append(f"APK: build pendente ({apk.get('versionName') or '?'})")
-    try:
-        notif = _core_worker_notification_status_text()
-    except Exception:
-        notif = ""
-    if notif:
-        parts.append(notif)
-    try:
-        push = _core_worker_push_status_text()
-    except Exception:
-        # O painel não pode cair inteiro por causa de um resumo auxiliar.
-        push = ""
-    if push and "aguardando APK" not in push:
-        parts.append(push)
-    parts = _dedupe_automation_parts(parts)
-    return " · ".join(parts[:3]) if parts else "tudo em dia"
+            data = status
+        agent = data.get("agent_update")
+        if not isinstance(agent, dict) or not agent:
+            continue
+        target = agent.get("target_version") or _expected_phone_worker_version() or "?"
+        label = _automation_phase_label(agent, target=target)
+        if label:
+            return label
+        if name == "core_worker_automation_status.json":
+            queued = agent.get("queued") or []
+            if queued:
+                return f"Worker: {len(queued)} atualização(ões) na fila"
+            if not agent.get("pending"):
+                continue
+        if _active_workers_need_agent_version(snapshot_workers or [], target):
+            return f"Worker: atualização pendente ({target})"
+    return "tudo em dia"
+
 
 def _worker_wake_tokens(worker: dict[str, Any]) -> set[str]:
     tokens: set[str] = set()
-    for key in ("roles", "capabilities", "supported_tasks", "supportedTasks", "appJobs"):
+    for key in ("roles", "capabilities", "supported_tasks", "supportedTasks"):
         raw = worker.get(key) if isinstance(worker, dict) else None
         if isinstance(raw, (list, tuple, set)):
             items = raw
@@ -2582,21 +1353,6 @@ def _job_elapsed_seconds(job: dict[str, Any], result: dict[str, Any]) -> float |
     return None
 
 
-def _apk_result_url(publish: dict[str, Any], apk: dict[str, Any]) -> str:
-    latest = publish.get("latest") if isinstance(publish.get("latest"), dict) else {}
-    for value in (publish.get("url"), publish.get("apk_url"), latest.get("apkUrl"), latest.get("apk_url")):
-        text = str(value or "").strip()
-        if text:
-            return text
-    rel = str(apk.get("relative_url") or apk.get("path") or "").strip()
-    if rel.startswith("/core-worker/"):
-        base = _public_base_url()
-        if base:
-            return base.rstrip("/") + rel
-        return rel
-    return ""
-
-
 def _append_job_technical_lines(lines: list[str], *, job: dict[str, Any], result: dict[str, Any]) -> None:
     lines.append("")
     lines.append("### Detalhes técnicos")
@@ -2608,8 +1364,6 @@ def _append_job_technical_lines(lines: list[str], *, job: dict[str, Any], result
     if compact_job:
         lines.append("`job`: " + _shorten(_redact(json.dumps(compact_job, ensure_ascii=False, separators=(",", ":"))), limit=520))
     interesting_keys = [
-        "version", "target_version", "current_version", "apk", "publish", "builder_environment",
-        "artifact_meta", "artifact_cleanup", "gradle_log_path", "gradle_error_summary", "publish_error",
         "source", "scripts", "battery", "network", "ping", "tailscale", "services",
         "ffmpeg", "ffprobe", "lines", "error_lines", "path", "work_dir",
     ]
@@ -2658,62 +1412,7 @@ def _job_detail_text(job: dict[str, Any] | None, *, include_technical: bool = Fa
     if job.get("error") and job.get("error") != summary:
         lines.append(f"**Erro:** `{_shorten(_redact(job.get('error')), limit=260)}`")
 
-    if kind == "apk_build_debug" and result:
-        apk = result.get("apk") if isinstance(result.get("apk"), dict) else {}
-        publish = result.get("publish") if isinstance(result.get("publish"), dict) else {}
-        validation = result.get("validation") if isinstance(result.get("validation"), dict) else {}
-        latest = publish.get("latest") if isinstance(publish.get("latest"), dict) else {}
-        version = apk.get("versionName") or apk.get("version_name") or result.get("versionName") or latest.get("versionName")
-        version_code = apk.get("versionCode") or apk.get("version_code") or result.get("versionCode") or latest.get("versionCode")
-        filename = apk.get("filename") or apk.get("name") or latest.get("apk")
-        size = apk.get("bytes") or apk.get("size_bytes") or latest.get("bytes")
-        url = _apk_result_url(publish, apk)
-        lines.append("")
-        lines.append("### APK")
-        if version or version_code:
-            label = f"v{version}" if version else "versão desconhecida"
-            if version_code:
-                label += f" · code {version_code}"
-            lines.append(f"**Versão:** `{_shorten(label, limit=90)}`")
-        if filename:
-            lines.append(f"**Arquivo:** `{_shorten(filename, limit=120)}`")
-        if size is not None:
-            lines.append(f"**Tamanho:** `{_format_bytes(size)}`")
-        if url:
-            lines.append(f"**URL:** `{_shorten(url, limit=180)}`")
-        checks = [
-            ("Build", result.get("ok") if result.get("ok") is not None else raw_status == "succeeded"),
-            ("Publicação", publish.get("ok") if publish else None),
-            ("Assinatura", apk.get("signed") if apk else None),
-            ("Validação", validation.get("ok") if validation else result.get("validated")),
-            ("Source ZIP", result.get("source_zip_ok") if result.get("source_zip_ok") is not None else result.get("source_ok")),
-        ]
-        useful_checks = [f"{name}: {_check_text(value)}" for name, value in checks if value is not None]
-        if useful_checks:
-            lines.append("**Validações:** " + " · ".join(useful_checks))
-        if publish and publish.get("ok") is False:
-            detail = publish.get("detail") or publish.get("error") or publish.get("hint")
-            if detail:
-                lines.append(f"**Publicação:** `{_shorten(_redact(detail), limit=260)}`")
-    elif kind == "maintenance_plan" and result:
-        if result.get("scanned") is not None:
-            lines.append(f"**Arquivos analisados:** `{result.get('scanned')}`")
-        if result.get("estimated_reclaimable") is not None:
-            lines.append(f"**Recuperável estimado:** `{_format_bytes(result.get('estimated_reclaimable'))}`")
-        recommendations = result.get("recommendations") if isinstance(result.get("recommendations"), list) else []
-        if recommendations:
-            lines.append("")
-            lines.append("### Sugestões seguras")
-            for item in recommendations[:6]:
-                lines.append(f"- {_shorten(_redact(item), limit=180)}")
-        largest = result.get("largest") if isinstance(result.get("largest"), list) else []
-        if largest:
-            lines.append("")
-            lines.append("### Maiores arquivos vistos")
-            for item in largest[:4]:
-                if isinstance(item, dict):
-                    lines.append(f"- `{_shorten(item.get('path'), limit=80)}` · {_format_bytes(item.get('size'))}")
-    elif kind == "boot_status" and result:
+    if kind == "boot_status" and result:
         checks = [
             ("Script", result.get("exists")),
             ("Executável", result.get("executable")),
@@ -2727,20 +1426,7 @@ def _job_detail_text(job: dict[str, Any] | None, *, include_technical: bool = Fa
             lines.append(f"**Caminho:** `{_shorten(result.get('path'), limit=120)}`")
         if result.get("warning"):
             lines.append(f"**Aviso:** {_shorten(result.get('warning'), limit=220)}")
-    elif kind == "endpoint_probe" and result:
-        probes = result.get("results") if isinstance(result.get("results"), list) else []
-        if probes:
-            lines.append("")
-            lines.append("### Endpoints")
-            for item in probes[:6]:
-                if not isinstance(item, dict):
-                    continue
-                ok = "✅" if item.get("ok") else "❌"
-                status_code = item.get("status") or item.get("error") or "sem status"
-                latency = item.get("latency_ms")
-                suffix = f" · {latency}ms" if latency is not None else ""
-                lines.append(f"- {ok} `{_shorten(item.get('url'), limit=92)}` · {status_code}{suffix}")
-    elif kind in {"log_summary", "log_digest"} and result:
+    elif kind == "log_summary" and result:
         counts = result.get("counts") if isinstance(result.get("counts"), dict) else {}
         if counts:
             top_counts = ", ".join(f"{k}={v}" for k, v in sorted(counts.items(), key=lambda kv: int(kv[1] or 0), reverse=True)[:8] if v)
@@ -2759,14 +1445,6 @@ def _job_detail_text(job: dict[str, Any] | None, *, include_technical: bool = Fa
             lines.append("### Recentes importantes")
             for item in recent[-5:]:
                 lines.append(f"- {_shorten(_redact(item), limit=170)}")
-    elif kind in {"zip_validate", "zip_audit"} and result:
-        lines.append(f"**ZIP:** `{_shorten(result.get('filename') or 'arquivo', limit=80)}` · `{result.get('files', 0)}` arquivo(s) · risco `{result.get('risk', 'n/a')}`")
-        errors = result.get("errors") if isinstance(result.get("errors"), list) else []
-        warnings = result.get("warnings") if isinstance(result.get("warnings"), list) else []
-        if errors:
-            lines.append("**Erros:** " + "; ".join(_shorten(_redact(e), limit=120) for e in errors[:5]))
-        if warnings:
-            lines.append("**Avisos:** " + "; ".join(_shorten(_redact(w), limit=120) for w in warnings[:5]))
 
     if include_technical:
         _append_job_technical_lines(lines, job=job, result=result)
@@ -2786,21 +1464,19 @@ def _worker_detail_text(worker: dict[str, Any] | None) -> str:
     version = _agent_version_label(worker.get("version"))
     roles = [str(role) for role in (worker.get("roles") or []) if role]
     caps = [str(role) for role in (worker.get("capabilities") or []) if role]
-    supported = [str(task) for task in (worker.get("supported_tasks") or worker.get("supportedTasks") or worker.get("appJobs") or []) if task]
+    supported = [str(task) for task in (worker.get("supported_tasks") or worker.get("supportedTasks") or []) if task]
     lines = [
         f"## 📱 {name}",
         f"**Estado:** {online} · visto {seen}",
         f"**Versão:** `{version}`",
         f"**Perfil:** {_worker_profile_label(worker)}",
         f"**Modo:** {_worker_runtime_label(worker)}",
-        f"**Push:** {_core_worker_push_status_text(worker_id)}",
         f"**Bateria:** {_battery_text(worker)}",
         f"**Rede:** {_network_text(worker)}",
         f"**Scripts:** {_script_health_label(worker)}",
         f"**Boot automático:** {_boot_health_label(worker)}",
         f"**Canal wake:** {_wake_channel_text(worker) or 'não reportado'}",
         f"**Runtime:** {_runtime_health_label(worker)}",
-        f"**APK interno:** {_core_worker_app_runtime_detail_text(worker_id)}",
         "",
         "### Funções",
         _role_text(roles, limit=16),
@@ -2922,7 +1598,6 @@ class WorkerRolesEditorView(discord.ui.LayoutView):
             discord.SelectOption(label="Normal", value="midia", description="Perfil recomendado", emoji="🎧", default=self.profile == "midia"),
             discord.SelectOption(label="Completo", value="completo", description="Mídia + manutenção", emoji="🧰", default=self.profile == "completo"),
             discord.SelectOption(label="Turbo", value="turbo", description="Ajuda máxima para acelerar a VPS", emoji="⚡", default=self.profile == "turbo"),
-            discord.SelectOption(label="Bedrock", value="bedrock", description="Minecraft Bedrock futuro", emoji="🧱", default=self.profile == "bedrock"),
         ]
 
     def _feature_options(self) -> list[discord.SelectOption]:
@@ -3166,18 +1841,9 @@ class WorkersPanelView(discord.ui.LayoutView):
             return None
 
         def score(worker: dict[str, Any]) -> tuple[Any, ...]:
-            runtime_kind = str(worker.get("runtime_kind") or "").lower()
-            source = str(worker.get("source") or "").lower()
-            is_apk = runtime_kind == "apk" or source.startswith("core-worker-apk")
-            status = worker.get("status") if isinstance(worker.get("status"), dict) else {}
-            builder = status.get("apk_self_builder") if isinstance(status.get("apk_self_builder"), dict) else {}
-            caps = {str(item) for item in worker.get("capabilities") or []}
-            builder_ready = bool(builder.get("ready")) or "apk-builder" in caps
             return (
                 1 if worker.get("online") else 0,
                 1 if worker.get("enabled") is not False else 0,
-                1 if (is_apk and builder_ready) else 0,
-                1 if is_apk else 0,
                 float(worker.get("last_seen") or 0),
             )
 
@@ -3208,15 +1874,6 @@ class WorkersPanelView(discord.ui.LayoutView):
         physical_id = str(members[0].get("physical_worker_id") or members[0].get("parent_worker_id") or members[0].get("worker_id") or "").strip()
         return next((item for item in members if str(item.get("worker_id") or "") == physical_id), None)
 
-    @staticmethod
-    def _group_apk(members: list[dict[str, Any]]) -> dict[str, Any] | None:
-        for item in members:
-            runtime_kind = str(item.get("runtime_kind") or "").lower()
-            source = str(item.get("source") or "").lower()
-            if runtime_kind == "apk" or source.startswith("core-worker-apk"):
-                return item
-        return None
-
     def _group_display_name(self, members: list[dict[str, Any]]) -> str:
         parent = self._group_parent(members)
         preferred = self._preferred_runtime(members) or {}
@@ -3234,8 +1891,6 @@ class WorkersPanelView(discord.ui.LayoutView):
         return workers
 
     def _has_legacy_worker(self) -> bool:
-        if CORE_WORKER_APK_REPLACES_TERMUX:
-            return False
         return bool(self.snapshot.configured and self.snapshot.online and not _has_online_registry_worker(self.snapshot))
 
     def _worker_choices_exist(self) -> bool:
@@ -3311,17 +1966,10 @@ class WorkersPanelView(discord.ui.LayoutView):
             if not worker_id:
                 continue
             name = _shorten(self._group_display_name(members), limit=80)
-            apk = self._group_apk(members)
             parent = self._group_parent(members)
             details: list[str] = []
-            if apk is not None:
-                apk_caps = {str(item) for item in apk.get("capabilities") or []}
-                details.append("APK pronto" if apk.get("online") and "apk-builder" in apk_caps else ("APK online" if apk.get("online") else "APK offline"))
             if parent is not None:
                 details.append("Termux" if parent.get("online") else "Termux offline")
-            model = str((apk or {}).get("name") or "").strip()
-            if model and model.lower() != name.lower():
-                details.insert(0, model)
             online = any(bool(item.get("online")) for item in members)
             options.append(discord.SelectOption(
                 label=name[:100],
@@ -3353,12 +2001,9 @@ class WorkersPanelView(discord.ui.LayoutView):
         if self._selected_is_legacy():
             status = self.snapshot.status if isinstance(self.snapshot.status, dict) else {}
             supported = _task_set(status.get("supported_tasks"))
-            # O phone-worker direto continua sendo o builder/agent mesmo sem celular
-            # pareado pelo APK. Manter ações essenciais visíveis evita regressão
-            # quando o registry ainda mostra "nenhum celular pareado".
             legacy_direct = {
                 "ping", "status", "worker_self_check", "diagnostic_basic",
-                "worker_logs", "worker_update", "apk_build_debug", "apk_publish_last",
+                "worker_logs", "worker_update",
                 "boot_status", "boot_repair", "service_status", "service_start",
                 "service_stop", "service_restart", "network_probe", "tailscale_status",
             }
@@ -3366,7 +2011,7 @@ class WorkersPanelView(discord.ui.LayoutView):
         worker = self._selected_worker()
         if not worker:
             return set()
-        supported = _task_set(worker.get("supported_tasks")) or _task_set(worker.get("supportedTasks")) or _task_set(worker.get("appJobs"))
+        supported = _task_set(worker.get("supported_tasks")) or _task_set(worker.get("supportedTasks"))
         if not supported:
             health = worker.get("health") if isinstance(worker.get("health"), dict) else {}
             status = worker.get("status") if isinstance(worker.get("status"), dict) else {}
@@ -3375,7 +2020,6 @@ class WorkersPanelView(discord.ui.LayoutView):
                 or _task_set(health.get("supportedTasks"))
                 or _task_set(status.get("supported_tasks"))
                 or _task_set(status.get("supportedTasks"))
-                or _task_set(status.get("appJobs"))
             )
         # None = worker registrado antigo/externo sem declarar suporte; manter ações visíveis.
         return supported or None
@@ -3397,71 +2041,6 @@ class WorkersPanelView(discord.ui.LayoutView):
         if selected_worker is not None:
             specs.extend([
                 {"label": "Detalhes do celular", "value": "_worker_details", "description": "Resumo completo", "emoji": "📱", "panel_action": "details", "category": "quick"},
-                {"label": "Testar runtime APK", "value": "_apk_internal_test", "description": "Agenda jobs internos seguros", "emoji": "🧪", "panel_action": "apk_internal_test", "category": "quick"},
-                {"label": "Atualizar runtime", "value": "_apk_refresh_runtime", "description": "Heartbeat/status agora", "emoji": "🔄", "panel_action": "apk_refresh_runtime", "category": "apk", "apk_job_type": "apk_refresh_runtime"},
-                {"label": "Pacote de status", "value": "_apk_force_status_bundle", "description": "Bundle completo do APK", "emoji": "📦", "panel_action": "apk_force_status_bundle", "category": "apk", "apk_job_type": "apk_force_status_bundle"},
-                {"label": "Testar notificação", "value": "_apk_test_notification", "description": "Notificação local segura", "emoji": "🔔", "panel_action": "apk_test_notification", "category": "apk", "apk_job_type": "apk_test_notification"},
-                {"label": "Reparar estado local", "value": "_apk_repair_local_state", "description": "Limpa erro transitório", "emoji": "🛠️", "panel_action": "apk_repair_local_state", "category": "apk", "apk_job_type": "apk_repair_local_state"},
-                {"label": "Limpar histórico", "value": "_apk_reset_job_history", "description": "Histórico local de jobs", "emoji": "🧾", "panel_action": "apk_reset_job_history", "category": "apk", "apk_job_type": "apk_reset_job_history"},
-                {"label": "Limpar cache APK", "value": "_apk_trim_cache", "description": "Cache interno pequeno", "emoji": "🧹", "panel_action": "apk_trim_cache", "category": "apk", "apk_job_type": "apk_trim_cache"},
-                {"label": "Limpar updates APK", "value": "_apk_update_storage_cleanup", "description": "Instaladores/staging antigos", "emoji": "🗑️", "panel_action": "apk_update_storage_cleanup", "category": "apk", "apk_job_type": "apk_update_storage_cleanup"},
-                {"label": "Sincronizar perfil", "value": "_apk_sync_profile_now", "description": "Perfil do APK", "emoji": "👤", "panel_action": "apk_sync_profile_now", "category": "apk", "apk_job_type": "apk_sync_profile_now"},
-                {"label": "Verificar update", "value": "_apk_verify_update_state", "description": "Manifesto/latest.json", "emoji": "⬆️", "panel_action": "apk_verify_update_state", "category": "apk", "apk_job_type": "apk_verify_update_state"},
-                {"label": "Worker nativo", "value": "_apk_native_worker_status", "description": "Heartbeat direto do APK", "emoji": "📡", "panel_action": "apk_native_worker_status", "category": "apk", "apk_job_type": "apk_native_worker_status"},
-                {"label": "Boot nativo", "value": "_apk_native_boot_status", "description": "Sem Termux:Boot", "emoji": "🚀", "panel_action": "apk_native_boot_status", "category": "apk", "apk_job_type": "apk_native_boot_status"},
-                {"label": "Shell APK", "value": "_apk_local_shell_probe", "description": "Allowlist no sandbox", "emoji": "🧰", "panel_action": "apk_local_shell_probe", "category": "apk", "apk_job_type": "apk_local_shell_probe"},
-                {"label": "Python APK", "value": "_apk_python_runtime_probe", "description": "Health check Python", "emoji": "🐍", "panel_action": "apk_python_runtime_probe", "category": "apk", "apk_job_type": "apk_python_runtime_probe"},
-                {"label": "Python runtime", "value": "_apk_python_runtime_info", "description": "Versão e módulos internos", "emoji": "🐍", "panel_action": "apk_python_runtime_info", "category": "apk", "apk_job_type": "apk_python_runtime_info"},
-                {"label": "Python status", "value": "_apk_python_status_bundle", "description": "Bundle gerado pelo Python", "emoji": "📦", "panel_action": "apk_python_status_bundle", "category": "apk", "apk_job_type": "apk_python_status_bundle"},
-                {"label": "Python storage", "value": "_apk_python_storage_check", "description": "Armazenamento via Python", "emoji": "💾", "panel_action": "apk_python_storage_check", "category": "apk", "apk_job_type": "apk_python_storage_check"},
-                {"label": "Python logs", "value": "_apk_python_log_summary", "description": "Resumo local de jobs", "emoji": "🧾", "panel_action": "apk_python_log_summary", "category": "apk", "apk_job_type": "apk_python_log_summary"},
-                {"label": "Python rede", "value": "_apk_python_network_diagnostic", "description": "Diagnóstico de rede Python", "emoji": "🌐", "panel_action": "apk_python_network_diagnostic", "category": "apk", "apk_job_type": "apk_python_network_diagnostic"},
-                {"label": "Python arquivos", "value": "_apk_python_runtime_files_check", "description": "Runtime/sandbox internos", "emoji": "📁", "panel_action": "apk_python_runtime_files_check", "category": "apk", "apk_job_type": "apk_python_runtime_files_check"},
-                {"label": "Linux runtime", "value": "_apk_linux_runtime_probe", "description": "Base Linux interna", "emoji": "🐧", "panel_action": "apk_linux_runtime_probe", "category": "apk", "apk_job_type": "apk_linux_runtime_probe"},
-                {"label": "Linux rootfs", "value": "_apk_linux_rootfs_probe", "description": "Rootfs experimental", "emoji": "📦", "panel_action": "apk_linux_rootfs_probe", "category": "apk", "apk_job_type": "apk_linux_rootfs_probe"},
-                {"label": "Rootfs status", "value": "_apk_core_linux_rootfs_status", "description": "Estado rootfs interno", "emoji": "📦", "panel_action": "apk_core_linux_rootfs_status", "category": "apk", "apk_job_type": "apk_core_linux_rootfs_status"},
-                {"label": "Preparar rootfs", "value": "_apk_core_linux_rootfs_prepare", "description": "Scaffold validável", "emoji": "🧱", "panel_action": "apk_core_linux_rootfs_prepare", "category": "apk", "apk_job_type": "apk_core_linux_rootfs_prepare"},
-                {"label": "Validar rootfs", "value": "_apk_core_linux_rootfs_validate", "description": "Manifesto e layout", "emoji": "✅", "panel_action": "apk_core_linux_rootfs_validate", "category": "apk", "apk_job_type": "apk_core_linux_rootfs_validate"},
-                {"label": "Reparar rootfs", "value": "_apk_core_linux_rootfs_repair", "description": "Recria scaffold seguro", "emoji": "🩹", "panel_action": "apk_core_linux_rootfs_repair", "category": "apk", "apk_job_type": "apk_core_linux_rootfs_repair"},
-                {"label": "Limpar staging rootfs", "value": "_apk_core_linux_rootfs_clean_staging", "description": "Preserva rootfs ativa", "emoji": "🧹", "panel_action": "apk_core_linux_rootfs_clean_staging", "category": "apk", "apk_job_type": "apk_core_linux_rootfs_clean_staging"},
-                {"label": "Import rootfs", "value": "_apk_core_linux_rootfs_import_status", "description": "Estado da importação real", "emoji": "📥", "panel_action": "apk_core_linux_rootfs_import_status", "category": "apk", "apk_job_type": "apk_core_linux_rootfs_import_status"},
-                {"label": "Validar rootfs real", "value": "_apk_core_linux_rootfs_import_validate", "description": "Valida rootfs importado", "emoji": "✅", "panel_action": "apk_core_linux_rootfs_import_validate", "category": "apk", "apk_job_type": "apk_core_linux_rootfs_import_validate"},
-                {"label": "Runner preflight", "value": "_apk_core_linux_runner_preflight", "description": "Requisitos sem iniciar", "emoji": "🧭", "panel_action": "apk_core_linux_runner_preflight", "category": "apk", "apk_job_type": "apk_core_linux_runner_preflight"},
-                {"label": "Cancelar import rootfs", "value": "_apk_core_linux_rootfs_import_abort", "description": "Limpa staging da importação", "emoji": "🧹", "panel_action": "apk_core_linux_rootfs_import_abort", "category": "apk", "apk_job_type": "apk_core_linux_rootfs_import_abort"},
-                {"label": "Box64", "value": "_apk_linux_box64_probe", "description": "Camada x86_64 futura", "emoji": "🧱", "panel_action": "apk_linux_box64_probe", "category": "apk", "apk_job_type": "apk_linux_box64_probe"},
-                {"label": "Linux preparar", "value": "_apk_linux_prepare_directories", "description": "Diretórios e planos", "emoji": "🗂️", "panel_action": "apk_linux_prepare_directories", "category": "apk", "apk_job_type": "apk_linux_prepare_directories"},
-                {"label": "Linux plano", "value": "_apk_linux_generate_setup_plan", "description": "Setup sem download", "emoji": "🧭", "panel_action": "apk_linux_generate_setup_plan", "category": "apk", "apk_job_type": "apk_linux_generate_setup_plan"},
-                {"label": "Provisioner", "value": "_apk_linux_provisioner_probe", "description": "Plano rootfs/Box64", "emoji": "🐧", "panel_action": "apk_linux_provisioner_probe", "category": "apk", "apk_job_type": "apk_linux_provisioner_probe"},
-                {"label": "Executor nativo", "value": "_apk_core_linux_native_executor_probe", "description": "Binário embutido do app", "emoji": "🧬", "panel_action": "apk_core_linux_native_executor_probe", "category": "apk", "apk_job_type": "apk_core_linux_native_executor_probe"},
-                {"label": "Testar executor", "value": "_apk_core_linux_native_executor_test", "description": "Teste allowlist do executor", "emoji": "🧪", "panel_action": "apk_core_linux_native_executor_test", "category": "apk", "apk_job_type": "apk_core_linux_native_executor_test"},
-                {"label": "Reparar Linux", "value": "_apk_core_linux_internal_repair", "description": "Recria estado interno", "emoji": "🩹", "panel_action": "apk_core_linux_internal_repair", "category": "apk", "apk_job_type": "apk_core_linux_internal_repair"},
-                {"label": "Bedrock reqs", "value": "_apk_minecraft_bedrock_requirements", "description": "RAM/storage/Ubuntu", "emoji": "⛏️", "panel_action": "apk_minecraft_bedrock_requirements", "category": "apk", "apk_job_type": "apk_minecraft_bedrock_requirements"},
-                {"label": "Bedrock plano", "value": "_apk_minecraft_bedrock_install_plan", "description": "Instalação assistida", "emoji": "🧾", "panel_action": "apk_minecraft_bedrock_install_plan", "category": "apk", "apk_job_type": "apk_minecraft_bedrock_install_plan"},
-                {"label": "Bedrock props", "value": "_apk_minecraft_bedrock_properties_template", "description": "Template server.properties", "emoji": "⚙️", "panel_action": "apk_minecraft_bedrock_properties_template", "category": "apk", "apk_job_type": "apk_minecraft_bedrock_properties_template"},
-                {"label": "Bedrock status", "value": "_apk_minecraft_bedrock_status", "description": "Arquivos do servidor", "emoji": "🟫", "panel_action": "apk_minecraft_bedrock_status", "category": "apk", "apk_job_type": "apk_minecraft_bedrock_status"},
-                {"label": "Bedrock preparar", "value": "_apk_minecraft_bedrock_prepare_files", "description": "server.properties e planos", "emoji": "🧱", "panel_action": "apk_minecraft_bedrock_prepare_files", "category": "apk", "apk_job_type": "apk_minecraft_bedrock_prepare_files"},
-                {"label": "Bedrock start", "value": "_apk_minecraft_bedrock_start_plan", "description": "Plano de início seguro", "emoji": "▶️", "panel_action": "apk_minecraft_bedrock_start_plan", "category": "apk", "apk_job_type": "apk_minecraft_bedrock_start_plan"},
-                {"label": "Bedrock stop", "value": "_apk_minecraft_bedrock_stop_plan", "description": "Plano de parada segura", "emoji": "⏹️", "panel_action": "apk_minecraft_bedrock_stop_plan", "category": "apk", "apk_job_type": "apk_minecraft_bedrock_stop_plan"},
-                {"label": "Bedrock logs", "value": "_apk_minecraft_bedrock_logs_status", "description": "Estado dos logs", "emoji": "📄", "panel_action": "apk_minecraft_bedrock_logs_status", "category": "apk", "apk_job_type": "apk_minecraft_bedrock_logs_status"},
-                {"label": "Bedrock validar", "value": "_apk_minecraft_bedrock_validate_device", "description": "RAM/storage antes de instalar", "emoji": "✅", "panel_action": "apk_minecraft_bedrock_validate_device", "category": "apk", "apk_job_type": "apk_minecraft_bedrock_validate_device"},
-                {"label": "Bedrock instalador", "value": "_apk_minecraft_bedrock_installer_status", "description": "Etapas assistidas", "emoji": "🧭", "panel_action": "apk_minecraft_bedrock_installer_status", "category": "apk", "apk_job_type": "apk_minecraft_bedrock_installer_status"},
-                {"label": "Bedrock ambiente", "value": "_apk_minecraft_bedrock_prepare_environment_plan", "description": "Prepara plano seguro", "emoji": "🗂️", "panel_action": "apk_minecraft_bedrock_prepare_environment_plan", "category": "apk", "apk_job_type": "apk_minecraft_bedrock_prepare_environment_plan"},
-                {"label": "Bedrock manifesto", "value": "_apk_minecraft_bedrock_download_manifest", "description": "Downloads sem baixar", "emoji": "📜", "panel_action": "apk_minecraft_bedrock_download_manifest", "category": "apk", "apk_job_type": "apk_minecraft_bedrock_download_manifest"},
-                {"label": "Bedrock preflight", "value": "_apk_minecraft_bedrock_final_preflight", "description": "Últimos bloqueios", "emoji": "🛫", "panel_action": "apk_minecraft_bedrock_final_preflight", "category": "apk", "apk_job_type": "apk_minecraft_bedrock_final_preflight"},
-                {"label": "Bedrock runtime", "value": "_apk_minecraft_bedrock_runtime_status", "description": "Runner assistido", "emoji": "🟢", "panel_action": "apk_minecraft_bedrock_runtime_status", "category": "apk", "apk_job_type": "apk_minecraft_bedrock_runtime_status"},
-                {"label": "Iniciar Bedrock", "value": "_apk_minecraft_bedrock_runtime_start", "description": "Ativa serviço assistido", "emoji": "▶️", "panel_action": "apk_minecraft_bedrock_runtime_start", "category": "apk", "apk_job_type": "apk_minecraft_bedrock_runtime_start"},
-                {"label": "Parar Bedrock", "value": "_apk_minecraft_bedrock_runtime_stop", "description": "Para runtime assistido", "emoji": "⏹️", "panel_action": "apk_minecraft_bedrock_runtime_stop", "category": "apk", "apk_job_type": "apk_minecraft_bedrock_runtime_stop"},
-                {"label": "Logs runtime", "value": "_apk_minecraft_bedrock_runtime_logs", "description": "Logs do runner", "emoji": "📄", "panel_action": "apk_minecraft_bedrock_runtime_logs", "category": "apk", "apk_job_type": "apk_minecraft_bedrock_runtime_logs"},
-                {"label": "Runner status", "value": "_apk_minecraft_bedrock_runner_status", "description": "Estado real do processo", "emoji": "🟢", "panel_action": "apk_minecraft_bedrock_runner_status", "category": "apk", "apk_job_type": "apk_minecraft_bedrock_runner_status"},
-                {"label": "Runner preflight", "value": "_apk_minecraft_bedrock_runner_preflight", "description": "Bloqueios para iniciar", "emoji": "🛫", "panel_action": "apk_minecraft_bedrock_runner_preflight", "category": "apk", "apk_job_type": "apk_minecraft_bedrock_runner_preflight"},
-                {"label": "Console tail", "value": "_apk_minecraft_bedrock_console_tail", "description": "Últimas linhas do console", "emoji": "💬", "panel_action": "apk_minecraft_bedrock_console_tail", "category": "apk", "apk_job_type": "apk_minecraft_bedrock_console_tail"},
-                {"label": "Reparar runtime", "value": "_apk_minecraft_bedrock_runtime_repair", "description": "Recria fila/logs sem apagar mundos", "emoji": "🩹", "panel_action": "apk_minecraft_bedrock_runtime_repair", "category": "apk", "apk_job_type": "apk_minecraft_bedrock_runtime_repair"},
-                {"label": "Runtime persist.", "value": "_apk_runtime_foreground_probe", "description": "Serviço com notificação", "emoji": "🟢", "panel_action": "apk_runtime_foreground_probe", "category": "apk", "apk_job_type": "apk_runtime_foreground_probe"},
-                {"label": "Ativar persist.", "value": "_apk_runtime_foreground_start", "description": "Inicia foreground runtime", "emoji": "▶️", "panel_action": "apk_runtime_foreground_start", "category": "apk", "apk_job_type": "apk_runtime_foreground_start"},
-                {"label": "Parar persist.", "value": "_apk_runtime_foreground_stop", "description": "Para foreground runtime", "emoji": "⏹️", "panel_action": "apk_runtime_foreground_stop", "category": "apk", "apk_job_type": "apk_runtime_foreground_stop"},
-                {"label": "Linux estratégia", "value": "_apk_linux_strategy_plan", "description": "Core Linux vs fallback", "emoji": "🧭", "panel_action": "apk_linux_strategy_plan", "category": "apk", "apk_job_type": "apk_linux_strategy_plan"},
-                {"label": "Linux manifesto", "value": "_apk_linux_manifest_plan", "description": "Plano de downloads", "emoji": "📜", "panel_action": "apk_linux_manifest_plan", "category": "apk", "apk_job_type": "apk_linux_manifest_plan"},
-                {"label": "Bedrock assist.", "value": "_apk_minecraft_bedrock_assisted_install_plan", "description": "Plano assistido seguro", "emoji": "🧱", "panel_action": "apk_minecraft_bedrock_assisted_install_plan", "category": "apk", "apk_job_type": "apk_minecraft_bedrock_assisted_install_plan"},
                 {"label": "Renomear celular", "value": "_rename_worker", "description": "Troca o nome exibido", "emoji": "✏️", "panel_action": "rename", "category": "organize"},
                 {"label": "Editar funções", "value": "_edit_roles", "description": "Perfil + extras/remoções", "emoji": "🧩", "panel_action": "roles", "category": "organize"},
             ])
@@ -3479,10 +2058,7 @@ class WorkersPanelView(discord.ui.LayoutView):
 
         def add_if_visible(spec: dict[str, Any]) -> None:
             value = str(spec.get("value") or "")
-            if value not in WORKER_PANEL_ACTION_VALUES or spec.get("apk_job_type") or spec.get("category") == "apk":
-                return
-            apk_job_type = _core_worker_app_normalize_job_type(spec.get("apk_job_type")) if spec.get("apk_job_type") else ""
-            if apk_job_type and supported is not None and apk_job_type not in supported:
+            if value not in WORKER_PANEL_ACTION_VALUES:
                 return
             specs_by_value.setdefault(value, dict(spec))
 
@@ -3553,7 +2129,6 @@ class WorkersPanelView(discord.ui.LayoutView):
         summary = (snapshot.registry_snapshot or {}).get("summary") if isinstance(snapshot.registry_snapshot, dict) else {}
         queued = int((summary or {}).get('jobs_queued') or 0)
         running = int((summary or {}).get('jobs_running') or 0)
-        registered = int((summary or {}).get('registered') or 0)
         online = int((summary or {}).get('online') or 0)
         pairings = int((summary or {}).get('pairings_active') or 0)
         queue_label = "livre"
@@ -3629,48 +2204,10 @@ class WorkersPanelView(discord.ui.LayoutView):
             components.append(discord.ui.ActionRow(refresh, connect))
         else:
             components.append(discord.ui.ActionRow(refresh, connect))
-        if not _ssh_transport_enabled() and not CORE_WORKER_APK_REPLACES_TERMUX and not _snapshot_has_online_worker(snapshot):
+        if not _ssh_transport_enabled() and not _snapshot_has_online_worker(snapshot):
             components.append(discord.ui.ActionRow(wake))
         container = discord.ui.Container(*components, accent_color=snapshot.accent)
         self.add_item(container)
-
-    def _physical_build_line(self, members: list[dict[str, Any]]) -> str:
-        registry = self.snapshot.registry_snapshot if isinstance(self.snapshot.registry_snapshot, dict) else {}
-        jobs = [item for item in (registry.get("jobs") or []) if isinstance(item, dict)]
-        member_ids = {str(item.get("worker_id") or "") for item in members}
-        physical_ids = {self._physical_worker_id(item) for item in members}
-        candidates: list[dict[str, Any]] = []
-        for job in jobs:
-            if str(job.get("type") or "").replace("-", "_") != "apk_build_debug":
-                continue
-            if str(job.get("status") or "") not in {"queued", "running"}:
-                continue
-            owner = str(job.get("worker_id") or job.get("target_worker_id") or job.get("preferred_worker_id") or "")
-            if owner not in member_ids and owner not in physical_ids:
-                continue
-            candidates.append(job)
-        if not candidates:
-            return ""
-        job = max(candidates, key=lambda item: float(item.get("updated_at") or item.get("created_at") or 0.0))
-        version = _shorten(job.get("versionName") or "nova versão", limit=24)
-        status = str(job.get("status") or "queued")
-        owner = str(job.get("worker_id") or job.get("target_worker_id") or "")
-        owner_runtime = next((item for item in members if str(item.get("worker_id") or "") == owner), {})
-        owner_is_apk = str(owner_runtime.get("runtime_kind") or "").lower() == "apk" or str(owner_runtime.get("source") or "").lower().startswith("core-worker-apk")
-        stage = str(job.get("progress_stage") or "").lower()
-        if status == "running" and owner_is_apk:
-            if "publish" in stage:
-                activity = "publicando"
-            elif "result" in stage or "final" in stage:
-                activity = "finalizando"
-            elif any(word in stage for word in ("gradle", "compil", "assembl", "building")):
-                activity = "compilando"
-            else:
-                activity = "preparando ambiente"
-            return f"**Build:** APK `{version}` · {activity}"
-        if status == "running":
-            return f"**Build:** APK `{version}` · usando Termux"
-        return f"**Build:** APK `{version}` · na fila"
 
     def _selected_worker_lines(self, snapshot: WorkerSnapshot) -> list[str]:
         if snapshot.registry_error:
@@ -3699,7 +2236,6 @@ class WorkersPanelView(discord.ui.LayoutView):
         elif worker:
             members = self._physical_group_for_worker_id(str(worker.get("worker_id") or "")) or [worker]
             parent = self._group_parent(members)
-            apk = self._group_apk(members)
             online = any(bool(item.get("online")) for item in members)
             icon = "🟢" if online else "🔴"
             name = _shorten(self._group_display_name(members), limit=36)
@@ -3715,46 +2251,16 @@ class WorkersPanelView(discord.ui.LayoutView):
                 if not _connection_observation(worker)["reverse_ok"]:
                     lines.append("-# A recuperação é automática enquanto Termux executa. Se o app foi encerrado, abra-o no telefone.")
 
-            if apk is not None:
-                apk_caps = {str(item) for item in apk.get("capabilities") or []}
-                apk_status = apk.get("status") if isinstance(apk.get("status"), dict) else {}
-                apk_builder = apk_status.get("apk_self_builder") if isinstance(apk_status.get("apk_self_builder"), dict) else {}
-                apk_version = _shorten(apk.get("version") or "sem versão", limit=24)
-                checked_at = _telemetry_epoch(apk_builder.get("checkedAt") or apk_builder.get("updatedAt"))
-                readiness_max_age = max(60.0, min(
-                    1800.0,
-                    _env_float("CORE_WORKER_APK_BUILDER_READINESS_MAX_AGE_SECONDS", 360.0),
-                ))
-                received_ready_at = _telemetry_epoch(apk.get("apk_builder_last_ready_at"))
-                readiness_fresh = (
-                    checked_at > 0.0 and 0.0 <= time.time() - checked_at <= readiness_max_age
-                ) or (
-                    received_ready_at > 0.0
-                    and 0.0 <= time.time() - received_ready_at <= readiness_max_age
-                )
-                if apk.get("online") and "apk-builder" in apk_caps and bool(apk_builder.get("ready")) and readiness_fresh:
-                    apk_state = "Principal · autobuild pronto"
-                elif apk.get("online"):
-                    apk_state = "Online · preparando ambiente"
-                else:
-                    apk_state = "Indisponível"
-                lines.append(f"**APK `{apk_version}`** · {apk_state}")
             if parent is not None:
                 parent_version = _agent_version_label(parent.get("version"))
                 parent_state = "Online" if parent.get("online") else "Offline"
                 lines.append(f"**Termux `{parent_version}`** · {parent_state}")
 
             lines.append(f"**Aparelho:** {_physical_telemetry_text(members)}")
-            build_line = self._physical_build_line(members)
-            if build_line:
-                lines.append(build_line)
             if len(members) <= 1:
                 queue_text = _queue_status_text(worker)
                 if queue_text:
                     lines.append(f"**Fila:** {queue_text}")
-            model = str((apk or {}).get("name") or "").strip()
-            if model and model.lower() != name.lower():
-                lines.append(f"-# Modelo: {model}")
         elif self._selected_is_legacy():
             version = _shorten((snapshot.status or {}).get("version") or "sem versão", limit=24)
             lines[0] = f"## 🟢 {_shorten(snapshot.name or 'phone-worker direto', limit=36)}"
@@ -3876,45 +2382,6 @@ class WorkersPanelView(discord.ui.LayoutView):
             summary=str(spec.get("summary") or spec.get("label") or action),
         )
 
-    async def _queue_apk_internal_runtime_test(self, interaction: discord.Interaction) -> None:
-        await safe_defer_interaction(interaction, thinking=False, log=logger, label="workers.apk_job")
-        worker = self._selected_worker()
-        worker_id = str((worker or {}).get("worker_id") or "").strip()
-        result = await asyncio.to_thread(_queue_core_worker_app_internal_runtime_test, worker_id)
-        if result.get("ok"):
-            created = int(result.get("created") or 0)
-            note = f"🧪 Teste do runtime APK agendado: {created} job(s) interno(s). Abra/aguarde o app sincronizar."
-        else:
-            note = f"⚠️ Não consegui agendar teste do runtime APK: {_shorten(result.get('error'), limit=120)}"
-        self.snapshot = await self.cog._collect_workers_snapshot(action_note=note)
-        self._ensure_selected_worker()
-        self._rebuild_layout()
-        await self._edit_panel_after_response(interaction)
-        await self._send_ephemeral(interaction, note)
-
-    async def _queue_apk_manual_job(self, interaction: discord.Interaction, job_type: str, *, label: str = "job APK") -> None:
-        await safe_defer_interaction(interaction, thinking=False, log=logger, label="workers.apk_job")
-        worker = self._selected_worker()
-        worker_id = str((worker or {}).get("worker_id") or "").strip()
-        payload: dict[str, Any] = {}
-        if job_type in {"apk_sync_profile_now", "apk_sync_profile"} and isinstance(worker, dict):
-            payload["profile"] = _normalize_worker_profile((worker.get("profile") or (worker.get("status") if isinstance(worker.get("status"), dict) else {}).get("profile") or "midia"), default="midia")
-        result = await asyncio.to_thread(_queue_core_worker_app_manual_job, worker_id, job_type, payload=payload, reason="workers-panel-apk-command")
-        if result.get("ok"):
-            if result.get("alreadyPending"):
-                note = f"📲 {label}: já estava pendente no APK. Abra/aguarde o app sincronizar."
-            elif result.get("alreadyRunning"):
-                note = f"📲 {label}: já está rodando no APK. Aguarde o resultado."
-            else:
-                note = f"📲 {label} agendado no APK. Abra/aguarde o app sincronizar."
-        else:
-            note = f"⚠️ Não consegui agendar {label}: {_shorten(result.get('error'), limit=120)}"
-        self.snapshot = await self.cog._collect_workers_snapshot(action_note=note)
-        self._ensure_selected_worker()
-        self._rebuild_layout()
-        await self._edit_panel_after_response(interaction)
-        await self._send_ephemeral(interaction, note)
-
     async def _edit_panel_after_response(self, interaction: discord.Interaction) -> None:
         await safe_edit_original_or_message(
             interaction,
@@ -4024,7 +2491,7 @@ class WorkersPanelView(discord.ui.LayoutView):
             )
             profile = discord.ui.TextInput(
                 label="Perfil",
-                placeholder="leve, midia, completo, turbo ou bedrock",
+                placeholder="leve, midia, completo ou turbo",
                 default="midia",
                 min_length=3,
                 max_length=16,
@@ -4125,89 +2592,6 @@ class WorkersPanelView(discord.ui.LayoutView):
         return str(worker_id or "")
 
 
-    def _read_vps_logs_payload_sync(self, *, max_bytes: int = 220_000) -> dict[str, Any]:
-        root = _repo_root()
-        candidates = [root / "logs" / "updater.log", root / "logs" / "bot.log"]
-        parts: list[str] = []
-        remaining = max(16_000, max_bytes)
-        for path in candidates:
-            if remaining <= 0:
-                break
-            if not path.is_file():
-                continue
-            try:
-                raw = path.read_bytes()[-remaining:]
-                text = raw.decode("utf-8", errors="replace")
-            except Exception as exc:
-                text = f"[falha lendo {path.name}: {type(exc).__name__}: {exc}]"
-            parts.append(f"===== {path.name} =====\n{text}")
-            remaining -= len(text.encode("utf-8", errors="ignore"))
-        if not parts:
-            parts.append("sem logs locais encontrados em logs/updater.log ou logs/bot.log")
-        return {"text": "\n\n".join(parts)[-max_bytes:], "max_recent": 18, "max_top": 14, "source": "vps_logs_auto"}
-
-    def _latest_update_zip_payload_sync(self) -> dict[str, Any]:
-        root = _repo_root()
-        candidates: list[Path] = []
-        for base in (root / "data", root / "logs", root):
-            if not base.exists():
-                continue
-            try:
-                candidates.extend([p for p in base.rglob("*.zip") if p.is_file() and "core-worker-app/releases" not in str(p)])
-            except Exception:
-                continue
-        candidates.sort(key=lambda p: p.stat().st_mtime if p.exists() else 0, reverse=True)
-        if not candidates:
-            raise RuntimeError("nenhum ZIP recente encontrado para auditar")
-        path = candidates[0]
-        raw = path.read_bytes()
-        if len(raw) > 24 * 1024 * 1024:
-            raise RuntimeError(f"ZIP recente grande demais para payload seguro: {path.name}")
-        return {"filename": path.name, "data_b64": base64.b64encode(raw).decode("ascii"), "max_entries": 1200, "max_preview": 50, "source": "latest_update_zip"}
-
-    def _maintenance_plan_payload_sync(self) -> dict[str, Any]:
-        root = _repo_root()
-        now = time.time()
-        entries: list[dict[str, Any]] = []
-        scan_roots = [(root / "tmp_audio", "tmp_audio"), (root / "logs", "log"), (root / "android" / "core-worker-app" / "app" / "build", "build"), (root / "android" / "core-worker-app" / "releases", "release")]
-        for base, kind in scan_roots:
-            if not base.exists():
-                continue
-            try:
-                iterator = base.rglob("*")
-                for item in iterator:
-                    if not item.is_file():
-                        continue
-                    try:
-                        st = item.stat()
-                    except Exception:
-                        continue
-                    entries.append({"path": str(item.relative_to(root))[:260], "kind": kind, "size": int(st.st_size), "mtime": float(st.st_mtime)})
-                    if len(entries) >= 4000:
-                        break
-            except Exception:
-                continue
-        return {"entries": entries, "now": now, "max_entries": 4000, "source": "vps_scan_auto"}
-
-    async def _build_assist_payload(self, job_type: str, payload: dict[str, Any] | None = None) -> dict[str, Any]:
-        payload = dict(payload or {})
-        task = _task_name(job_type)
-        source = str(payload.get("source") or "")
-        if task in {"log_summary", "log_digest"} and source == "vps_logs_auto":
-            return await asyncio.to_thread(self._read_vps_logs_payload_sync)
-        if task in {"zip_validate", "zip_audit"} and source == "latest_update_zip":
-            return await asyncio.to_thread(self._latest_update_zip_payload_sync)
-        if task == "maintenance_plan" and source == "vps_scan_auto":
-            return await asyncio.to_thread(self._maintenance_plan_payload_sync)
-        if task == "endpoint_probe":
-            targets = payload.get("targets")
-            if targets == ["auto"] or targets == "auto" or not targets:
-                base = _public_base_url().rstrip("/")
-                payload["targets"] = [base + "/health"]
-                payload.setdefault("timeout_seconds", 3)
-            return payload
-        return payload
-
     async def _queue_named_job(
         self,
         interaction: discord.Interaction,
@@ -4232,8 +2616,6 @@ class WorkersPanelView(discord.ui.LayoutView):
         try:
             if task == "worker_update":
                 payload = await self.cog._build_worker_update_payload(scripts_only=bool((payload or {}).get("scripts_only")))
-            else:
-                payload = await self._build_assist_payload(job_type, payload or {})
 
             await self._edit_flow_message(
                 flow,
@@ -4323,7 +2705,7 @@ class WorkersPanelView(discord.ui.LayoutView):
                 worker_id = self._job_target_worker_id()
                 # Modo automático/multi-worker: sem alvo fixo, mostrar o job mais recente
                 # do registry. Isso evita exigir um worker específico quando a VPS escolhe
-                # o melhor builder compatível.
+                # um celular compatível.
                 job = await self.cog._latest_core_worker_job(worker_id)
             view = LastJobResultView(owner_id=self.owner_id, job=job)
             await interaction.response.send_message(view=view, ephemeral=True, allowed_mentions=discord.AllowedMentions.none())
@@ -4549,17 +2931,13 @@ class WorkersCommandMixin:
             result.setdefault("summary", "status direto coletado")
             return result
         timeout = max(3.0, _env_float("WORKERS_PANEL_DIRECT_TASK_TIMEOUT_SECONDS", 18.0))
-        if kind == "apk_build_debug":
-            timeout = max(timeout, _env_float("WORKERS_PANEL_DIRECT_APK_BUILD_TIMEOUT_SECONDS", 7200.0))
-        elif kind == "worker_update":
-            timeout = max(timeout, _env_float("WORKERS_PANEL_DIRECT_UPDATE_TIMEOUT_SECONDS", 60.0))
         direct_tasks = {
             "ssh_connection_diagnostic",
             "network_probe",
             "tailscale_status",
             "worker_logs",
             "worker_update",
-                            "boot_status",
+            "boot_status",
             "boot_repair",
             "service_status",
             "service_start",
@@ -4638,265 +3016,6 @@ class WorkersCommandMixin:
             created_by_name=str(getattr(owner, "display_name", None) or getattr(owner, "name", "") or ""),
         )
 
-    def _read_core_worker_app_version(self) -> tuple[str, int]:
-        build_gradle = _repo_root() / "android" / "core-worker-app" / "app" / "build.gradle"
-        text = build_gradle.read_text(encoding="utf-8", errors="ignore") if build_gradle.exists() else ""
-        name_match = re.search(r"versionName\s+[\"']([^\"']+)[\"']", text)
-        code_match = re.search(r"versionCode\s+(\d+)", text)
-        return (name_match.group(1) if name_match else "0.0.0", int(code_match.group(1)) if code_match else 0)
-
-
-    def _load_google_services_payload_for_apk_build(self) -> dict[str, Any]:
-        """Carrega google-services.json local sem colocá-lo no Git ou no ZIP público.
-
-        O source ZIP fica público em /core-worker/app/*.zip para o worker baixar.
-        Por isso o Firebase Android config é enviado apenas dentro do payload do
-        job, que passa pelo canal autenticado do registry para o phone worker.
-        """
-        root = _repo_root()
-        candidates: list[Path] = []
-        for raw in (
-            os.getenv("CORE_WORKER_GOOGLE_SERVICES_JSON"),
-            os.getenv("CORE_WORKER_FIREBASE_ANDROID_CONFIG"),
-            os.getenv("GOOGLE_SERVICES_JSON"),
-        ):
-            if raw:
-                candidates.append(Path(str(raw)).expanduser())
-        candidates.append(root / "android" / "core-worker-app" / "app" / "google-services.json")
-
-        path = next((item for item in candidates if item.is_file()), None)
-        if path is None:
-            raise FileNotFoundError(
-                "google-services.json local não encontrado. Coloque em "
-                "android/core-worker-app/app/google-services.json na VPS/build env ou defina CORE_WORKER_GOOGLE_SERVICES_JSON."
-            )
-        raw = path.read_bytes()
-        if len(raw) > 512 * 1024:
-            raise ValueError("google-services.json grande demais")
-        try:
-            data = json.loads(raw.decode("utf-8"))
-        except Exception as exc:
-            raise ValueError(f"google-services.json inválido: {type(exc).__name__}: {exc}") from exc
-        if not isinstance(data, dict):
-            raise ValueError("google-services.json inválido: raiz não é objeto JSON")
-        project_info = data.get("project_info") if isinstance(data.get("project_info"), dict) else {}
-        project_id = str(project_info.get("project_id") or "").strip()
-        clients = data.get("client") if isinstance(data.get("client"), list) else []
-        matched_client: dict[str, Any] | None = None
-        for client in clients:
-            if not isinstance(client, dict):
-                continue
-            info = client.get("client_info") if isinstance(client.get("client_info"), dict) else {}
-            android = info.get("android_client_info") if isinstance(info.get("android_client_info"), dict) else {}
-            package_name = str(android.get("package_name") or "").strip()
-            if package_name == "dev.core.worker":
-                matched_client = client
-                break
-        if not project_id or matched_client is None:
-            raise ValueError("google-services.json precisa conter project_id e client Android package_name dev.core.worker")
-        info = matched_client.get("client_info") if isinstance(matched_client.get("client_info"), dict) else {}
-        mobile_app_id = str(info.get("mobilesdk_app_id") or "").strip()
-        api_keys = matched_client.get("api_key") if isinstance(matched_client.get("api_key"), list) else []
-        api_key = ""
-        for entry in api_keys:
-            if isinstance(entry, dict) and str(entry.get("current_key") or "").strip():
-                api_key = str(entry.get("current_key") or "").strip()
-                break
-        if not mobile_app_id or not api_key:
-            raise ValueError("google-services.json precisa conter mobilesdk_app_id e api_key para dev.core.worker")
-        sha = hashlib.sha256(raw).hexdigest()
-        return {
-            "googleServicesJsonB64": base64.b64encode(raw).decode("ascii"),
-            "googleServicesSha256": sha,
-            "googleServicesPackage": "dev.core.worker",
-            "googleServicesProjectId": project_id[:80],
-            "googleServicesSource": "local-vps-payload",
-        }
-
-
-    def _load_apk_signing_payload_for_worker_build(self) -> dict[str, Any]:
-        """Carrega a keystore compatível para o payload autenticado do job.
-
-        Não entra no Git, no ZIP público nem no painel. O phone worker usa essa
-        chave só no workspace temporário para permitir update sem desinstalar.
-        """
-        root = _repo_root()
-        candidates: list[Path] = []
-        for raw in (
-            os.getenv("CORE_WORKER_APK_COMPAT_KEYSTORE"),
-            os.getenv("CORE_WORKER_APK_UPLOAD_KEYSTORE"),
-            os.getenv("CORE_WORKER_APK_SIGNING_KEYSTORE"),
-            os.getenv("CORE_WORKER_APK_KEYSTORE"),
-        ):
-            if raw:
-                candidates.append(Path(str(raw)).expanduser())
-        candidates.extend([
-            Path("/home/ubuntu/secrets/core-worker-upload.keystore"),
-            Path.home() / ".android" / "debug.keystore",
-            root / "secrets" / "core-worker-upload.keystore",
-        ])
-        path = next((item for item in candidates if item.is_file()), None)
-        if path is None:
-            raise FileNotFoundError(
-                "keystore compatível não encontrada. Copie a chave antiga para "
-                "/home/ubuntu/secrets/core-worker-upload.keystore."
-            )
-        raw = path.read_bytes()
-        if len(raw) > 1024 * 1024:
-            raise ValueError("keystore compatível grande demais")
-        alias = (
-            os.getenv("CORE_WORKER_APK_COMPAT_KEY_ALIAS")
-            or os.getenv("CORE_WORKER_APK_UPLOAD_KEY_ALIAS")
-            or os.getenv("CORE_WORKER_APK_KEY_ALIAS")
-            or "androiddebugkey"
-        ).strip()
-        storepass = (
-            os.getenv("CORE_WORKER_APK_COMPAT_KEYSTORE_PASSWORD")
-            or os.getenv("CORE_WORKER_APK_UPLOAD_KEYSTORE_PASSWORD")
-            or os.getenv("CORE_WORKER_APK_KEYSTORE_PASSWORD")
-            or "android"
-        ).strip()
-        keypass = (
-            os.getenv("CORE_WORKER_APK_COMPAT_KEY_PASSWORD")
-            or os.getenv("CORE_WORKER_APK_UPLOAD_KEY_PASSWORD")
-            or os.getenv("CORE_WORKER_APK_KEY_PASSWORD")
-            or storepass
-            or "android"
-        ).strip()
-        if not alias or not storepass:
-            raise ValueError("alias/senha da keystore compatível ausentes")
-        sha = hashlib.sha256(raw).hexdigest()
-        return {
-            "apkSigningMode": "compat-vps-debug-keystore",
-            "apkSigningKeystoreB64": base64.b64encode(raw).decode("ascii"),
-            "apkSigningKeystoreSha256": sha,
-            "apkSigningKeyAlias": alias,
-            "apkSigningStorePassword": storepass,
-            "apkSigningKeyPassword": keypass,
-            "apkSigningSource": "local-vps-secret",
-        }
-
-    def _prepare_core_worker_source_zip_sync(self) -> dict[str, Any]:
-        root = _repo_root()
-        project = root / "android" / "core-worker-app"
-        if not project.is_dir():
-            raise FileNotFoundError(str(project))
-        release_dir = project / "releases"
-        release_dir.mkdir(parents=True, exist_ok=True)
-        excluded_dirs = {"build", ".gradle", "releases", ".idea"}
-        excluded_names = {
-            ".env",
-            "local.properties",
-            "private.properties",
-            "vps.properties",
-            "google-services.json",
-            "firebase-service-account.json",
-        }
-        excluded_suffixes = (".jks", ".keystore", ".p12", ".pem", ".key")
-        source_files: list[tuple[Path, Path]] = []
-        for path in sorted(project.rglob("*")):
-            rel_project = path.relative_to(project)
-            if path.is_dir() or any(part in excluded_dirs for part in rel_project.parts):
-                continue
-            name = path.name.lower()
-            rel_text = rel_project.as_posix().lower()
-            if name in excluded_names or "service-account" in name or rel_text.endswith("/google-services.json"):
-                continue
-            if any(name.endswith(suffix) for suffix in excluded_suffixes):
-                continue
-            source_files.append((path, rel_project))
-
-        # O nome servido nunca é aberto para escrita. Primeiro conclua e
-        # sincronize um temporário privado; publique depois pelo hash exato.
-        temp = release_dir / f".source-core-worker-app.{os.getpid()}.{time.time_ns()}.tmp"
-        try:
-            with zipfile.ZipFile(temp, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=6, allowZip64=True) as zf:
-                for path, rel_project in source_files:
-                    before = path.stat()
-                    info = zipfile.ZipInfo(
-                        (Path("android/core-worker-app") / rel_project).as_posix(),
-                        date_time=(1980, 1, 1, 0, 0, 0),
-                    )
-                    info.create_system = 3
-                    info.external_attr = ((before.st_mode & 0o777) | 0o100000) << 16
-                    info.compress_type = (
-                        zipfile.ZIP_STORED
-                        if path.suffix.lower() in {".zip", ".jar", ".apk", ".so", ".gz", ".xz", ".zst", ".7z"}
-                        else zipfile.ZIP_DEFLATED
-                    )
-                    with path.open("rb") as source_file, zf.open(info, "w", force_zip64=True) as target_file:
-                        for chunk in iter(lambda: source_file.read(1024 * 1024), b""):
-                            target_file.write(chunk)
-                    after = path.stat()
-                    if before.st_size != after.st_size or before.st_mtime_ns != after.st_mtime_ns:
-                        raise RuntimeError(f"fonte mudou enquanto o ZIP era preparado: {rel_project.as_posix()}")
-            with temp.open("rb") as source_file:
-                os.fsync(source_file.fileno())
-            source_bytes = temp.stat().st_size
-            digest = hashlib.sha256()
-            with temp.open("rb") as source_file:
-                for chunk in iter(lambda: source_file.read(1024 * 1024), b""):
-                    digest.update(chunk)
-            source_sha256 = digest.hexdigest()
-            zip_path = release_dir / f"source-core-worker-app-{source_sha256}.zip"
-            existing_valid = False
-            if zip_path.is_file() and zip_path.stat().st_size == source_bytes:
-                existing_digest = hashlib.sha256()
-                with zip_path.open("rb") as source_file:
-                    for chunk in iter(lambda: source_file.read(1024 * 1024), b""):
-                        existing_digest.update(chunk)
-                existing_valid = existing_digest.hexdigest() == source_sha256
-            if existing_valid:
-                temp.unlink()
-            else:
-                os.replace(temp, zip_path)
-                try:
-                    directory_fd = os.open(str(release_dir), os.O_RDONLY)
-                    try:
-                        os.fsync(directory_fd)
-                    finally:
-                        os.close(directory_fd)
-                except OSError:
-                    pass
-        finally:
-            with contextlib.suppress(FileNotFoundError):
-                temp.unlink()
-        return {
-            "path": str(zip_path),
-            "filename": zip_path.name,
-            "bytes": source_bytes,
-            "sha256": source_sha256,
-            "source_fingerprint": source_sha256,
-            "url": f"{_public_base_url()}/core-worker/app/{zip_path.name}",
-            "firebase_config_delivery": "job_payload",
-        }
-
-    async def _build_apk_builder_payload(self, base_payload: dict[str, Any] | None = None) -> dict[str, Any]:
-        payload = dict(base_payload or {})
-        source = await asyncio.to_thread(self._prepare_core_worker_source_zip_sync)
-        version_name, version_code = self._read_core_worker_app_version()
-        firebase_config = self._load_google_services_payload_for_apk_build()
-        signing_config = self._load_apk_signing_payload_for_worker_build()
-        payload.update({
-            "source_zip_url": source["url"],
-            "source_sha256": source["sha256"],
-            "source_bytes": source["bytes"],
-            "sourceFingerprint": source["source_fingerprint"],
-            "firebase_config_delivery": source.get("firebase_config_delivery") or "job_payload",
-            **firebase_config,
-            **signing_config,
-            "project_subdir": "android/core-worker-app",
-            "selfBuilderRequired": True,
-            "publish": True,
-            "versionName": version_name,
-            "versionCode": version_code,
-            "filename": f"CoreWorker-v{version_name}-debug.apk",
-            "coreWorkerVpsUrl": _public_base_url(),
-            "coreWorkerVpsLabel": f"VPS privada · {_host_label(_public_base_url().replace('http://', '').replace('https://', '').split(':')[0])}:" + str(os.getenv("CORE_WORKER_PUBLIC_PORT") or os.getenv("PORT") or "10000"),
-            "changelog": ["APK bootstrap compilado no Termux ou atualização compilada pelo próprio APK", "VPS apenas publicou o APK pronto", "Toolchain interno validado para os próximos autobuilds"],
-        })
-        return payload
-
     async def _queue_core_worker_job(
         self,
         owner: discord.abc.User,
@@ -4908,15 +3027,7 @@ class WorkersCommandMixin:
     ) -> dict[str, Any]:
         registry = get_core_workers_registry()
         task = _task_name(job_type)
-        is_apk_build = task in {"apk_build_debug", "apk_publish_last"}
-        assist_tasks = {"vps_assist_probe", "hash_batch", "endpoint_probe", "media_probe", "audio_convert", "log_digest", "zip_audit", "maintenance_plan"}
-        # Não use uma capacidade genérica como trava para todos os assist jobs.
-        # O registry já valida supported_tasks/target. Isso evita oferecer uma ação
-        # compatível no painel e falhar depois só porque o worker não tinha
-        # `vps-assist` escrito nas capabilities antigas.
-        required_caps = ["apk-builder"] if is_apk_build else []
-        ttl = 7200 if is_apk_build else (1200 if task in assist_tasks or task in {"log_summary", "maintenance_plan", "zip_validate"} else 900)
-        lease = 240 if is_apk_build else (240 if task in assist_tasks or task in {"log_summary", "maintenance_plan", "zip_validate"} else 120)
+        long_job = task in {"media_probe", "audio_convert", "log_summary"}
         return await asyncio.to_thread(
             registry.create_job,
             job_type=job_type,
@@ -4924,10 +3035,9 @@ class WorkersCommandMixin:
             created_by_id=int(getattr(owner, "id", 0) or 0),
             created_by_name=str(getattr(owner, "display_name", None) or getattr(owner, "name", "") or ""),
             target_worker_id=target_worker_id,
-            required_capabilities=required_caps,
-            ttl_seconds=ttl,
-            lease_seconds=lease,
-            max_attempts=1 if is_apk_build else 2,
+            ttl_seconds=1200 if long_job else 900,
+            lease_seconds=240 if long_job else 120,
+            max_attempts=2,
             summary=summary or job_type,
         )
 

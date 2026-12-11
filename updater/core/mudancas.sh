@@ -462,7 +462,7 @@ Arquivos locais:
 ${files_text:-nenhum arquivo listado}
 Status git:
 $status_text
-Ação sugerida: deixe o repo limpo antes do updater. Normalmente: git restore <arquivo> e rm -rf android/core-worker-app/app/build android/core-worker-app/releases. Se a alteração for intencional, envie como patch oficial em ZIP.
+Ação sugerida: deixe o repo limpo antes do updater. Revise as alterações locais e restaure somente os arquivos que deseja descartar. Se a alteração for intencional, envie como patch oficial em ZIP.
 Duração: $duration
 Hora: $(date '+%d/%m/%Y %H:%M:%S')"
 

@@ -52,7 +52,6 @@ class WelcomeCog(WelcomeRulesMixin, WelcomeDeliveryMixin, WelcomeMediaMixin, Wel
         self._application_emoji_count: int | None = None
         self._application_emoji_state_at = 0.0
         self._emoji_capacity_warning_at = 0.0
-        self._emoji_worker_active: dict[str, int] = {}
         self._recent_account_lock = asyncio.Lock()
         self._recent_account_join_fallback: dict[int, datetime] = {}
         self._avatar_color_cache: dict[str, str] = {}

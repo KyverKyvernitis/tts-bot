@@ -4,8 +4,6 @@ import asyncio
 import base64
 import contextlib
 import colorsys
-import json
-import os
 from io import BytesIO
 from pathlib import Path
 import logging
@@ -208,23 +206,6 @@ class WelcomeMediaMixin:
             palette.append(self._adjust_rgb_hsv(base_rgb, sat_mul=1.0, val_mul=1.0 + (0.06 if len(palette) % 2 else -0.06), hue_shift=shift))
         return palette[:6]
 
-    def _palette_is_mostly_monochrome(self, palette: list[tuple[int, int, int]] | None) -> bool:
-        values = list(palette or [])[:6]
-        if not values:
-            return False
-        low_sat = 0
-        for r, g, b in values:
-            try:
-                _h, sat, _val = colorsys.rgb_to_hsv(r / 255, g / 255, b / 255)
-            except Exception:
-                continue
-            if sat < 0.14:
-                low_sat += 1
-        return low_sat >= max(1, len(values) - 1)
-
-    def _hex_palette_from_rgb(self, palette: list[tuple[int, int, int]]) -> list[str]:
-        return [f"#{r:02X}{g:02X}{b:02X}" for r, g, b in (palette or [])]
-
     def _palette_from_hex_list(self, values: Any, fallback: tuple[int, int, int]) -> list[tuple[int, int, int]]:
         result: list[tuple[int, int, int]] = []
         if isinstance(values, list):
@@ -379,48 +360,6 @@ class WelcomeMediaMixin:
 
     async def _recolor_emoji_bytes_local(self, raw: bytes, *, animated: bool, color_hex: str, palette: list[tuple[int, int, int]] | None = None) -> tuple[bytes, str]:
         return await asyncio.to_thread(self._recolor_emoji_bytes_local_sync, raw, animated=animated, color_hex=color_hex, palette=palette)
-
-    def _phone_worker_base_url(self) -> str:
-        configured_enabled = str(os.getenv("PHONE_WORKER_ENABLED") or "").strip().lower() in {"1", "true", "yes", "on", "sim"}
-        host = str(os.getenv("PHONE_WORKER_HOST") or "").strip()
-        token = str(os.getenv("PHONE_WORKER_TOKEN") or "").strip()
-        enabled = configured_enabled or bool(host and token)
-        if not enabled or not host:
-            return ""
-        scheme = str(os.getenv("PHONE_WORKER_SCHEME") or "http").strip() or "http"
-        try:
-            port = int(str(os.getenv("PHONE_WORKER_PORT") or "8766"))
-        except Exception:
-            port = 8766
-        return f"{scheme}://{host}:{port}"
-
-    async def _worker_recolor_emojis(self, emojis: list[dict[str, Any]], *, color_hex: str, palette_hex: list[str] | None = None, limit: int = DEFAULT_DECORATIVE_EMOJI_LIMIT, monochrome: bool = False) -> list[dict[str, Any]] | None:
-        base_url = self._phone_worker_base_url()
-        token = str(os.getenv("PHONE_WORKER_TOKEN") or "").strip()
-        if not base_url or not token or not emojis:
-            return None
-        worker_key = base_url
-        if int(self._emoji_worker_active.get(worker_key, 0) or 0) >= 2:
-            return None
-        self._emoji_worker_active[worker_key] = int(self._emoji_worker_active.get(worker_key, 0) or 0) + 1
-        try:
-            effective_limit = max(0, min(MAX_DECORATIVE_EMOJIS, int(limit or DEFAULT_DECORATIVE_EMOJI_LIMIT)))
-            payload = json.dumps({"task": "emoji_recolor", "color": color_hex, "palette": palette_hex or [], "monochrome": bool(monochrome), "emojis": emojis[:effective_limit]}).encode("utf-8")
-            headers = {"Content-Type": "application/json", "Authorization": f"Bearer {token}"}
-            def post() -> dict[str, Any]:
-                req = urllib.request.Request(f"{base_url}/task", data=payload, headers=headers, method="POST")
-                with urllib.request.urlopen(req, timeout=7.0) as resp:
-                    return json.loads(resp.read().decode("utf-8") or "{}")
-            data = await asyncio.to_thread(post)
-            if not isinstance(data, dict) or data.get("ok") is False:
-                return None
-            items = data.get("items") if isinstance(data.get("items"), list) else []
-            return [item for item in items if isinstance(item, dict)]
-        except Exception as exc:
-            log.debug("worker turbo não recoloriu emojis de boas-vindas: %r", exc)
-            return None
-        finally:
-            self._emoji_worker_active[worker_key] = max(0, int(self._emoji_worker_active.get(worker_key, 1) or 1) - 1)
 
     async def _local_recolor_emojis(self, emojis: list[dict[str, Any]], *, color_hex: str, palette: list[tuple[int, int, int]] | None = None, limit: int = DEFAULT_DECORATIVE_EMOJI_LIMIT) -> list[dict[str, Any]]:
         result: list[dict[str, Any]] = []
@@ -664,25 +603,12 @@ class WelcomeMediaMixin:
         base_rgb = self._rgb_from_hex(color_hex)
         avatar_palette = await self._member_avatar_palette(member, color_hex, limit=6)
         emoji_palette = self._subtle_emoji_palette(base_rgb, avatar_palette)
-        emoji_palette_hex = self._hex_palette_from_rgb(emoji_palette)
-
-        # O worker pode devolver só parte dos emojis. O que faltar é processado
-        # localmente; qualquer falha individual mantém o emoji original completo.
-        processed_by_key: dict[str, dict[str, Any]] = {}
-        worker_items = await self._worker_recolor_emojis(emojis, color_hex=color_hex, palette_hex=emoji_palette_hex, limit=effective_limit, monochrome=self._palette_is_mostly_monochrome(emoji_palette))
-        for item in worker_items or []:
-            key = str(item.get("key") or "")
-            if key:
-                processed_by_key[key] = item
-
-        missing = [emoji for emoji in emojis if str(emoji.get("key") or "") not in processed_by_key]
-        if missing:
-            local_items = await self._local_recolor_emojis(missing, color_hex=color_hex, palette=emoji_palette, limit=effective_limit)
-            for item in local_items or []:
-                key = str(item.get("key") or "")
-                if key and key not in processed_by_key:
-                    processed_by_key[key] = item
-
+        local_items = await self._local_recolor_emojis(
+            emojis, color_hex=color_hex, palette=emoji_palette, limit=effective_limit,
+        )
+        processed_by_key = {
+            str(item["key"]): item for item in local_items if item.get("key")
+        }
         if not processed_by_key:
             return cfg
 

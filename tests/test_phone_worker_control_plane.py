@@ -76,7 +76,6 @@ def test_incomplete_configuration_does_not_start_any_control_threads(control, mo
     control.threading = SimpleNamespace(Thread=lambda **kw: pytest.fail("incomplete config started a thread"))
     assert not control._heartbeat_configured() and not control._core_worker_jobs_configured()
     control._start_core_worker_heartbeat(host="0.0.0.0", port=8766)
-    control._start_apk_child_auto_enrollment()
     control._start_core_worker_jobs(host="0.0.0.0", port=8766, max_body_bytes=100, max_output_bytes=100, job_timeout=10)
 
 

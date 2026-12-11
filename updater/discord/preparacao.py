@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import asyncio
-import base64
 import contextlib
 import json
 import logging
@@ -12,7 +11,6 @@ import subprocess
 import tempfile
 import time
 import urllib.error
-import urllib.request
 import uuid
 import zipfile
 from datetime import datetime, timedelta, timezone
@@ -631,95 +629,6 @@ class PreparacaoUpdaterMixin:
         return best_strip
 
 
-    def _phone_worker_base_url(self) -> str | None:
-        if not bool(_cfg("PHONE_WORKER_ENABLED", default=False)):
-            return None
-        host = str(_cfg("PHONE_WORKER_HOST", default="") or "").strip()
-        if not host:
-            return None
-        scheme = str(_cfg("PHONE_WORKER_SCHEME", default="http") or "http").strip() or "http"
-        port = int(_cfg("PHONE_WORKER_PORT", default=8766) or 8766)
-        return f"{scheme}://{host}:{port}"
-
-
-    def _phone_worker_request_sync(self, task: str, payload: dict[str, object], *, timeout: float = 5.0) -> dict[str, object] | None:
-        base_url = self._phone_worker_base_url()
-        if not base_url:
-            return None
-        task = str(task or "").strip()
-        now = time.monotonic()
-        cooldown_default = 900.0 if task == "zip_validate" else 120.0
-        cooldown = float(_cfg("PHONE_WORKER_UNAVAILABLE_COOLDOWN_SECONDS", default=cooldown_default) or cooldown_default)
-        until = float(self._phone_worker_unavailable_until_by_task.get(task) or 0.0)
-        if until and now < until:
-            last_log = float(self._phone_worker_unavailable_last_log_by_task.get(task) or 0.0)
-            if now - last_log >= 300.0:
-                self._phone_worker_unavailable_last_log_by_task[task] = now
-                logging.getLogger("zip_update").info(
-                    "phone-worker indisponível para %s: pulando por cooldown %.0fs",
-                    task, max(0.0, until - now),
-                )
-            return None
-        token = str(_cfg("PHONE_WORKER_TOKEN", default="") or "").strip()
-        payload = dict(payload)
-        payload["task"] = task
-        data = json.dumps(payload).encode("utf-8")
-        headers = {"Content-Type": "application/json"}
-        if token:
-            headers["Authorization"] = f"Bearer {token}"
-        req = urllib.request.Request(f"{base_url}/task", data=data, headers=headers, method="POST")
-        try:
-            with urllib.request.urlopen(req, timeout=timeout) as resp:
-                raw = resp.read()
-            parsed = json.loads(raw.decode("utf-8"))
-            if isinstance(parsed, dict):
-                self._phone_worker_unavailable_until_by_task.pop(task, None)
-                return parsed
-            return None
-        except Exception as exc:
-            self._phone_worker_unavailable_until_by_task[task] = now + max(30.0, cooldown)
-            last_log = float(self._phone_worker_unavailable_last_log_by_task.get(task) or 0.0)
-            if now - last_log >= 300.0:
-                self._phone_worker_unavailable_last_log_by_task[task] = now
-                logging.getLogger("zip_update").info("phone-worker indisponível para %s: %r", task, exc)
-            return None
-
-
-    def _phone_worker_validate_zip_sync(self, zip_path: Path) -> dict[str, object] | None:
-        if not bool(_cfg("PHONE_WORKER_ZIP_VALIDATE_ENABLED", default=True)):
-            return None
-        try:
-            max_mb = int(_cfg("PHONE_WORKER_ZIP_VALIDATE_MAX_MB", default=24) or 24)
-            if zip_path.stat().st_size > max_mb * 1024 * 1024:
-                logging.getLogger("zip_update").info("zip grande demais para validação phone-worker: %.2f MB", zip_path.stat().st_size / 1048576)
-                return None
-            now = time.monotonic()
-            until = float(self._phone_worker_unavailable_until_by_task.get("zip_validate") or 0.0)
-            if until and now < until:
-                return None
-            timeout = float(_cfg("PHONE_WORKER_ZIP_VALIDATE_TIMEOUT_SECONDS", default=1.5) or 1.5)
-            timeout = max(0.5, min(timeout, 5.0))
-            result = self._phone_worker_request_sync(
-                "zip_validate",
-                {
-                    "filename": zip_path.name,
-                    "data_b64": base64.b64encode(zip_path.read_bytes()).decode("ascii"),
-                    "max_entries": 800,
-                    "max_preview": 40,
-                },
-                timeout=timeout,
-            )
-            if result:
-                logging.getLogger("zip_update").info(
-                    "phone-worker validou ZIP: ok=%s risk=%s files=%s size=%s",
-                    result.get("ok"), result.get("risk"), result.get("files"), result.get("size"),
-                )
-            return result
-        except Exception as exc:
-            logging.getLogger("zip_update").info("falha ao preparar validação phone-worker do ZIP: %r", exc)
-            return None
-
-
     def _safe_extract_patch(
         self,
         zip_path: Path,
@@ -999,15 +908,6 @@ class PreparacaoUpdaterMixin:
         try:
             repo_name_hint = self._guess_repo_name(origin_url)
             publish_progress("Inspecionando pacote")
-            worker_zip_validation = self._phone_worker_validate_zip_sync(zip_path)
-            elapsed = mark("phone_worker_zip_validate_ms")
-            publish_progress("Conferindo estrutura do ZIP", "Pacote inspecionado", elapsed)
-            if worker_zip_validation and not bool(worker_zip_validation.get("ok", True)):
-                errors = worker_zip_validation.get("errors") or []
-                if isinstance(errors, list) and errors:
-                    raise RuntimeError("ZIP bloqueado pelo phone-worker: " + "; ".join(str(item) for item in errors[:3]))
-                raise RuntimeError("ZIP bloqueado pelo phone-worker")
-
             extracted_files, zip_inspection, requested_operations = self._safe_extract_patch(zip_path, extract_dir, repo_name_hint, branch_name)
             elapsed = mark("extract_ms")
             publish_progress("Preparando base de comparação", "Estrutura do ZIP conferida", elapsed)
@@ -1115,7 +1015,6 @@ class PreparacaoUpdaterMixin:
                 "triggered_update": False,
                 "trigger_detail": "aguardando acionamento após publicar a fila",
                 "branch": branch_name,
-                "phone_worker_zip_validation": worker_zip_validation,
                 "zip_inspection": zip_inspection,
                 "timings": timings,
                 "staging_dir": str(clone_dir),
