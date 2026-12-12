@@ -8,6 +8,7 @@ from collections import Counter
 import discord
 from discord import ui
 
+from . import emojis
 from . import visual as v
 from .aplicacao import motivo
 from .estado import Aviso
@@ -143,6 +144,7 @@ class Painel(Vista):
     def __init__(self, servico, autor, plano, modo):
         super().__init__(servico, autor, plano, modo)
         self.selecao = plano.selecionadas() if modo == "push" else set()
+        self.retiradas = set()
         self.filtro = "todas"
         self.pagina = 0
         self.pagina_detalhe = 0
@@ -188,11 +190,22 @@ class Painel(Vista):
             for k, (rotulo, emoji) in v.GRUPOS.items()
             if contagem[k]
         ]
+        previa = v.previa_emojis(p, self.selecao if push else None)
+        if previa:
+            opcoes.append(
+                discord.SelectOption(label="Novos emojis", value="emojis", default=self.filtro == "emojis")
+            )
         if len(opcoes) > 1:
             itens.append(ui.ActionRow(Menu("filtrar", "Filtrar alterações", opcoes)))
         if not p.mudancas:
             itens.append(ui.TextDisplay("**Tudo em dia**\nOs itens vinculados já coincidem."))
-        linhas = [(i, m) for i, m in enumerate(p.mudancas) if self.filtro in ("todas", m.grupo)]
+        if previa:
+            itens.append(previa)
+        linhas = [
+            (i, m)
+            for i, m in enumerate(p.mudancas)
+            if self.filtro in ("todas", m.grupo) or self.filtro == "emojis" and emojis.novo(m)
+        ]
         inicio = self.pagina * PAGINA
         for i, m in linhas[inicio : inicio + PAGINA]:
             marca = ""
@@ -218,6 +231,10 @@ class Painel(Vista):
                 cor = v.AMBAR
             if contagem["excluir"] and self.filtro != "excluir":
                 acoes.append(Botao("exclusoes", "Exclusões"))
+            if self.retiradas:
+                acoes.append(Botao("restaurar", "Restaurar seleção"))
+            elif any(emojis.novo(p.mudancas[i]) for i in self.selecao):
+                acoes.append(Botao("sem_emojis", "Sem novos emojis"))
             acoes.append(
                 Botao("revisar", f"Revisar {len(self.selecao)}", estilo=PRIMARIO, desativado=not self.selecao)
             )
@@ -290,6 +307,18 @@ class Painel(Vista):
         contagem = Counter(m.acao for m in escolhidas)
         itens.append(ui.TextDisplay("  ·  ".join(f"{v.ACOES[k]} **{n}**" for k, n in contagem.items())))
         cor, estilo = v.AZUL, PRIMARIO
+        excedentes = p.excedentes(self.selecao)
+        if excedentes:
+            cor = v.AMBAR
+        if self.retiradas:
+            qtd = sum(emojis.novo(p.mudancas[i]) for i in self.retiradas)
+            itens.append(
+                ui.TextDisplay(
+                    f"-# Fora da seleção · Novos emojis **{qtd}**  ·  Itens que dependem deles **{len(self.retiradas) - qtd}**"
+                )
+            )
+        elif previa := v.previa_emojis(p, self.selecao):
+            itens.append(previa)
         if excluir:
             cor, estilo = v.VERMELHO, PERIGO
             nomes = ", ".join(v.codigo(v.nome(m.item), 28) for m in excluir[:8])
@@ -304,7 +333,7 @@ class Painel(Vista):
             ]
             itens.append(ui.TextDisplay("**Inclua ou vincule estes itens primeiro**\n" + ", ".join(nomes)))
         acoes = [Botao("voltar", "Voltar"), Botao("cancelar", "Cancelar")]
-        if not faltam:
+        if not faltam and not excedentes:
             acoes.append(Botao("aplicar", f"Aplicar {len(escolhidas)}", estilo=estilo))
         itens.append(ui.ActionRow(*acoes))
         return itens, cor
@@ -325,6 +354,7 @@ class Painel(Vista):
                 await self._executar(interaction, acao)
                 return
             if acao == "associar":
+                self.retiradas.clear()
                 selecionadas = {self.plano.mudancas[i].identidade for i in self.selecao}
                 self.plano = await self.servico.associar(self.plano, self.autor, self.indice, self.par)
                 self.selecao = {
@@ -360,8 +390,17 @@ class Painel(Vista):
         elif acao == "pares":
             self.pagina_pares = 0
         elif acao == "alternar":
+            self.retiradas.clear()
             self.selecao.symmetric_difference_update({self.indice})
             self.indice = None
+        elif acao == "sem_emojis":
+            sem = {i for i in self.selecao if not emojis.novo(self.plano.mudancas[i])}
+            manter = self.plano.ajustar_selecao(sem)
+            self.retiradas = self.selecao - manter
+            self.selecao = manter
+        elif acao == "restaurar":
+            self.selecao.update(self.retiradas)
+            self.retiradas.clear()
         elif acao == "revisar":
             self.confirmando = True
         elif acao == "voltar":

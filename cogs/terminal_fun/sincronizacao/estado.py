@@ -27,6 +27,7 @@ class Item:
     animado: bool = False
     # Exceções locais de membros e integrações ficam no próprio servidor.
     locais: list = field(default_factory=list)
+    de_assinante: bool = False
 
     @property
     def nome(self) -> str:
@@ -42,6 +43,7 @@ class Servidor:
     permissoes: int = 0
     hierarquia: tuple[int, int] = (0, 0)
     ausencias: set[str] = field(default_factory=set)
+    limite_emojis: int | None = None
 
     @property
     def nome(self):

@@ -11,6 +11,7 @@ from dataclasses import dataclass
 import aiohttp
 import discord
 
+from . import emojis
 from .comparacao import (
     ORDEM,
     Mudanca,
@@ -45,11 +46,11 @@ def motivo(erro):
     ):
         return "O Discord limitou os pedidos. Tente novamente mais tarde."
     if isinstance(erro, discord.HTTPException):
+        if erro.code in emojis.LOTACAO:
+            return emojis.SEM_VAGAS[emojis.LOTACAO[erro.code]]
         return {
             30005: "O servidor não tem espaço para mais cargos.",
-            30008: "O servidor não tem espaço para mais emojis.",
             30013: "O servidor não tem espaço para mais canais.",
-            30018: "O servidor não tem espaço para mais emojis animados.",
             50035: "Confira os limites e recursos do destino.",
         }.get(erro.code, f"Discord · erro {erro.code or erro.status}")
     if isinstance(erro, FALHAS_REDE):
@@ -237,6 +238,7 @@ class Aplicacao:
         novo = Plano(p.vinculo, a, b)
         self.pendentes = self.lote.revalidar(novo)
         self.plano = novo
+        self._conferir_vagas()
         self.renovar = time.monotonic() + 30
 
     async def _ordenar(self, pedido):
@@ -319,6 +321,42 @@ class Aplicacao:
         etapa.estado, etapa.erro = "falha", motivo_falha
         self.pendentes.pop(indice)
 
+    def _conferir_vagas(self):
+        # Uma fila salva na versão anterior ou uma mudança de nível durante a
+        # pausa podem deixar mais criações aprovadas do que vagas no destino.
+        fora = emojis.excedentes(self.plano.destino, self.pendentes.items())
+        if fora:
+            logger.info("Push %s | emojis sem vaga=%d", self.lote.lote, len(fora))
+            for i in fora:
+                grupo = emojis.tipo(self.pendentes[i].item)
+                self._falhar(i, emojis.SEM_VAGAS[grupo])
+            self._propagar_falhas()
+
+    def _propagar_falhas(self):
+        # Não esperar uma hora por um som cujo emoji já ficou sem vaga.
+        # Uma requisição em andamento ainda pode confirmar um canal sem assunto.
+        ativos = {pedido.indice for pedido in self.ativos.values()}
+        ausentes = {
+            item.chave
+            for item in self.lote.itens
+            if item.estado == "falha"
+            and item.acao == "criar"
+            and self.plano.mapa.get(item.chave) not in self.plano.destino.itens
+        }
+        while ausentes:
+            proximas = set()
+            for i, m in list(self.pendentes.items()):
+                if i not in ativos and self.plano.requisitos(m) & ausentes:
+                    self._falhar(i, "Um item necessário não pôde ser criado.")
+                    if m.acao == "criar":
+                        proximas.add(m.chave)
+            ausentes = proximas
+        # O prazo do destino continua salvo no banco, inclusive após o fim do lote.
+        grupos = {fila(m) for m in self.pendentes.values()}
+        for grupo in self.lote.esperas.keys() - grupos:
+            self.lote.esperas.pop(grupo)
+            self.reler.discard(grupo)
+
     async def _receber(self, tarefa):
         pedido = self.ativos.pop(tarefa)
         i, m = pedido.indice, pedido.m
@@ -345,6 +383,13 @@ class Aplicacao:
                 )
             else:
                 self._falhar(i, motivo(erro))
+                if emojis.novo(m) and getattr(erro, "code", None) in emojis.LOTACAO:
+                    # A resposta do Discord prevalece sobre a estimativa local.
+                    # Não repetir o POST para cada emoji da mesma categoria.
+                    tipo = emojis.tipo(m.item)
+                    for outro, restante in list(self.pendentes.items()):
+                        if emojis.novo(restante) and emojis.tipo(restante.item) == tipo:
+                            self._falhar(outro, motivo(erro))
                 logger.warning(
                     "Push %s | fila=%s item=%s falha=%s status=%s codigo=%s",
                     self.lote.lote,
@@ -364,6 +409,8 @@ class Aplicacao:
                 if not pedido.adiar:
                     self.lote.itens[i].estado = "feito"
                     self.pendentes.pop(i)
+        if self.lote.falhas:
+            self._propagar_falhas()
         await self._salvar(registro)
 
     def _disponiveis(self):
@@ -444,7 +491,7 @@ class Aplicacao:
                 await self._revalidar()
                 self.reler.difference_update(liberadas)
             for grupo in liberadas:
-                self.lote.esperas.pop(grupo)
+                self.lote.esperas.pop(grupo, None)
                 logger.info("Push %s | fila=%s retomando", self.lote.lote, grupo)
             if not self.pendentes or self.parar.is_set():
                 break
@@ -469,6 +516,7 @@ class Aplicacao:
         p = self.plano
         if selecao is None:
             self.pendentes = self.lote.revalidar(p)
+            self._conferir_vagas()
         else:
             a, b = await ler_par(self.bot, p.origem.id, p.destino.id, self.autor, p.vinculo)
             if a != p.origem or b != p.destino:

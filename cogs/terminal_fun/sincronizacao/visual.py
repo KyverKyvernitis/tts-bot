@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import math
+import time
 from collections import Counter
 from textwrap import wrap
 
@@ -8,6 +9,7 @@ import discord
 from discord import ui
 
 from .. import _progress_bar
+from . import emojis
 from .comparacao import grupo_ordem, ordenados
 from .inventario import CANAIS, url_midia
 from .lote import FILAS, fila
@@ -169,6 +171,35 @@ def resumo(plano):
         if contagem[grupo]:
             linhas.append(f"{icone} {texto} **{contagem[grupo]}**")
     return "　".join(linhas)
+
+
+def previa_emojis(plano, selecao=None):
+    novas = {i: emojis.tipo(m.item) for i, m in enumerate(plano.mudancas) if m.aplicavel and emojis.novo(m)}
+    if not novas:
+        return None
+    totais = Counter(novas.values())
+    incluir = Counter(k for i, k in novas.items() if selecao is None or i in selecao)
+    vagas = emojis.vagas(plano.destino)
+    linhas = ["**Novos emojis**" if selecao is None else "**Novos emojis**  ·  seleção / total"]
+    for tipo, nome_tipo in emojis.TIPOS.items():
+        if not totais[tipo]:
+            continue
+        n = vagas.get(tipo)
+        quantidade = f"{incluir[tipo]}/{totais[tipo]}" if selecao is not None else str(totais[tipo])
+        texto = f"{nome_tipo}  ·  **{quantidade}**"
+        if n is not None:
+            texto += f"  ·  {n} {'vaga' if n == 1 else 'vagas'}"
+            if selecao is not None and incluir[tipo] > n:
+                texto += f"  ·  retire **{incluir[tipo] - n}**"
+            elif totais[tipo] > n:
+                texto += f"  ·  **{totais[tipo] - n}** sem vaga"
+        linhas.append(texto)
+    if plano.espera_emojis > time.time() and incluir:
+        quando = math.ceil(plano.espera_emojis)
+        linhas.append(f"-# ⏳ Próxima tentativa <t:{quando}:R>  ·  <t:{quando}:T>")
+    elif selecao is not None and sum(incluir.values()) > 1:
+        linhas.append("-# Se o Discord pausar os envios, o bot retoma sozinho.")
+    return ui.TextDisplay("\n".join(linhas))
 
 
 def linha(plano, m):
@@ -338,6 +369,9 @@ def progresso(app, privado=False):
     trabalhando = {fila(p.m): p.m for p in app.ativos.values()}
     aguardando = bool(lote.esperas) and not trabalhando
     titulo = "Aguardando o Discord" if aguardando else "Sincronizando servidores"
+    pausa_emojis = aguardando and set(lote.esperas) == {"emoji"}
+    if pausa_emojis:
+        titulo = "Emojis em pausa"
     cor = AMBAR if aguardando else AZUL
     if lote.cancelado:
         titulo, cor = "Encerrando o push", AMBAR
@@ -357,8 +391,13 @@ def progresso(app, privado=False):
             status += f"  ·  {falhas} com falha"
         if grupo in lote.esperas and not lote.cancelado:
             quando = math.ceil(lote.esperas[grupo])
-            status += f"\n-# ⏳ Nova tentativa <t:{quando}:R>  ·  <t:{quando}:T>"
+            status += f"  ·  {total - feitos - falhas} na fila"
+            status += f"\n-# ⏳ Retomada automática <t:{quando}:R>  ·  <t:{quando}:T>"
             if privado:
+                if grupo == "emoji":
+                    tipos = Counter(emojis.tipo(m.item) for m in app.pendentes.values() if emojis.novo(m))
+                    if tipos:
+                        status += "\n-# " + "  ·  ".join(f"{emojis.TIPOS[k]} {n}" for k, n in tipos.items())
                 pendente = next((t for t in grupo_itens if t.estado == "pendente"), None)
                 if pendente:
                     status += f"\n-# Na fila · {codigo(pendente.nome, 48)}"
@@ -377,6 +416,8 @@ def progresso(app, privado=False):
     rodape = "Se cancelar, o que já foi aplicado fica como está."
     if lote.cancelado:
         rodape = "Concluindo apenas os pedidos já enviados."
+    elif pausa_emojis:
+        rodape = "Aguardando o Discord liberar novos envios. O progresso está salvo."
     elif aguardando:
         rodape = "A sincronização continua automaticamente assim que o Discord liberar."
     elif lote.esperas:
@@ -416,12 +457,21 @@ def resultado(lote, destino=None):
         )
     if lote.falhas:
         linhas.append(f"**Pendências · {len(lote.falhas)}**")
+        por_vaga = Counter(erro for _, erro in lote.falhas if erro in emojis.SEM_VAGAS.values())
+        for erro, quantidade in por_vaga.items():
+            linhas.append(f"**{quantidade}**  ·  {erro}")
         if privado:
-            for etapa, erro in lote.falhas[:6]:
+            demais = [(etapa, erro) for etapa, erro in lote.falhas if erro not in por_vaga]
+            for erro in por_vaga:
+                nomes = [codigo(t.nome, 28) for t, causa in lote.falhas if causa == erro]
+                linhas.append(", ".join(nomes[:4]) + (f" e mais {len(nomes) - 4}" if len(nomes) > 4 else ""))
+            for etapa, erro in demais[:6]:
                 linhas.append(f"{codigo(etapa.nome, 40)} · {curto(erro, 150)}")
-            if len(lote.falhas) > 6:
-                linhas.append(f"-# E mais {len(lote.falhas) - 6} na prévia.")
-        if not lote.aviso:
+            if len(demais) > 6:
+                linhas.append(f"-# E mais {len(demais) - 6} na prévia.")
+        if por_vaga:
+            linhas.append("Libere vagas no destino e revise com `_cmd push`.")
+        elif not lote.aviso:
             linhas.append("Use `_cmd push` para conferir o que faltou.")
     if privado and lote.restantes:
         linhas.append(f"-# Fora da seleção · {lote.restantes}")

@@ -94,6 +94,8 @@ class Lote:
         escolhidas = [p.mudancas[i] for i in sorted(selecao)]
         if not escolhidas or not all(m.aplicavel for m in escolhidas) or p.dependencias(selecao):
             raise Aviso("Confira a seleção. Faltam itens necessários para aplicar o push.")
+        if p.excedentes(selecao):
+            raise Aviso("A seleção excede as vagas de emojis do destino. Retire alguns antes de aplicar.")
         anteriores = set(p.destino.itens) if any(m.acao == "ordenar" for m in escolhidas) else set()
         itens = [Etapa(m.acao, m.chave, fila(m), _selo(p, m, anteriores), m.item.nome) for m in escolhidas]
         canal = mensagem.channel.id if mensagem else 0

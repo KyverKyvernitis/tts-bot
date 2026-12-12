@@ -1,11 +1,12 @@
 from __future__ import annotations
 
 import re
-from collections import defaultdict
+from collections import Counter, defaultdict
 from dataclasses import dataclass, field
 
 import discord
 
+from . import emojis
 from .estado import Item, Servidor, Vinculo
 
 REFERENCIA = re.compile(r"<(?:#|@&|a?:[A-Za-z0-9_]+:)([0-9]{15,20})>")
@@ -178,6 +179,7 @@ class Plano:
     origem: Servidor
     destino: Servidor
     mudancas: list[Mudanca] = field(default_factory=list, init=False)
+    espera_emojis: float = field(default=0, init=False)
 
     def __post_init__(self):
         self.mapa = self.vinculo.mapa(self.origem.id)
@@ -236,11 +238,16 @@ class Plano:
 
         self._ordem("cargo")
         self._ordem("canal")
-        self.mudancas.sort(
-            key=lambda m: ("criar", "editar", "ordenar", "excluir", "revisar", "pendente", "local").index(
-                m.grupo
-            )
+        # Priorizar emojis que liberam sons e assuntos de canais. A ordem
+        # original desempata e continua valendo para os demais itens.
+        usos = Counter(
+            chave
+            for m in self.mudancas
+            if m.automatica and m.item.tipo in ("canal", "som")
+            for chave in self.requisitos(m)
         )
+        grupos = ("criar", "editar", "ordenar", "excluir", "revisar", "pendente", "local")
+        self.mudancas.sort(key=lambda m: (grupos.index(m.grupo), -usos[m.chave] if emojis.novo(m) else 0))
 
     def _novo(self, chave, item, alvo):
         m = Mudanca("criar", chave, alvo, item, tuple(item.dados))
@@ -345,7 +352,18 @@ class Plano:
             self._adicionar(m)
 
     def selecionadas(self):
-        selecao = {n for n, m in enumerate(self.mudancas) if m.automatica}
+        automaticas = {n for n, m in enumerate(self.mudancas) if m.automatica}
+        return self.ajustar_selecao(automaticas)
+
+    def excedentes(self, selecao):
+        return emojis.excedentes(self.destino, ((i, self.mudancas[i]) for i in sorted(selecao)))
+
+    def ajustar_selecao(self, selecao):
+        # Não reservar uma vaga para um emoji que ainda precisa de um cargo.
+        selecao = self._sem_dependencias_ausentes(selecao)
+        return self._sem_dependencias_ausentes(selecao - self.excedentes(selecao))
+
+    def _sem_dependencias_ausentes(self, selecao):
         # Uma dependência bloqueada não deve travar todo o lote.
         while faltam := self.dependencias(selecao):
             selecao = {n for n in selecao if not faltam.intersection(self.requisitos(self.mudancas[n]))}

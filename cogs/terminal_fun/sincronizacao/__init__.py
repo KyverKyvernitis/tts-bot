@@ -8,7 +8,7 @@ import sqlite3
 from contextlib import asynccontextmanager
 from pathlib import Path
 
-from . import visual
+from . import emojis, visual
 from .acompanhamento import Acompanhamento
 from .aplicacao import DESATUALIZADO, FALHAS_REDE, Aplicacao, motivo
 from .comparacao import Plano, fotografia, vincular
@@ -153,6 +153,7 @@ class Sincronizacao:
         if self.fechando:
             raise Aviso("O bot está reiniciando. Aguarde um instante.")
         app = Aplicacao(self.bot, self.banco, plano, lote)
+        painel.app = app
         self.ativos[app.codigo] = app, painel
         try:
             try:
@@ -196,7 +197,9 @@ class Sincronizacao:
             vinculo.bases[a.id][m.chave] = fotografia(a.itens[m.chave])
             vinculo.bases[b.id][alvo] = fotografia(b.itens[alvo])
             await asyncio.to_thread(self.banco.salvar, vinculo)
-            return Plano(vinculo, a, b)
+            atualizado = Plano(vinculo, a, b)
+            atualizado.espera_emojis = plano.espera_emojis
+            return atualizado
 
     async def preparar(self, origem, autor, argumento):
         vinculo = await asyncio.to_thread(self.banco.carregar, origem)
@@ -216,7 +219,11 @@ class Sincronizacao:
         if criado:
             vinculo = vincular(a, b)
             await asyncio.to_thread(self.banco.criar, vinculo)
-        return Plano(vinculo, a, b), criado
+        plano = Plano(vinculo, a, b)
+        if any(emojis.novo(m) for m in plano.mudancas):
+            limites = await asyncio.to_thread(self.banco.limites, destino)
+            plano.espera_emojis = limites.get("emoji", 0)
+        return plano, criado
 
     async def executar(self, ctx, comando, argumentos):
         if not ctx.guild:

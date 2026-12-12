@@ -5,6 +5,7 @@ import re
 
 import discord
 
+from .emojis import capacidade
 from .estado import Aviso, Item, Servidor, Vinculo
 
 CANAIS = {0: "Texto", 2: "Voz", 4: "Categoria", 5: "Anúncios", 13: "Palco", 15: "Fórum", 16: "Mídia"}
@@ -179,13 +180,26 @@ def montar(guild, canais, emojis, sons, membro_bot):
         canal = _canal(bruto, itens)
         if canal:
             itens[str(bruto["id"])] = canal
+    assinantes = {
+        str(cargo["id"])
+        for cargo in guild["roles"]
+        if (cargo.get("tags") or {}).get("subscription_listing_id")
+    }
     for bruto in emojis:
-        itens[str(bruto["id"])] = _emoji(bruto)
+        item = _emoji(bruto)
+        item.de_assinante = not assinantes.isdisjoint(item.dados["roles"])
+        itens[str(bruto["id"])] = item
     for bruto in sons:
         itens[str(bruto["sound_id"])] = _som(bruto)
     permissoes, hierarquia = _poderes(guild, membro_bot)
     return Servidor(
-        servidor, itens, set(guild.get("features", [])), _protegidos(guild), permissoes, hierarquia
+        servidor,
+        itens,
+        set(guild.get("features", [])),
+        _protegidos(guild),
+        permissoes,
+        hierarquia,
+        limite_emojis=capacidade(guild),
     )
 
 
@@ -198,7 +212,10 @@ async def ler(bot, guild):
         http.get_soundboard_sounds(gid),
         http.get_member(gid, bot.user.id),
     )
-    return montar(guild, canais, emojis, sons["items"], membro_bot)
+    servidor = montar(guild, canais, emojis, sons["items"], membro_bot)
+    if servidor.limite_emojis is None:
+        servidor.limite_emojis = getattr(bot.get_guild(gid), "emoji_limit", None)
+    return servidor
 
 
 async def _canal_excluido(bot, servidor, chave):

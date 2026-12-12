@@ -19,7 +19,7 @@ from aiohttp.test_utils import TestServer
 from discord.http import HTTPClient, Route
 
 from cogs.terminal_cmd import TerminalCommandCog
-from cogs.terminal_fun.sincronizacao import Sincronizacao, visual
+from cogs.terminal_fun.sincronizacao import Sincronizacao, emojis, visual
 from cogs.terminal_fun.sincronizacao.acompanhamento import Controle
 from cogs.terminal_fun.sincronizacao.estado import Aviso
 from cogs.terminal_fun.sincronizacao.limites import Escritas, observar
@@ -56,6 +56,8 @@ class Transporte(HTTPClient):
     async def get_from_cdn(self, url):
         if "soundboard-sounds" in url:
             return b"OggS-audio"
+        if ".gif?" in url:
+            return b"GIF89a-imagem"
         return b"\x89PNG\r\n\x1a\n-imagem"
 
     async def request(self, route, **kwargs):
@@ -99,6 +101,8 @@ class Transporte(HTTPClient):
         if route.method == "POST":
             self.proximo += 1
             novo = {identificador: str(self.proximo), "position": 1, **kwargs["json"]}
+            if recurso == "emojis":
+                novo["animated"] = novo["image"].startswith("data:image/gif")
             itens.append(novo)
             if self.interromper:
                 self.interromper = False
@@ -122,7 +126,9 @@ class SincronizacaoTests(unittest.IsolatedAsyncioTestCase):
         self.addCleanup(pasta.cleanup)
         self.http = Transporte()
         self.bot = SimpleNamespace(
-            http=self.http, user=SimpleNamespace(id=BOT), get_guild=lambda gid: self.http.guilds.get(str(gid))
+            http=self.http,
+            user=SimpleNamespace(id=BOT),
+            get_guild=lambda gid: self.http.guilds.get(str(gid)),
         )
         self.servico = Sincronizacao(self.bot, Path(pasta.name) / "dados.sqlite3")
         self.a = self.http.guilds[A]
@@ -703,7 +709,10 @@ class SincronizacaoTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_cancelar_preserva_post_enviado_e_impede_exclusoes(self):
         await self.plano(A, B)
-        self.a["channels"] = [{"id": "60", "type": 0, "name": "um"}, {"id": "61", "type": 0, "name": "dois"}]
+        self.a["channels"] = [
+            {"id": "60", "type": 0, "name": "um"},
+            {"id": "61", "type": 0, "name": "dois"},
+        ]
         p = await self.plano()
         enviado = asyncio.Event()
         confirmar = asyncio.Event()
@@ -901,3 +910,215 @@ class SincronizacaoTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(lote.feitos), 2)
         self.assertFalse(lote.aviso)
         self.assertFalse(lote.esperas)
+
+    async def test_87_estaticos_em_servidor_novo_sem_post_excedente(self):
+        self.b["premium_tier"] = 0
+        self.a["emojis"] = [{"id": str(i), "name": f"icone_{i}"} for i in range(100, 187)]
+        p = await self.plano(A, B)
+        self.assertFalse(self.http.escritas)
+        painel = Painel(self.servico, AUTOR, p, "push")
+        self.assertEqual(len(painel.selecao), 50)
+        self.assertIn("37** sem vaga", str(painel.to_components()))
+        self.assertIn("Novos emojis", str(painel.to_components()))
+        self.assertLessEqual(painel.total_children_count, 40)
+        self.assertLessEqual(painel.content_length(), 4000)
+        painel._navegar("filtrar", "emojis")
+        painel._navegar("86", None)
+        painel._navegar("alternar", None)
+        painel._navegar("revisar", None)
+        painel.montar()
+        self.assertIn("retire **1**", str(painel.to_components()))
+        self.assertNotIn("Aplicar 51", str(painel.to_components()))
+        with self.assertRaisesRegex(Aviso, "excede"):
+            await self.aplicar(p, painel.selecao)
+        self.assertFalse(self.http.escritas)
+        painel._navegar("voltar", None)
+        painel._navegar("0", None)
+        painel._navegar("alternar", None)
+        lote = await self.aplicar(p, painel.selecao)
+        self.assertEqual((len(lote.feitos), lote.restantes), (50, 37))
+        self.assertEqual(len(self.http.escritas), 50)
+        self.assertIn("icone_186", [e["name"] for e in self.b["emojis"]])
+        self.assertFalse(lote.esperas)
+        self.assertFalse((await self.plano()).selecionadas())
+
+    async def test_105_de_142_pausa_e_retomada_exatamente_uma_vez(self):
+        self.b["premium_tier"] = 0
+        self.a["roles"].extend(
+            {"id": str(i), "name": f"cargo_{i}", "permissions": "0", "position": i} for i in range(100, 128)
+        )
+        self.a["channels"].extend({"id": str(i), "name": f"canal_{i}", "type": 0} for i in range(200, 225))
+        self.a["emojis"] = [
+            {"id": str(i), "name": f"icone_{i}", "animated": i >= 350} for i in range(300, 387)
+        ]
+        original = self.http.request
+        pausas = []
+
+        async def responder(route, **kwargs):
+            if (
+                route.method == "POST"
+                and route.url.endswith("/emojis")
+                and len(self.b["emojis"]) == 50
+                and not pausas
+            ):
+                pausas.append(time.time())
+                raise discord.RateLimited(3555.66)
+            return await original(route, **kwargs)
+
+        self.http.request = responder
+        p = await self.plano(A, B)
+        self.assertEqual(len(p.selecionadas()), 142)
+
+        async def progresso(app):
+            if app.lote.esperas and not app.ativos:
+                self.assertEqual(len(app.lote.feitos), 105)
+                publico = str(visual.progresso(app).to_component_dict())
+                self.assertIn("Emojis em pausa", publico)
+                self.assertIn("37 na fila", publico)
+                self.assertNotIn("icone_350", publico)
+                privado = str(visual.progresso(app, privado=True).to_component_dict())
+                self.assertIn("Animados 37", privado)
+                self.assertIn("icone_350", privado)
+                app.suspender()
+
+        lote = await asyncio.wait_for(self.servico.aplicar(p, AUTOR, p.selecionadas(), progresso), 8)
+        self.assertTrue(lote.suspenso, lote.aviso)
+        self.assertGreaterEqual(lote.esperas["emoji"], pausas[0] + 3555.66)
+        self.assertIn(
+            "Próxima tentativa",
+            str(Painel(self.servico, AUTOR, await self.plano(), "push").to_components()),
+        )
+        self.assertEqual(len(self.b["emojis"]), 50)
+        self.reiniciar()
+        await asyncio.wait_for(self.servico.recuperacao, 5)
+        self.assertEqual(len(self.b["emojis"]), 87)
+        self.assertEqual(len({e["name"] for e in self.b["emojis"]}), 87)
+        self.assertEqual(sum(e["animated"] for e in self.b["emojis"]), 37)
+        with self.servico.banco._conexao() as db:
+            self.assertEqual(db.execute("SELECT count(*) FROM historico").fetchone()[0], 142)
+        self.assertFalse(self.servico.banco.execucoes())
+
+    async def test_lotacao_na_api_bloqueia_apenas_criacoes_do_mesmo_tipo(self):
+        self.b["premium_tier"] = 1
+        self.a["emojis"] = [
+            {"id": str(i), "name": f"icone_{i}", "animated": i == 100} for i in range(100, 140)
+        ]
+        self.a["soundboard-sounds"].append({"sound_id": "99", "name": "bip", "emoji_id": "138"})
+        chamadas = []
+        original = self.http.request
+
+        async def responder(route, **kwargs):
+            if route.method == "POST" and route.url.endswith("/emojis"):
+                chamadas.append(kwargs["json"]["name"])
+                if chamadas[-1] != "icone_100":
+                    raise discord.HTTPException(
+                        SimpleNamespace(status=400, reason=""), {"code": 30008, "message": "full"}
+                    )
+            return await original(route, **kwargs)
+
+        self.http.request = responder
+        p = await self.plano(A, B)
+        lote = await self.aplicar(p)
+        self.assertEqual(chamadas, ["icone_138", "icone_100"])
+        self.assertEqual(len(lote.feitos), 1)
+        self.assertEqual(len(lote.falhas), 40)
+        self.assertFalse(self.b["soundboard-sounds"])
+        self.assertFalse(lote.esperas)
+        self.assertFalse(p.vinculo.pendentes)
+        self.assertIn("Sem vagas para emojis estáticos", str(visual.resultado(lote).to_components()))
+
+    async def test_sem_novos_emojis_reversivel_e_sem_referencias_quebradas(self):
+        self.a["premium_tier"] = 0
+        self.b["emojis"] = [{"id": "101", "name": "nub"}, {"id": "102", "name": "sol"}]
+        self.b["channels"].append({"id": "31", "name": "lobby", "type": 0})
+        self.b["soundboard-sounds"] = [
+            {"sound_id": "142", "name": "com_emoji", "emoji_id": "102"},
+            {"sound_id": "143", "name": "livre"},
+        ]
+        p = await self.plano(B, A)
+        painel = Painel(self.servico, AUTOR, p, "push")
+        inicial = set(painel.selecao)
+        self.assertEqual(p.mudancas[0].chave, "102")
+        painel._navegar("sem_emojis", None)
+        painel.montar()
+        self.assertIn("Restaurar seleção", str(painel.to_components()))
+        self.assertFalse(p.dependencias(painel.selecao))
+        self.assertEqual({p.mudancas[i].chave for i in painel.retiradas}, {"101", "102", "142"})
+        painel._navegar("restaurar", None)
+        self.assertEqual(painel.selecao, inicial)
+        painel._navegar("sem_emojis", None)
+        painel._navegar("revisar", None)
+        painel.montar()
+        self.assertIn("Itens que dependem deles **1**", str(painel.to_components()))
+        lote = await self.aplicar(p, painel.selecao)
+        self.assertFalse(lote.falhas)
+        self.assertFalse(self.a["emojis"])
+        self.assertEqual(self.a["channels"][-1]["name"], "lobby")
+        self.assertEqual([s["name"] for s in self.a["soundboard-sounds"]], ["livre"])
+
+    async def test_vagas_reais_e_prioridade_de_assunto_com_uma_vaga(self):
+        self.b["premium_tier"] = 0
+        self.b["roles"].append(
+            {
+                "id": "61",
+                "position": 1,
+                "name": "Assinante",
+                "permissions": "0",
+                "managed": True,
+                "tags": {"subscription_listing_id": "9"},
+            }
+        )
+        self.b["emojis"] = [{"id": str(i), "name": f"s_{i}"} for i in range(100, 149)]
+        self.b["emojis"].extend(
+            [
+                {"id": "151", "name": "twitch", "managed": True},
+                {"id": "152", "name": "sub", "roles": ["61"]},
+                {"id": "153", "name": "gif", "animated": True},
+            ]
+        )
+        chave = "100000000000000076"
+        self.a["emojis"] = [{"id": "40", "name": "livre"}, {"id": chave, "name": "alvo"}]
+        self.a["channels"][0]["topic"] = f"<:alvo:{chave}>"
+        p = await self.plano(A, B)
+        self.assertEqual(emojis.vagas(p.destino), {"estatico": 1, "animado": 49, "assinante": 24})
+        lote = await self.aplicar(p)
+        self.assertFalse(lote.falhas)
+        self.assertEqual(self.b["emojis"][-1]["name"], "alvo")
+        self.assertIn(self.b["emojis"][-1]["id"], self.b["channels"][0]["topic"])
+        for nivel, limite in enumerate((50, 100, 150, 250)):
+            self.b["premium_tier"] = nivel
+            self.assertEqual((await self.plano()).destino.limite_emojis, limite)
+        self.b.update(premium_tier=0, features=["MORE_EMOJI"])
+        self.assertEqual((await self.plano()).destino.limite_emojis, 200)
+
+    async def test_queda_de_nivel_durante_pausa_poupa_pedidos_e_mantem_vagas_animadas(self):
+        self.b["premium_tier"] = 1
+        self.b["emojis"] = [{"id": str(i), "name": f"s_{i}"} for i in range(100, 150)]
+        self.a["emojis"] = [
+            {"id": "31", "name": "extra"},
+            {"id": "32", "name": "animado", "animated": True},
+        ]
+        self.a["soundboard-sounds"].append({"sound_id": "33", "name": "preso", "emoji_id": "31"})
+        tentativas = self.limitar("emojis")
+        await self.suspender_apos_limite(await self.plano(A, B))
+        self.b["premium_tier"] = 0
+        self.reiniciar()
+        await asyncio.wait_for(self.servico.recuperacao, 3)
+        self.assertEqual(tentativas, ["emojis", "emojis"])
+        self.assertEqual(len(self.b["emojis"]), 51)
+        self.assertEqual(self.b["emojis"][-1]["name"], "animado")
+        self.assertFalse(self.b["soundboard-sounds"])
+        self.assertFalse(self.servico.banco.execucoes())
+        self.assertFalse(self.servico.banco.carregar(A).pendentes)
+
+    async def test_429_respeita_o_maior_prazo_e_escopo_global(self):
+        resposta = SimpleNamespace(
+            status=429,
+            headers={"Via": "teste", "Retry-After": "61"},
+            json=AsyncMock(return_value={"retry_after": 60.3}),
+        )
+        with self.assertRaises(discord.RateLimited) as erro:
+            await observar(resposta)
+        self.assertEqual(erro.exception.retry_after, 61)
+        resposta.headers["X-RateLimit-Scope"] = "global"
+        await observar(resposta)

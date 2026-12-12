@@ -26,13 +26,20 @@ async def observar(resposta):
         dados = await resposta.json(content_type=None)
     except (ValueError, UnicodeError):
         return
-    if not isinstance(dados, dict) or dados.get("global") or resposta.headers.get("X-RateLimit-Global"):
+    if (
+        not isinstance(dados, dict)
+        or dados.get("global")
+        or resposta.headers.get("X-RateLimit-Global")
+        or resposta.headers.get("X-RateLimit-Scope") == "global"
+    ):
         # O discord.py coordena o limite global com as outras funções do bot.
         return
-    espera = segundos(dados.get("retry_after"))
-    if espera is None:
-        espera = segundos(resposta.headers.get("Retry-After"))
-    if espera is not None:
+    # O cabeçalho pode arredondar a fração do JSON. Respeitar ambos os prazos.
+    espera = max(
+        segundos(dados.get("retry_after")) or 0,
+        segundos(resposta.headers.get("Retry-After")) or 0,
+    )
+    if espera:
         raise discord.RateLimited(espera)
 
 
