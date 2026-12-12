@@ -190,6 +190,14 @@ class Painel(Vista):
             for k, (rotulo, emoji) in v.GRUPOS.items()
             if contagem[k]
         ]
+        if p.estrutura:
+            opcoes.append(
+                discord.SelectOption(
+                    label=f"Canais e categorias · {len(p.estrutura)}",
+                    value="canais",
+                    default=self.filtro == "canais",
+                )
+            )
         previa = v.previa_emojis(p, self.selecao if push else None)
         if previa:
             opcoes.append(
@@ -199,13 +207,22 @@ class Painel(Vista):
             itens.append(ui.ActionRow(Menu("filtrar", "Filtrar alterações", opcoes)))
         if not p.mudancas:
             itens.append(ui.TextDisplay("**Tudo em dia**\nOs itens vinculados já coincidem."))
-        if previa:
+        if push and (estrutura := v.previa_estrutura(p, self.selecao)):
+            itens.append(estrutura)
+        if previa and self.filtro != "canais":
             itens.append(previa)
         linhas = [
             (i, m)
             for i, m in enumerate(p.mudancas)
-            if self.filtro in ("todas", m.grupo) or self.filtro == "emojis" and emojis.novo(m)
+            if self.filtro in ("todas", m.grupo)
+            or self.filtro == "emojis"
+            and emojis.novo(m)
+            or self.filtro == "canais"
+            and i in p.estrutura
         ]
+        if push and self.filtro == "canais":
+            linhas.sort(key=lambda par: par[0] in self.selecao)
+        assuntos = p.assuntos_pendentes(self.selecao)
         inicio = self.pagina * PAGINA
         for i, m in linhas[inicio : inicio + PAGINA]:
             marca = ""
@@ -215,6 +232,12 @@ class Painel(Vista):
                 marca = " · indisponível"
             elif m.aviso and i not in self.selecao:
                 marca = " · revisar"
+            elif push and i in p.estrutura:
+                dep = p.requisito_pendente(m, self.selecao)
+                if dep is not None:
+                    marca = " · " + v.motivo_dependencia(p.mudancas[dep])
+                elif i in assuntos:
+                    marca = " · incluído sem o assunto"
             icone = v.GRUPOS[m.grupo][1]
             texto = f"-# {icone} {v.ACOES[m.acao]} · {v.rotulo(m.item)}{marca}\n{v.linha(p, m)}"
             itens.append(ui.Section(ui.TextDisplay(texto), accessory=Botao(str(i), "Ver")))
@@ -231,6 +254,8 @@ class Painel(Vista):
                 cor = v.AMBAR
             if contagem["excluir"] and self.filtro != "excluir":
                 acoes.append(Botao("exclusoes", "Exclusões"))
+            if canais := p.canais_disponiveis(self.selecao):
+                acoes.append(Botao("incluir_canais", f"Incluir canais · {len(canais)}"))
             if self.retiradas:
                 acoes.append(Botao("restaurar", "Restaurar seleção"))
             elif any(emojis.novo(p.mudancas[i]) for i in self.selecao):
@@ -284,6 +309,24 @@ class Painel(Vista):
             return itens, cor
 
         acoes = [Botao("voltar", "Voltar")]
+        dep = None
+        if self.modo == "push" and self.indice in p.estrutura:
+            dep = p.requisito_pendente(m, self.selecao)
+            if dep is not None:
+                requisito = p.mudancas[dep]
+                motivo = requisito.bloqueio or requisito.aviso or "Inclua este item antes de enviar."
+                itens.append(ui.TextDisplay(f"**Depende de** {v.codigo(v.nome(requisito.item))}\n{motivo}"))
+                acoes.append(Botao(str(dep), f"Ver {v.rotulo(requisito.item).lower()}"))
+                cor = v.AMBAR
+            elif faltam := p.assuntos_pendentes(self.selecao).get(self.indice):
+                nomes = [v.codigo(v.nome(p.origem.itens[k]), 32) for k in sorted(faltam)[:4]]
+                extra = f" e mais {len(faltam) - 4}" if len(faltam) > 4 else ""
+                itens.append(
+                    ui.TextDisplay(
+                        "**Assunto pendente**\nO canal será criado com os acessos configurados."
+                        "\n-# O assunto depende de " + ", ".join(nomes) + extra
+                    )
+                )
         if candidatos:
             acoes.append(Botao("pares", "Vincular", "🔗"))
         if self.modo == "push" and m.aplicavel:
@@ -291,7 +334,7 @@ class Painel(Vista):
                 acoes.append(Botao("alternar", "Retirar da seleção"))
             elif m.acao == "excluir":
                 acoes.append(Botao("alternar", "Incluir exclusão", estilo=PERIGO))
-            else:
+            elif dep is None:
                 acoes.append(
                     Botao("alternar", "Usar origem" if m.acao == "editar" else "Incluir", estilo=PRIMARIO)
                 )
@@ -306,6 +349,8 @@ class Painel(Vista):
         faltam = p.dependencias(self.selecao)
         contagem = Counter(m.acao for m in escolhidas)
         itens.append(ui.TextDisplay("  ·  ".join(f"{v.ACOES[k]} **{n}**" for k, n in contagem.items())))
+        if estrutura := v.previa_estrutura(p, self.selecao):
+            itens.append(estrutura)
         cor, estilo = v.AZUL, PRIMARIO
         excedentes = p.excedentes(self.selecao)
         if excedentes:
@@ -398,6 +443,9 @@ class Painel(Vista):
             manter = self.plano.ajustar_selecao(sem)
             self.retiradas = self.selecao - manter
             self.selecao = manter
+        elif acao == "incluir_canais":
+            self.selecao.update(self.plano.canais_disponiveis(self.selecao))
+            self.pagina = 0
         elif acao == "restaurar":
             self.selecao.update(self.retiradas)
             self.retiradas.clear()

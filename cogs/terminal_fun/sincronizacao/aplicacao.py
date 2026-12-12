@@ -135,16 +135,22 @@ def _confirmar_campos(plano, m, alvo, retorno):
         novo.locais = []
         novo.posicao = retorno.get("position", 0)
         destino.itens[alvo] = novo
-        plano.base[m.chave] = fotografia(m.item)
+        plano.base[m.chave] = fotografia(origem.itens[m.chave])
         plano.outra_base[alvo] = fotografia(novo)
     item = destino.itens[alvo]
+    adaptados = plano.adaptacoes(m)
     for campo, valor in traduzir(m.dados, plano.mapa).items():
+        parcial = "_parcial_" + campo
+        plano.base[m.chave].pop(parcial, None)
+        plano.outra_base[alvo].pop(parcial, None)
+        if campo in adaptados:
+            plano.outra_base[alvo][parcial] = True
         if campo in ("icon", "banner"):
             valor = retorno.get(campo)
-            plano.base[m.chave]["_ok_" + campo] = True
-            plano.outra_base[alvo]["_ok_" + campo] = True
+            plano.base[m.chave]["_ok_" + campo] = campo not in adaptados
+            plano.outra_base[alvo]["_ok_" + campo] = campo not in adaptados
         item.dados[campo] = valor
-        plano.base[m.chave][campo] = m.item.dados[campo]
+        plano.base[m.chave][campo] = origem.itens[m.chave].dados[campo]
         plano.outra_base[alvo][campo] = valor
 
 
@@ -311,6 +317,7 @@ class Aplicacao:
         if pedido.adiar:
             p.destino.itens[alvo].dados["topic"] = None
             p.outra_base[alvo]["topic"] = None
+            p.outra_base[alvo]["_parcial_topic"] = True
             assunto = Mudanca("editar", m.chave, alvo, m.item, ("topic",))
             self.pendentes[pedido.indice] = assunto
             self.lote.adiar_assunto(pedido.indice, p, assunto)
@@ -346,7 +353,12 @@ class Aplicacao:
         while ausentes:
             proximas = set()
             for i, m in list(self.pendentes.items()):
-                if i not in ativos and self.plano.requisitos(m) & ausentes:
+                if i not in ativos and self.plano.obrigatorios(m) & ausentes:
+                    if self.lote.itens[i].falta_assunto:
+                        # O canal já foi confirmado. Só o assunto segue para outro push.
+                        self.lote.itens[i].estado = "feito"
+                        self.pendentes.pop(i)
+                        continue
                     self._falhar(i, "Um item necessário não pôde ser criado.")
                     if m.acao == "criar":
                         proximas.add(m.chave)
@@ -406,8 +418,17 @@ class Aplicacao:
             else:
                 chave, antes, depois = self._confirmar(pedido, retorno)
                 registro = (self.lote.lote, self.autor, self.destino, m.acao, chave, antes, depois)
-                if not pedido.adiar:
-                    self.lote.itens[i].estado = "feito"
+                etapa = self.lote.itens[i]
+                if pedido.adiar:
+                    # Só aguardar referências que ainda podem chegar neste lote.
+                    # As demais voltam na prévia como uma edição, sem novo POST.
+                    disponiveis = self.plano.referencias_disponiveis(self.pendentes.values())
+                    esperar = self.plano.requisitos(self.pendentes[i]) <= disponiveis
+                else:
+                    etapa.falta_assunto = False
+                    esperar = False
+                if not esperar:
+                    etapa.estado = "feito"
                     self.pendentes.pop(i)
         if self.lote.falhas:
             self._propagar_falhas()
@@ -435,7 +456,7 @@ class Aplicacao:
                 break
             if grupo in ocupadas or m.acao == "ordenar" and grupo in antes_da_ordem:
                 continue
-            ids = referencias(m.dados) if m.acao == "criar" else p.requisitos(m)
+            ids = p.obrigatorios(m)
             if any(p.mapa.get(k) not in p.destino.itens for k in ids):
                 continue
             ocupadas.add(grupo)

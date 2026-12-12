@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import re
 from collections import Counter, defaultdict
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 
 import discord
 
@@ -25,6 +25,19 @@ def fotografia(item: Item) -> dict:
 
 def assinatura(item: Item):
     return item.tipo, item.canal, item.animado
+
+
+def _estilo_disponivel(item: Item, destino: Servidor) -> Item:
+    """Projetar só a aparência suportada. O inventário e as permissões ficam intactos."""
+    if item.tipo != "cargo":
+        return item
+    dados = dict(item.dados)
+    if "ROLE_ICONS" not in destino.recursos and (dados.get("icon") or dados.get("unicode_emoji")):
+        dados.update(icon=None, unicode_emoji=None)
+    cores = dados.get("colors")
+    if cores and "ENHANCED_ROLE_COLORS" not in destino.recursos:
+        dados["colors"] = dict(cores, secondary_color=None, tertiary_color=None)
+    return replace(item, dados=dados) if dados != item.dados else item
 
 
 def _indice(servidor: Servidor):
@@ -128,7 +141,7 @@ def _impedimento(m: Mudanca, destino: Servidor) -> str:
     if item.tipo == "cargo":
         if not permissoes.manage_roles:
             return "O bot precisa da permissão Gerenciar cargos."
-        if m.alvo and m.alvo != destino.id:
+        if m.acao != "criar" and m.alvo and m.alvo != destino.id:
             atual = destino.itens[m.alvo]
             if (atual.posicao, -int(m.alvo)) >= destino.hierarquia:
                 return "Coloque este cargo abaixo do cargo do bot."
@@ -193,6 +206,16 @@ class Plano:
         self.base = self.vinculo.bases[self.origem.id]
         self.outra_base = self.vinculo.bases[self.destino.id]
         self._comparar()
+        self.criacoes = {m.chave: i for i, m in enumerate(self.mudancas) if m.acao == "criar"}
+        self.estrutura = {
+            i for i in self.criacoes.values() if self.mudancas[i].item.tipo in ("canal", "categoria")
+        }
+
+    def adaptacoes(self, m):
+        if m.item.tipo != "cargo" or m.acao not in ("criar", "editar"):
+            return set()
+        bruto = self.origem.itens[m.chave].dados
+        return {k for k in m.campos if bruto[k] != m.item.dados[k]}
 
     def candidatos(self, item: Item):
         return self.livres.get(assinatura(item), [])
@@ -210,6 +233,7 @@ class Plano:
         for chave, item in self.origem.itens.items():
             if item.gerido:
                 continue
+            item = _estilo_disponivel(item, self.destino)
             alvo = self.mapa.get(chave)
             outro = self.destino.itens.get(alvo)
             if outro is None:
@@ -272,6 +296,19 @@ class Plano:
                 continue
             mudou_a = original.get(campo) != item.dados[campo]
             mudou_b = atual.get(campo) != existente
+            # No sentido inverso, uma adaptação feita pelo bot não é um pedido
+            # de apagar o assunto, o ícone ou o gradiente do servidor original.
+            if (
+                original.get("_parcial_" + campo)
+                and original.get(campo) == self.origem.itens[chave].dados[campo]
+            ):
+                continue
+            if (
+                item.tipo == "cargo"
+                and campo in ("icon", "unicode_emoji")
+                and "ROLE_ICONS" not in self.destino.recursos
+            ):
+                continue
             if campo in ("banner", "icon") and atual.get("_ok_" + campo) and not (mudou_a or mudou_b):
                 continue
             if item.tipo == "servidor" and campo in ("icon", "banner") and valor:
@@ -311,6 +348,10 @@ class Plano:
                     grupos[a] = [c for c in grupos[a] if c not in par]
                 grupos[max(avisos, key=bool)].extend(par)
         for aviso, campos in grupos.items():
+            # Uma referência no assunto não impede renomear ou mover um canal.
+            if len(campos) > 1 and "topic" in campos and REFERENCIA.search(dados.get("topic") or ""):
+                campos.remove("topic")
+                self._adicionar(Mudanca("editar", chave, alvo, item, ("topic",), aviso))
             if campos:
                 self._adicionar(Mudanca("editar", chave, alvo, item, tuple(campos), aviso))
 
@@ -366,8 +407,13 @@ class Plano:
     def _sem_dependencias_ausentes(self, selecao):
         # Uma dependência bloqueada não deve travar todo o lote.
         while faltam := self.dependencias(selecao):
-            selecao = {n for n in selecao if not faltam.intersection(self.requisitos(self.mudancas[n]))}
+            selecao = {n for n in selecao if not faltam.intersection(self.obrigatorios(self.mudancas[n]))}
         return selecao
+
+    def obrigatorios(self, m):
+        # O canal pode nascer sem o assunto. Categoria e regras de acesso
+        # precisam existir desde o POST inicial, inclusive no push inverso.
+        return referencias(m.dados) if m.acao == "criar" else self.requisitos(m)
 
     def requisitos(self, m):
         ids = referencias(m.dados)
@@ -376,10 +422,52 @@ class Plano:
                 ids.add(chave)
         return ids
 
-    def dependencias(self, selecao: set[int]):
+    def referencias_disponiveis(self, mudancas):
         disponiveis = {k for k, v in self.mapa.items() if v in self.destino.itens}
-        disponiveis.update(self.mudancas[n].chave for n in selecao if self.mudancas[n].acao == "criar")
+        disponiveis.update(m.chave for m in mudancas if m.acao == "criar")
+        return disponiveis
+
+    def disponiveis(self, selecao):
+        return self.referencias_disponiveis(self.mudancas[i] for i in selecao)
+
+    def dependencias(self, selecao: set[int]):
+        disponiveis = self.disponiveis(selecao)
         faltam = set()
         for n in selecao:
-            faltam.update(self.requisitos(self.mudancas[n]) - disponiveis)
+            faltam.update(self.obrigatorios(self.mudancas[n]) - disponiveis)
         return faltam
+
+    def assuntos_pendentes(self, selecao):
+        disponiveis = self.disponiveis(selecao)
+        pendentes = {}
+        for i in self.estrutura & selecao:
+            m = self.mudancas[i]
+            faltam = self.requisitos(m) - self.obrigatorios(m) - disponiveis
+            if faltam:
+                pendentes[i] = faltam
+        return pendentes
+
+    def canais_disponiveis(self, selecao):
+        # Incluir apenas criações automáticas. Não acrescentar cargos, conflitos,
+        # exclusões ou edições de acesso sem escolha explícita.
+        novas = {i for i in self.estrutura - selecao if self.mudancas[i].automatica}
+        return self._sem_dependencias_ausentes(selecao | novas) - selecao
+
+    def requisito_pendente(self, m, selecao):
+        """Seguir a categoria até o cargo que precisa de atenção no painel."""
+        disponiveis = self.disponiveis(selecao)
+        vistos = set()
+        indice = None
+        while True:
+            chaves = sorted(self.obrigatorios(m) - disponiveis - vistos)
+            if not chaves:
+                return indice
+            chave = chaves[0]
+            vistos.add(chave)
+            proximo = self.criacoes.get(chave)
+            if proximo is None:
+                return indice
+            indice = proximo
+            m = self.mudancas[indice]
+            if not m.automatica:
+                return indice

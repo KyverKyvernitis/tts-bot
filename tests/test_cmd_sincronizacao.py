@@ -1122,3 +1122,250 @@ class SincronizacaoTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(erro.exception.retry_after, 61)
         resposta.headers["X-RateLimit-Scope"] = "global"
         await observar(resposta)
+
+    async def test_categorias_com_cargos_premium_preservam_acessos_sem_icones(self):
+        self.a["features"] = ["ROLE_ICONS", "ENHANCED_ROLE_COLORS"]
+        self.a["roles"].extend(
+            [
+                {
+                    "id": "31",
+                    "name": "Equipe",
+                    "position": 2,
+                    "permissions": "1024",
+                    "icon": "hash",
+                    "colors": {"primary_color": 123, "secondary_color": 456},
+                },
+                {"id": "32", "name": "Leitor", "position": 1, "permissions": "0", "unicode_emoji": "⭐"},
+            ]
+        )
+        acesso = [
+            {"id": A, "type": 0, "allow": "0", "deny": "1024"},
+            {"id": "31", "type": 0, "allow": "1024", "deny": "0"},
+            {"id": "32", "type": 0, "allow": "1024", "deny": "2048"},
+        ]
+        self.a["channels"].extend(
+            [
+                {"id": "41", "type": 4, "name": "INFORMAÇÕES", "permission_overwrites": acesso},
+                {"id": "42", "type": 4, "name": "SOCIAL", "permission_overwrites": acesso},
+                {"id": "43", "type": 0, "name": "regras", "parent_id": "41", "permission_overwrites": acesso},
+                {
+                    "id": "44",
+                    "type": 0,
+                    "name": "bate-papo",
+                    "parent_id": "42",
+                    "permission_overwrites": acesso,
+                },
+            ]
+        )
+        self.b["premium_tier"] = 0
+        self.b["emojis"] = [{"id": str(i), "name": f"local_{i}"} for i in range(100, 150)]
+        self.a["emojis"] = [{"id": str(i), "name": f"fora_{i}"} for i in range(200, 275)]
+        origem = copy.deepcopy(self.a)
+        p = await self.plano(A, B)
+        painel = Painel(self.servico, AUTOR, p, "push")
+        self.assertEqual(len(p.estrutura & painel.selecao), 4)
+        self.assertIn("4/4", str(painel.to_components()))
+        self.assertIn("visual adaptado", str(painel.to_components()))
+        self.assertEqual(p.origem.itens["31"].dados["icon"], "hash")
+        self.assertFalse(self.http.escritas)
+        self.http.get_from_cdn = AsyncMock(side_effect=AssertionError("mídia incompatível"))
+        lote = await self.aplicar(p)
+        self.assertFalse(lote.falhas or lote.aviso)
+        self.http.get_from_cdn.assert_not_awaited()
+        self.assertEqual(self.a, origem)
+        for cargo in self.b["roles"][2:]:
+            self.assertNotIn("icon", cargo)
+            self.assertNotIn("unicode_emoji", cargo)
+            self.assertIsNone(cargo["colors"]["secondary_color"])
+        equipe = next(r for r in self.b["roles"] if r["name"] == "Equipe")
+        self.assertEqual(equipe["colors"]["primary_color"], 123)
+        self.assertEqual(equipe["permissions"], "1024")
+        mapa = (await self.plano()).mapa
+        for canal in self.b["channels"][1:]:
+            self.assertEqual(
+                {r["id"]: (r["allow"], r["deny"]) for r in canal["permission_overwrites"]},
+                {B: ("0", "1024"), mapa["31"]: ("1024", "0"), mapa["32"]: ("1024", "2048")},
+            )
+            if canal["type"] == 0:
+                self.assertEqual(canal["parent_id"], mapa["41" if canal["name"] == "regras" else "42"])
+        for lado in (A, B):
+            novo = await self.plano(lado)
+            self.assertFalse([m for m in novo.mudancas if m.item.tipo in ("cargo", "categoria", "canal")])
+        self.b["features"] = list(self.a["features"])
+        habilitado = await self.plano()
+        self.assertEqual(
+            {k for m in habilitado.mudancas if m.item.tipo == "cargo" for k in m.campos},
+            {"icon", "unicode_emoji", "colors"},
+        )
+
+    async def test_sem_vagas_cria_canal_e_completa_so_assunto_quando_liberar(self):
+        emoji = "100000000000004001"
+        assunto = f"Veja <:sol:{emoji}>"
+        self.b["premium_tier"] = 0
+        self.b["emojis"] = [{"id": str(i), "name": f"existente_{i}"} for i in range(100, 150)]
+        self.a["emojis"].append({"id": emoji, "name": "sol"})
+        self.a["channels"].append({"id": "50", "name": "dicas", "type": 0, "topic": assunto})
+        p = await self.plano(A, B)
+        self.assertEqual(p.assuntos_pendentes(p.selecionadas()), {p.criacoes["50"]: {emoji}})
+        self.assertIn("sem o assunto", str(Painel(self.servico, AUTOR, p, "push").to_components()))
+        lote = await self.aplicar(p)
+        self.assertFalse(lote.falhas or lote.aviso)
+        self.assertIn("assunto pendente", str(visual.resultado(lote).to_components()))
+        criado = self.b["channels"][-1]
+        self.assertNotIn("topic", criado)
+        self.assertEqual((await self.plano()).mapa["50"], criado["id"])
+        self.assertFalse((await self.plano()).selecionadas())
+        inverso = await self.plano(B)
+        self.assertFalse([m for m in inverso.mudancas if "topic" in m.campos])
+        self.b["emojis"].pop()
+        self.http.escritas.clear()
+        lote = await self.aplicar(await self.plano())
+        self.assertFalse(lote.falhas or lote.aviso)
+        self.assertEqual([metodo for metodo, _, _ in self.http.escritas], ["POST", "PATCH"])
+        self.assertEqual(self.http.escritas[-1][1], ["channels", criado["id"]])
+        self.assertEqual(criado["topic"], assunto.replace(emoji, self.b["emojis"][-1]["id"]))
+        self.assertEqual(self.a["channels"][-1]["topic"], assunto)
+        self.assertFalse((await self.plano()).selecionadas())
+
+    async def test_cargo_ambiguo_indica_dependencia_sem_aprovar_conflitos_ou_exclusoes(self):
+        for servidor, ids in ((self.a, ("31",)), (self.b, ("32", "33"))):
+            servidor["roles"].extend(
+                {"id": k, "name": "Staff", "position": 1, "permissions": "0"} for k in ids
+            )
+        await self.plano(A, B)
+        self.a["channels"].clear()
+        self.a["channels"].extend(
+            [
+                {
+                    "id": "41",
+                    "name": "Social",
+                    "type": 4,
+                    "permission_overwrites": [{"id": "31", "type": 0, "allow": "0", "deny": "1024"}],
+                },
+                {"id": "42", "name": "regras", "type": 0, "parent_id": "41"},
+                {
+                    "id": "43",
+                    "name": "privado",
+                    "type": 0,
+                    "permission_overwrites": [{"id": "123", "type": 1, "allow": "0", "deny": "1024"}],
+                },
+            ]
+        )
+        p = await self.plano()
+        painel = Painel(self.servico, AUTOR, p, "push")
+        self.assertFalse(painel.selecao & p.estrutura)
+        painel._navegar("incluir_canais", None)
+        self.assertFalse(painel.selecao & p.estrutura)
+        painel._navegar("filtrar", "canais")
+        painel.montar()
+        self.assertIn("revise `@Staff`", str(painel.to_components()))
+        painel._navegar(str(p.criacoes["42"]), None)
+        painel.montar()
+        self.assertIn("Ver cargo", str(painel.to_components()))
+        painel._navegar(str(p.criacoes["31"]), None)
+        painel._navegar("alternar", None)
+        painel.montar()
+        self.assertIn("Incluir canais · 2", str(painel.to_components()))
+        painel._navegar("incluir_canais", None)
+        self.assertEqual(p.estrutura & painel.selecao, {p.criacoes["41"], p.criacoes["42"]})
+        self.assertFalse([i for i in painel.selecao if p.mudancas[i].acao == "excluir"])
+        self.assertFalse(self.http.escritas)
+        with self.assertRaises(Aviso):
+            await self.aplicar(p, {p.criacoes["41"], p.criacoes["42"]})
+        self.assertFalse(self.http.escritas)
+
+    async def test_sem_novos_emojis_mantem_o_canal_e_nao_apaga_o_assunto_anterior(self):
+        chave = "100000000000003215"
+        assunto = f"Confira <:lua:{chave}>"
+        self.a["emojis"].append({"id": chave, "name": "lua"})
+        self.b["channels"][0]["topic"] = "Texto do destino"
+        await self.plano(A, B)
+        self.a["channels"][0].update(name="conversas", topic=assunto)
+        self.a["channels"].append({"id": "70", "name": "regras", "type": 0, "topic": assunto})
+        p = await self.plano()
+        painel = Painel(self.servico, AUTOR, p, "push")
+        painel._navegar("sem_emojis", None)
+        self.assertIn(p.criacoes["70"], painel.selecao)
+        painel._navegar(str(p.criacoes["70"]), None)
+        painel.montar()
+        privado = str(painel.to_components())
+        self.assertIn("Assunto pendente", privado)
+        self.assertIn("depende de `lua`", privado)
+        lote = await self.aplicar(p, painel.selecao)
+        self.assertFalse(lote.aviso or lote.falhas)
+        self.assertFalse(self.b["emojis"])
+        self.assertEqual(self.b["channels"][0]["name"], "conversas")
+        self.assertEqual(self.b["channels"][0]["topic"], "Texto do destino")
+        self.assertEqual(self.b["channels"][1]["name"], "regras")
+        self.assertIsNone(self.b["channels"][1].get("topic"))
+        self.assertNotIn("lua", str(visual.resultado(lote).to_components()))
+        self.assertNotIn("regras", str(visual.resultado(lote).to_components()))
+
+    async def test_emoji_falha_antes_ou_depois_do_canal_sem_bloquear_estrutura(self):
+        chave = "100000000000003215"
+        self.a["emojis"].append({"id": chave, "name": "lua"})
+        self.a["channels"].extend(
+            [
+                {"id": str(i), "type": 0, "name": f"sala_{i}", "topic": f"<:lua:{chave}>"}
+                for i in range(70, 76)
+            ]
+        )
+        original = self.http.request
+        pronto = asyncio.Event()
+        falhou = asyncio.Event()
+
+        async def responder(route, **kwargs):
+            if route.method == "POST" and route.url.endswith("/emojis"):
+                await pronto.wait()
+                falhou.set()
+                raise discord.HTTPException(SimpleNamespace(status=400, reason=""), {"code": 30008})
+            if (
+                route.method == "POST"
+                and route.url.endswith("/channels")
+                and kwargs["json"]["name"] == "sala_71"
+            ):
+                pronto.set()
+                await falhou.wait()
+            return await original(route, **kwargs)
+
+        self.http.request = responder
+        p = await self.plano(A, B)
+        lote = await asyncio.wait_for(self.aplicar(p), 3)
+        self.assertFalse(lote.aviso)
+        self.assertEqual(len(lote.falhas), 1)
+        self.assertEqual(len(self.b["channels"]), 7)
+        self.assertEqual(sum(t.falta_assunto for t in lote.feitos), 6)
+        self.assertFalse(p.vinculo.pendentes)
+        self.assertFalse(self.servico.banco.execucoes())
+        self.assertFalse([m for m in (await self.plano(B)).mudancas if "topic" in m.campos])
+
+    async def test_nao_cria_canal_sem_regra_de_acesso_se_cargo_falha(self):
+        self.a["roles"].append(
+            {"id": "80", "name": "Reservado", "position": 1, "permissions": "1024", "icon": "hash"}
+        )
+        self.a["channels"].extend(
+            [
+                {
+                    "id": "81",
+                    "type": 4,
+                    "name": "equipe",
+                    "permission_overwrites": [{"type": 0, "id": "80", "allow": "0", "deny": "1024"}],
+                },
+                {"id": "82", "type": 0, "name": "restrito", "parent_id": "81"},
+                {"id": "83", "type": 0, "name": "livre"},
+            ]
+        )
+        original = self.http.request
+
+        async def responder(route, **kwargs):
+            if route.method == "POST" and route.url.endswith("/roles"):
+                raise discord.Forbidden(SimpleNamespace(status=403, reason=""), {"code": 50013})
+            return await original(route, **kwargs)
+
+        self.http.request = responder
+        p = await self.plano(A, B)
+        self.assertTrue(p.estrutura <= p.selecionadas())
+        lote = await self.aplicar(p)
+        self.assertEqual({etapa.chave for etapa, _ in lote.falhas}, {"80", "81", "82"})
+        self.assertEqual([c["name"] for c in self.b["channels"]], ["geral", "livre"])
+        self.assertFalse(p.vinculo.pendentes)

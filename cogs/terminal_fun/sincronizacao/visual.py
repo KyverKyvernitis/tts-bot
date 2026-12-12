@@ -202,6 +202,29 @@ def previa_emojis(plano, selecao=None):
     return ui.TextDisplay("\n".join(linhas))
 
 
+def previa_estrutura(plano, selecao):
+    linhas = []
+    if plano.estrutura:
+        incluidos = len(plano.estrutura & selecao)
+        linhas.append(f"**Novos canais e categorias**  ·  {incluidos}/{len(plano.estrutura)}")
+    adaptados = sum(bool(plano.adaptacoes(plano.mudancas[i])) for i in selecao)
+    if adaptados:
+        linhas.append(f"-# Cargos com visual adaptado ao destino · {adaptados}")
+    pendentes = len(plano.assuntos_pendentes(selecao))
+    if pendentes:
+        linhas.append(f"-# Canais que serão criados sem o assunto por enquanto · {pendentes}")
+    return ui.TextDisplay("\n".join(linhas)) if linhas else None
+
+
+def motivo_dependencia(m):
+    alvo = codigo(nome(m.item), 34)
+    if m.bloqueio:
+        return f"{alvo} indisponível"
+    if m.aviso:
+        return f"revise {alvo}"
+    return f"falta incluir {alvo}"
+
+
 def linha(plano, m):
     antes = plano.destino.itens.get(m.alvo)
     if m.acao == "ordenar":
@@ -311,6 +334,11 @@ def detalhes(plano, m, pagina):
         titulo += f"\n-# ID {chave}" + (f" → {m.alvo}" if m.alvo and chave != m.alvo else "")
     if m.bloqueio or m.aviso:
         linhas.append("**" + (m.bloqueio or m.aviso) + "**")
+    adaptacoes = plano.adaptacoes(m)
+    if adaptacoes & {"icon", "unicode_emoji"}:
+        linhas.append("O destino não aceita ícones de cargo. As permissões serão mantidas.")
+    if "colors" in adaptacoes:
+        linhas.append("O destino aceita apenas a cor principal do cargo.")
     if m.acao == "excluir":
         linhas.append(
             "As mensagens deste canal também serão apagadas."
@@ -441,9 +469,13 @@ def resultado(lote, destino=None):
     contagem = Counter(m.acao for m in lote.feitos)
     resumo_acoes = "  ·  ".join(f"{GRUPOS[k][1]} {GRUPOS[k][0]} **{n}**" for k, n in contagem.items())
     linhas = [f"## {titulo}", resumo_acoes or "Nenhuma alteração concluída."]
-    assuntos = sum(t.falta_assunto and t.estado != "feito" for t in lote.itens)
+    assuntos = sum(t.falta_assunto for t in lote.itens)
     if assuntos:
         linhas.append(f"Canais criados com assunto pendente · **{assuntos}**")
+        if not lote.suspenso:
+            linhas.append(
+                "Quando os itens citados estiverem disponíveis, complete os assuntos com `_cmd push`."
+            )
     faltam = len(lote.itens) - len(lote.feitos) - len(lote.falhas)
     if lote.cancelado:
         if faltam:
