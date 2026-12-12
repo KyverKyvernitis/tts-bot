@@ -1,6 +1,6 @@
 discord.py[voice]>=2.7.1,<2.8
 aiohttp>=3.10,<4
-davey
+davey==0.1.7
 -r cogs/musica/requirements.txt
 flask
 waitress>=3.0,<4
