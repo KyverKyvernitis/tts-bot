@@ -20,6 +20,7 @@ from discord.ext import commands
 
 from .terminal_fun import TerminalFunRouter
 from .terminal_fun.discord_anuncios import AnunciosTTS
+from .terminal_fun.sincronizacao import SUBCOMANDOS, Sincronizacao
 
 try:
     import config
@@ -413,6 +414,7 @@ class TerminalCommandCog(commands.Cog):
         self._run_lock = asyncio.Lock()
         self._fun_router = TerminalFunRouter(self)
         self._anuncios = AnunciosTTS(self, REPO_ROOT / "data/runtime/anuncios-tts/historico.sqlite3")
+        self._sincronizacao = Sincronizacao(bot, REPO_ROOT / "data/runtime/sincronizacao/vinculos.sqlite3")
 
     async def cog_load(self) -> None:
         self.bot.record_tts_announcement_usage = self._anuncios.registrar_uso
@@ -947,9 +949,18 @@ class TerminalCommandCog(commands.Cog):
     @commands.command(name="cmd")
     @commands.guild_only()
     async def terminal_command(self, ctx: commands.Context, *, command: str | None = None):
+        command = str(command or "").strip()
+        partes = command.split()
+        # Somente verbos exatos. Nem erros de sintaxe nem recusas podem cair no Bash.
+        if partes and partes[0].casefold() in SUBCOMANDOS:
+            await self._sincronizacao.executar(ctx, partes[0].casefold(), partes[1:])
+            return
+        if (len(partes) == 2 and partes[0].casefold() == "help"
+                and partes[1].casefold() in SUBCOMANDOS and ctx.author.guild_permissions.administrator):
+            await self._fun_router.show_help(ctx, partes[1])
+            return
         if not await self._is_owner(ctx):
             return
-        command = str(command or "").strip()
         if not command:
             await self._reply_notice(ctx, "Terminal", self._usage_text(), ok=False)
             return

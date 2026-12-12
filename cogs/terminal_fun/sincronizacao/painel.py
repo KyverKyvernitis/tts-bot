@@ -1,0 +1,364 @@
+from __future__ import annotations
+
+import contextlib
+import logging
+from collections import Counter
+
+import discord
+from discord import ui
+
+from . import visual as v
+from .aplicacao import motivo
+from .estado import Aviso
+
+logger = logging.getLogger(__name__)
+SEM_MENCOES = discord.AllowedMentions.none()
+PAGINA = 4
+PRIMARIO = discord.ButtonStyle.primary
+PERIGO = discord.ButtonStyle.danger
+
+
+class Botao(ui.Button):
+    def __init__(self, acao, label=None, emoji=None, estilo=discord.ButtonStyle.secondary, desativado=False):
+        super().__init__(style=estilo, label=label, emoji=emoji, disabled=desativado)
+        self.acao = acao
+
+    async def callback(self, interaction):
+        await self.view.clicar(interaction, self.acao)
+
+
+class Menu(ui.Select):
+    def __init__(self, acao, titulo, opcoes):
+        super().__init__(placeholder=titulo, options=opcoes)
+        self.acao = acao
+
+    async def callback(self, interaction):
+        await self.view.clicar(interaction, self.acao, self.values[0])
+
+
+class Vista(ui.LayoutView):
+    def __init__(self, servico, autor, plano, modo):
+        super().__init__(timeout=480)
+        self.servico = servico
+        self.autor = autor
+        self.plano = plano
+        self.modo = modo
+        self.mensagem = None
+        self.ocupado = False
+
+    async def interaction_check(self, interaction):
+        if (
+            not self.is_finished()
+            and not self.ocupado
+            and interaction.user.id == self.autor
+            and str(interaction.guild_id) == self.plano.origem.id
+        ):
+            return True
+        await interaction.response.send_message(
+            view=v.cartao("Painel reservado", "Use o seu próprio comando.", v.NEUTRO),
+            ephemeral=True,
+            allowed_mentions=SEM_MENCOES,
+        )
+        return False
+
+    async def on_timeout(self):
+        for item in self.walk_children():
+            if isinstance(item, (ui.Button, ui.Select)):
+                item.disabled = True
+        if self.mensagem:
+            with contextlib.suppress(discord.HTTPException):
+                await self.mensagem.edit(view=self, allowed_mentions=SEM_MENCOES)
+
+    async def on_error(self, interaction, error, item):
+        if not isinstance(error, Aviso):
+            logger.exception("Erro no painel de sincronização", exc_info=error)
+        self.stop()
+        vista = v.cartao("Sincronização interrompida", motivo(error), v.AMBAR)
+        if interaction.response.is_done():
+            await interaction.edit_original_response(view=vista, allowed_mentions=SEM_MENCOES)
+        else:
+            await interaction.response.send_message(view=vista, ephemeral=True, allowed_mentions=SEM_MENCOES)
+
+
+class Abertura(Vista):
+    """O prefixo é público. O detalhamento dos dois servidores abre somente para o autor."""
+
+    def __init__(self, servico, autor, plano, modo, criado=False):
+        super().__init__(servico, autor, plano, modo)
+        if modo == "unlink":
+            titulo, texto, botao = "Encerrar vínculo", "Confira os servidores antes de desvincular.", "Ver vínculo"
+        elif modo == "push":
+            titulo, texto, botao = "Preparar push", v.resumo(plano), "Revisar push"
+        elif criado:
+            qtd = max(0, len(plano.mapa) - 2)
+            titulo, texto, botao = (
+                "Servidores vinculados",
+                f"Pares identificados **{qtd}** · só leitura",
+                "Ver prévia",
+            )
+        else:
+            titulo, texto, botao = "Prévia do push", v.resumo(plano), "Ver detalhes"
+        self.add_item(
+            ui.Container(
+                ui.TextDisplay(f"## {titulo}\n{texto}"),
+                ui.ActionRow(Botao("abrir", botao, "🔎", PRIMARIO)),
+                accent_color=v.VERDE if criado else v.AZUL,
+            )
+        )
+
+    async def clicar(self, interaction, acao):
+        self.ocupado = True
+        await interaction.response.defer(ephemeral=True, thinking=True)
+        await self.servico.validar(self.plano, self.autor)
+        painel = Painel(self.servico, self.autor, self.plano, self.modo)
+        painel.mensagem = await interaction.edit_original_response(view=painel, allowed_mentions=SEM_MENCOES)
+        self.stop()
+        if self.mensagem:
+            with contextlib.suppress(discord.HTTPException):
+                await self.mensagem.edit(
+                    view=v.cartao("Painel aberto", "Os detalhes estão visíveis só para você.", v.NEUTRO),
+                    allowed_mentions=SEM_MENCOES,
+                )
+
+
+def navegacao(pagina, total, antes, depois):
+    return ui.ActionRow(
+        Botao(antes, emoji="◀️", desativado=pagina == 0),
+        Botao("pagina", f"{pagina + 1} / {total}", desativado=True),
+        Botao(depois, emoji="▶️", desativado=pagina + 1 >= total),
+    )
+
+
+class Painel(Vista):
+    def __init__(self, servico, autor, plano, modo):
+        super().__init__(servico, autor, plano, modo)
+        self.selecao = plano.selecionadas() if modo == "push" else set()
+        self.filtro = "todas"
+        self.pagina = 0
+        self.pagina_detalhe = 0
+        self.indice = None
+        self.pagina_pares = None
+        self.par = None
+        self.confirmando = False
+        self.montar()
+
+    def montar(self):
+        self.clear_items()
+        if self.modo == "unlink":
+            itens = v.cabecalho(self.plano, "Desvincular servidores")
+            itens.extend(
+                [
+                    ui.TextDisplay("Só o vínculo e o histórico de sincronização serão removidos."),
+                    ui.ActionRow(Botao("cancelar", "Cancelar"), Botao("desvincular", "Desvincular", estilo=PERIGO)),
+                ]
+            )
+            cor = v.AMBAR
+        elif self.confirmando:
+            itens, cor = self._confirmacao()
+        elif self.indice is not None:
+            itens, cor = self._detalhes()
+        else:
+            itens, cor = self._lista()
+        self.add_item(ui.Container(*itens, accent_color=cor))
+
+    def _lista(self):
+        p = self.plano
+        push = self.modo == "push"
+        itens = v.cabecalho(p, "Revisar push" if push else "Prévia do push")
+        contagem = Counter(m.grupo for m in p.mudancas)
+        contagem["todas"] = len(p.mudancas)
+        opcoes = [
+            discord.SelectOption(label=f"{rotulo} · {contagem[k]}", emoji=emoji, value=k, default=k == self.filtro)
+            for k, (rotulo, emoji) in v.GRUPOS.items()
+            if contagem[k]
+        ]
+        if len(opcoes) > 1:
+            itens.append(ui.ActionRow(Menu("filtrar", "Filtrar alterações", opcoes)))
+        if not p.mudancas:
+            itens.append(ui.TextDisplay("**Tudo em dia**\nOs itens vinculados já coincidem."))
+        linhas = [(i, m) for i, m in enumerate(p.mudancas) if self.filtro in ("todas", m.grupo)]
+        inicio = self.pagina * PAGINA
+        for i, m in linhas[inicio : inicio + PAGINA]:
+            marca = ""
+            if push and m.aplicavel:
+                marca = " · no lote" if i in self.selecao else " · fora do lote"
+            if m.bloqueio:
+                marca = " · bloqueado"
+            elif m.aviso and i not in self.selecao:
+                marca = " · revisar"
+            icone = v.GRUPOS[m.grupo][1]
+            texto = f"-# {icone} {v.ACOES[m.acao]} · {v.rotulo(m.item)}{marca}\n{v.linha(p, m)}"
+            itens.append(ui.Section(ui.TextDisplay(texto), accessory=Botao(str(i), "Ver")))
+        if len(linhas) > PAGINA:
+            itens.append(navegacao(self.pagina, (len(linhas) + PAGINA - 1) // PAGINA, "anterior", "proxima"))
+        cor = v.AZUL
+        acoes = [Botao("cancelar", "Cancelar" if push else "Fechar")]
+        if push:
+            exclusoes = sum(p.mudancas[i].acao == "excluir" for i in self.selecao)
+            if exclusoes:
+                cor = v.VERMELHO
+                itens.append(ui.TextDisplay(f"**Exclusões no lote · {exclusoes}**"))
+            elif self.filtro in ("revisar", "pendente", "excluir"):
+                cor = v.AMBAR
+            if contagem["excluir"] and self.filtro != "excluir":
+                acoes.append(Botao("exclusoes", "Exclusões"))
+            acoes.append(
+                Botao("revisar", f"Revisar {len(self.selecao)}", estilo=PRIMARIO, desativado=not self.selecao)
+            )
+        else:
+            itens.append(ui.TextDisplay("-# Para enviar daqui, use `_cmd push`."))
+        itens.append(ui.ActionRow(*acoes))
+        return itens, cor
+
+    def _detalhes(self):
+        p = self.plano
+        m = p.mudancas[self.indice]
+        itens, paginas = v.detalhes(p, m, self.pagina_detalhe)
+        if paginas > 1 and self.pagina_pares is None:
+            itens.append(navegacao(self.pagina_detalhe, paginas, "recuar", "avancar"))
+        cor = v.AMBAR if m.aviso or m.bloqueio else v.AZUL
+        if m.dados.get("colors") and not m.bloqueio:
+            cor = m.dados["colors"]["primary_color"] or cor
+        if m.acao == "excluir":
+            cor = v.VERMELHO
+        candidatos = p.candidatos(m.item) if m.acao == "criar" and not m.alvo else []
+        if self.pagina_pares is not None and candidatos:
+            inicio = self.pagina_pares * 25
+            opcoes = []
+            for chave in candidatos[inicio : inicio + 25]:
+                item = p.destino.itens[chave]
+                pai = p.destino.itens.get(item.dados.get("parent_id"))
+                local = pai.nome if pai else v.rotulo(item)
+                opcoes.append(
+                    discord.SelectOption(
+                        label=v.curto(v.nome(item), 95),
+                        value=chave,
+                        description=f"{v.curto(local, 60)} · {chave}",
+                        default=self.par == chave,
+                    )
+                )
+            itens.append(ui.ActionRow(Menu("escolher", "Qual é o item no destino?", opcoes)))
+            if len(candidatos) > 25:
+                itens.append(navegacao(self.pagina_pares, (len(candidatos) + 24) // 25, "menos", "mais"))
+            itens.append(
+                ui.ActionRow(
+                    Botao("voltar", "Voltar"),
+                    Botao("associar", "Salvar par", estilo=PRIMARIO, desativado=not self.par),
+                )
+            )
+            return itens, cor
+
+        acoes = [Botao("voltar", "Voltar")]
+        if candidatos:
+            acoes.append(Botao("pares", "Parear", "🔗"))
+        if self.modo == "push" and m.aplicavel:
+            if self.indice in self.selecao:
+                acoes.append(Botao("alternar", "Retirar"))
+            elif m.acao == "excluir":
+                acoes.append(Botao("alternar", "Incluir exclusão", estilo=PERIGO))
+            else:
+                acoes.append(Botao("alternar", "Usar origem" if m.acao == "editar" else "Incluir", estilo=PRIMARIO))
+        itens.append(ui.ActionRow(*acoes))
+        return itens, cor
+
+    def _confirmacao(self):
+        p = self.plano
+        itens = v.cabecalho(p, "Confirmar push")
+        escolhidas = [p.mudancas[i] for i in sorted(self.selecao)]
+        excluir = [m for m in escolhidas if m.acao == "excluir"]
+        faltam = p.dependencias(self.selecao)
+        contagem = Counter(m.acao for m in escolhidas)
+        itens.append(ui.TextDisplay("  ·  ".join(f"{v.ACOES[k]} **{n}**" for k, n in contagem.items())))
+        cor, estilo = v.AZUL, PRIMARIO
+        if excluir:
+            cor, estilo = v.VERMELHO, PERIGO
+            nomes = ", ".join(v.codigo(v.nome(m.item), 28) for m in excluir[:8])
+            if len(excluir) > 8:
+                nomes += f" e mais {len(excluir) - 8}"
+            itens.append(ui.TextDisplay(f"**Exclusão permanente**\n{nomes}"))
+        if faltam:
+            cor = v.AMBAR
+            nomes = [
+                v.codigo(v.nome(p.origem.itens[k]) if k in p.origem.itens else k, 30) for k in sorted(faltam)[:6]
+            ]
+            itens.append(ui.TextDisplay("**Inclua ou pareie primeiro**\n" + ", ".join(nomes)))
+        acoes = [Botao("voltar", "Voltar"), Botao("cancelar", "Cancelar")]
+        if not faltam:
+            acoes.append(Botao("aplicar", f"Aplicar {len(escolhidas)}", estilo=estilo))
+        itens.append(ui.ActionRow(*acoes))
+        return itens, cor
+
+    async def clicar(self, interaction, acao, valor=None):
+        self.ocupado = True
+        await interaction.response.defer()
+        try:
+            if acao == "cancelar":
+                self.stop()
+                titulo = "Prévia fechada" if self.modo == "link" else "Operação cancelada"
+                await interaction.edit_original_response(view=v.cartao(titulo, "O vínculo foi mantido.", v.NEUTRO))
+                return
+            if acao in ("aplicar", "desvincular"):
+                self.stop()
+                await self._executar(interaction, acao)
+                return
+            if acao == "associar":
+                selecionadas = {self.plano.mudancas[i].identidade for i in self.selecao}
+                self.plano = await self.servico.associar(self.plano, self.autor, self.indice, self.par)
+                self.selecao = {
+                    i for i, m in enumerate(self.plano.mudancas) if m.aplicavel and m.identidade in selecionadas
+                }
+                self.filtro, self.pagina = "todas", 0
+                self.indice = self.pagina_pares = self.par = None
+            else:
+                self._navegar(acao, valor)
+            self.montar()
+            self.mensagem = await interaction.edit_original_response(view=self, allowed_mentions=SEM_MENCOES)
+        finally:
+            self.ocupado = False
+
+    def _navegar(self, acao, valor):
+        if acao.isdecimal():
+            self.indice = int(acao)
+            self.pagina_detalhe = 0
+        elif acao in ("recuar", "avancar"):
+            self.pagina_detalhe += 1 if acao == "avancar" else -1
+        elif acao in ("filtrar", "exclusoes"):
+            self.filtro = "excluir" if acao == "exclusoes" else valor
+            self.pagina = 0
+        elif acao in ("anterior", "proxima"):
+            self.pagina += 1 if acao == "proxima" else -1
+        elif acao in ("menos", "mais"):
+            self.pagina_pares += 1 if acao == "mais" else -1
+            self.par = None
+        elif acao == "escolher":
+            self.par = valor
+        elif acao == "pares":
+            self.pagina_pares = 0
+        elif acao == "alternar":
+            self.selecao.symmetric_difference_update({self.indice})
+            self.indice = None
+        elif acao == "revisar":
+            self.confirmando = True
+        elif acao == "voltar":
+            if self.pagina_pares is not None:
+                self.pagina_pares = self.par = None
+            else:
+                self.indice = None
+                self.confirmando = False
+
+    async def _executar(self, interaction, acao):
+        async def atualizar(vista):
+            await interaction.edit_original_response(view=vista, allowed_mentions=SEM_MENCOES)
+
+        async def progresso(indice, total, m):
+            with contextlib.suppress(discord.HTTPException):
+                await atualizar(v.progresso(self.plano.destino, indice, total, m))
+
+        if acao == "desvincular" and self.modo == "unlink":
+            await self.servico.desvincular(self.plano, self.autor)
+            await atualizar(v.cartao("Vínculo removido", "Os dois servidores seguem independentes.", v.VERDE))
+        elif acao == "aplicar" and self.modo == "push" and self.confirmando:
+            await atualizar(v.cartao("Conferindo a prévia", "Verificando os dois servidores…"))
+            lote = await self.servico.aplicar(self.plano, self.autor, self.selecao, progresso)
+            restantes = sum(m.aplicavel for m in self.plano.mudancas) - len(self.selecao)
+            await atualizar(v.resultado(lote, self.plano.destino, restantes))

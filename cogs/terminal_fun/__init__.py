@@ -153,7 +153,15 @@ FUN_SPECS: tuple[SubcommandSpec, ...] = (
 )
 
 
-ALL_SPECS: tuple[SubcommandSpec, ...] = TOOL_SPECS + FUN_SPECS
+SYNC_SPECS = (
+    SubcommandSpec("link", "Vincula dois servidores. Sem argumento, mostra a prévia a partir daqui.",
+                   "_cmd link [convite ou ID]", "_cmd link 123456789012345678", "Sincronização"),
+    SubcommandSpec("push", "Revise o que vai daqui para o outro servidor. Exclusões são opcionais.",
+                   "_cmd push", "_cmd push", "Sincronização"),
+    SubcommandSpec("unlink", "Encerra o vínculo e apaga o histórico de sincronização.",
+                   "_cmd unlink", "_cmd unlink", "Sincronização"),
+)
+ALL_SPECS: tuple[SubcommandSpec, ...] = TOOL_SPECS + FUN_SPECS + SYNC_SPECS
 SPEC_BY_NAME: dict[str, SubcommandSpec] = {}
 for _spec in ALL_SPECS:
     SPEC_BY_NAME[_spec.name] = _spec
@@ -786,6 +794,8 @@ class TerminalFunRouter:
             for spec in TOOL_SPECS:
                 alias = f" · aliases: `{', '.join(spec.aliases)}`" if spec.aliases else ""
                 lines.append(f"**`{spec.name}`**{alias}\n{spec.summary}\n`{spec.usage}`")
+            lines.append("**Sincronização · Administrador nos dois servidores**")
+            lines.extend(f"`{spec.usage}`\n{spec.summary}" for spec in SYNC_SPECS)
             return "\n\n".join(lines)[:3900]
         if page == "fun":
             lines = [
@@ -815,8 +825,9 @@ class TerminalFunRouter:
             )
         return (
             "## 🧰 Central de comandos\n"
-            "Ferramentas exclusivas do proprietário do bot.\n\n"
-            "**Ferramentas**\n"
+            "**Sincronização · Administrador em ambos**\n"
+            "`link` · `push` · `unlink`\n\n"
+            "**Ferramentas do proprietário**\n"
             "`help` · `dm` · `canal` · `nano` · `anunciar`\n\n"
             "**Diversão**\n"
             "`julgamento` · `oraculo` · `sorte` · `batalha` · `escolher`\n"

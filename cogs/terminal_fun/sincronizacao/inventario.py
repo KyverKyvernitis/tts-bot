@@ -1,0 +1,282 @@
+from __future__ import annotations
+
+import asyncio
+import re
+
+import discord
+
+from .estado import Aviso, Item, Servidor, Vinculo
+
+CANAIS = {0: "Texto", 2: "Voz", 4: "Categoria", 5: "Anúncios", 13: "Palco", 15: "Fórum", 16: "Mídia"}
+ADMIN = "Você precisa de **Administrador** nos dois servidores."
+ACESSO = "Confira se você e o bot estão nos dois servidores e se você administra ambos."
+
+
+async def resolver(bot, argumento: str) -> str:
+    valor = argumento.strip("<>").rstrip("/")
+    if re.fullmatch(r"[0-9]{15,20}", valor):
+        return valor
+    if not re.fullmatch(
+        r"(?:(?:https?://)?(?:www\.)?discord(?:\.gg|(?:app)?\.com/invite)/)?"
+        r"([A-Za-z0-9_-]{1,100})(?:\?[^\s]*)?",
+        valor,
+    ):
+        raise Aviso("Use `_cmd link <convite ou ID>`.")
+    codigo = valor.split("?")[0].split("/")[-1]
+    try:
+        convite = await bot.fetch_invite(codigo, with_counts=False)
+    except (discord.HTTPException, ValueError):
+        raise Aviso("Convite inválido ou expirado. Você também pode usar o ID.") from None
+    if convite.guild is None:
+        raise Aviso("Escolha um convite de servidor.")
+    return str(convite.guild.id)
+
+
+def _poderes(guild, membro):
+    if str(membro["user"]["id"]) == str(guild["owner_id"]):
+        return discord.Permissions.all().value, (10**6, 0)
+    ids = {str(chave) for chave in membro["roles"]} | {str(guild["id"])}
+    permissoes, topo = 0, (0, 0)
+    for cargo in guild["roles"]:
+        if str(cargo["id"]) in ids:
+            permissoes |= int(cargo["permissions"])
+            topo = max(topo, (cargo["position"], -int(cargo["id"])))
+    if discord.Permissions(permissoes).administrator:
+        permissoes = discord.Permissions.all().value
+    return permissoes, topo
+
+
+async def autorizar(bot, servidor: str, autor: int):
+    guild_id = int(servidor)
+    if not bot.get_guild(guild_id):
+        raise Aviso(ACESSO)
+    try:
+        guild, membro = await asyncio.gather(
+            bot.http.get_guild(guild_id, with_counts=False),
+            bot.http.get_member(guild_id, autor),
+        )
+    except (discord.Forbidden, discord.NotFound):
+        raise Aviso(ACESSO) from None
+    permissoes, _ = _poderes(guild, membro)
+    if not discord.Permissions(permissoes).administrator:
+        raise Aviso(ADMIN)
+    return guild
+
+
+def _cargo(bruto, servidor):
+    ident = str(bruto["id"])
+    dados = {"name": bruto["name"], "permissions": str(bruto["permissions"])}
+    if ident != servidor:
+        cores = bruto.get("colors") or {}
+        dados.update(
+            colors={
+                "primary_color": cores.get("primary_color", bruto.get("color", 0)),
+                "secondary_color": cores.get("secondary_color"),
+                "tertiary_color": cores.get("tertiary_color"),
+            },
+            hoist=bruto.get("hoist", False),
+            mentionable=bruto.get("mentionable", False),
+            icon=bruto.get("icon"),
+            unicode_emoji=bruto.get("unicode_emoji"),
+        )
+    return Item("cargo", dados, posicao=bruto["position"], gerido="Integração" if bruto.get("managed") else "")
+
+
+def _canal(bruto, itens):
+    tipo = bruto["type"]
+    if tipo not in CANAIS or "name" not in bruto or not bruto["name"]:
+        return None
+    locais, regras = [], []
+    for entrada in bruto.get("permission_overwrites", []):
+        chave = str(entrada["id"])
+        regra = {"id": chave, "type": entrada["type"], "allow": str(entrada["allow"]), "deny": str(entrada["deny"])}
+        if entrada["type"] == 1 or (chave in itens and itens[chave].gerido):
+            locais.append(regra)
+        else:
+            regras.append(regra)
+    dados = {"name": bruto["name"], "permission_overwrites": sorted(regras, key=lambda r: r["id"])}
+    if tipo != 4:
+        dados.update(
+            parent_id=str(bruto["parent_id"]) if bruto.get("parent_id") else None, nsfw=bruto.get("nsfw", False)
+        )
+    if tipo in (0, 5, 15, 16):
+        dados.update(topic=bruto.get("topic") or None)
+    if tipo in (0, 2, 13, 15, 16):
+        dados.update(rate_limit_per_user=bruto.get("rate_limit_per_user", 0))
+    if tipo in (2, 13):
+        dados.update(
+            bitrate=bruto.get("bitrate", 64000),
+            user_limit=bruto.get("user_limit", 0),
+            rtc_region=bruto.get("rtc_region"),
+        )
+    if tipo == 2:
+        dados.update(video_quality_mode=bruto.get("video_quality_mode", 1))
+    if tipo in (15, 16):
+        dados.update(
+            default_thread_rate_limit_per_user=bruto.get("default_thread_rate_limit_per_user", 0),
+            default_sort_order=bruto.get("default_sort_order"),
+        )
+    if tipo == 15:
+        dados.update(default_forum_layout=bruto.get("default_forum_layout", 0))
+    return Item(
+        "categoria" if tipo == 4 else "canal",
+        dados,
+        canal=tipo,
+        posicao=bruto.get("position", 0),
+        locais=sorted(locais, key=lambda r: r["id"]),
+    )
+
+
+def _emoji(bruto):
+    dados = {"name": bruto["name"], "roles": sorted(map(str, bruto.get("roles", [])))}
+    return Item(
+        "emoji", dados, animado=bruto.get("animated", False), gerido="Integração" if bruto.get("managed") else ""
+    )
+
+
+def _som(bruto):
+    dados = {
+        "name": bruto["name"],
+        "volume": bruto.get("volume", 1),
+        "emoji_id": str(bruto["emoji_id"]) if bruto.get("emoji_id") else None,
+        "emoji_name": bruto.get("emoji_name"),
+    }
+    return Item("som", dados)
+
+
+def _protegidos(guild):
+    return {
+        str(guild[c])
+        for c in (
+            "rules_channel_id",
+            "public_updates_channel_id",
+            "system_channel_id",
+            "safety_alerts_channel_id",
+            "afk_channel_id",
+        )
+        if guild.get(c)
+    }
+
+
+def montar(guild, canais, emojis, sons, membro_bot):
+    servidor = str(guild["id"])
+    perfil = {campo: guild.get(campo) for campo in ("name", "icon", "banner", "description")}
+    itens = {"perfil": Item("servidor", perfil)}
+    for bruto in guild["roles"]:
+        itens[str(bruto["id"])] = _cargo(bruto, servidor)
+    for bruto in canais:
+        canal = _canal(bruto, itens)
+        if canal:
+            itens[str(bruto["id"])] = canal
+    for bruto in emojis:
+        itens[str(bruto["id"])] = _emoji(bruto)
+    for bruto in sons:
+        itens[str(bruto["sound_id"])] = _som(bruto)
+    permissoes, hierarquia = _poderes(guild, membro_bot)
+    return Servidor(servidor, itens, set(guild.get("features", [])), _protegidos(guild), permissoes, hierarquia)
+
+
+async def ler(bot, guild):
+    gid = int(guild["id"])
+    http = bot.http
+    canais, emojis, sons, membro_bot = await asyncio.gather(
+        http.get_all_guild_channels(gid),
+        http.get_all_custom_emojis(gid),
+        http.get_soundboard_sounds(gid),
+        http.get_member(gid, bot.user.id),
+    )
+    return montar(guild, canais, emojis, sons["items"], membro_bot)
+
+
+async def _canal_excluido(bot, servidor, chave):
+    # A listagem pode omitir canais invisíveis. Um 403 ou metadados ainda
+    # presentes no gateway impedem que a perda de acesso vire uma exclusão.
+    guild = bot.get_guild(int(servidor))
+    if hasattr(guild, "get_channel") and guild.get_channel(int(chave)) is not None:
+        return False
+    try:
+        await bot.http.get_channel(int(chave))
+    except discord.NotFound as erro:
+        return erro.code == 10003
+    except discord.Forbidden:
+        return False
+    return False
+
+
+async def _ausencias(bot, a, b, vinculo: Vinculo):
+    for chave, alvo in vinculo.mapa(a.id).items():
+        if chave in a.itens or alvo not in b.itens:
+            continue
+        tipo = vinculo.bases[a.id].get(chave, {}).get("_tipo")
+        if (
+            tipo in ("cargo", "emoji", "som")
+            or tipo in ("canal", "categoria")
+            and await _canal_excluido(bot, a.id, chave)
+        ):
+            a.ausencias.add(chave)
+
+
+async def ler_par(bot, origem, destino, autor, vinculo=None):
+    a, b = await asyncio.gather(autorizar(bot, origem, autor), autorizar(bot, destino, autor))
+    esquerda, direita = await asyncio.gather(ler(bot, a), ler(bot, b))
+    if vinculo:
+        await asyncio.gather(
+            _ausencias(bot, esquerda, direita, vinculo), _ausencias(bot, direita, esquerda, vinculo)
+        )
+    return esquerda, direita
+
+
+async def validar_exclusao(bot, origem, destino, m):
+    """Consulta só o recurso prestes a ser apagado, sem reler os demais pares."""
+    http = bot.http
+    gid = int(destino.id)
+    if m.item.tipo in ("categoria", "canal"):
+        if not await _canal_excluido(bot, origem.id, m.chave):
+            raise Aviso("Confira o acesso ao canal na origem.")
+        if m.item.tipo == "categoria":
+            canais = await http.get_all_guild_channels(gid)
+            if any(str(c.get("parent_id")) == m.alvo for c in canais):
+                raise Aviso("Mova ou remova primeiro os canais da categoria.")
+        bruto, guild = await asyncio.gather(http.get_channel(int(m.alvo)), http.get_guild(gid, with_counts=False))
+        if m.alvo in _protegidos(guild):
+            raise Aviso("Canal reservado nas configurações do servidor.")
+        if str(bruto.get("guild_id", gid)) != destino.id:
+            raise Aviso("Confira o servidor de destino.")
+        alvo = _canal(bruto, destino.itens)
+    elif m.item.tipo == "emoji":
+        alvo = _emoji(await http.get_custom_emoji(gid, int(m.alvo)))
+    elif m.item.tipo == "som":
+        alvo = _som(await http.get_soundboard_sound(gid, int(m.alvo)))
+    elif m.item.tipo == "cargo":
+        alvo = _cargo(await http.get_role(gid, int(m.alvo)), destino.id)
+    else:
+        raise Aviso("Item protegido.")
+    if (
+        m.chave not in origem.ausencias
+        or not alvo
+        or alvo.dados != m.item.dados
+        or alvo.locais != m.item.locais
+        or alvo.canal != m.item.canal
+        or m.alvo in destino.protegidos
+        or alvo.gerido
+    ):
+        raise Aviso("Acesso ou item mudou. Revise a exclusão.")
+    if alvo.tipo == "cargo" and (alvo.posicao, -int(m.alvo)) >= destino.hierarquia:
+        raise Aviso("O cargo está acima do bot.")
+    return alvo
+
+
+def url_midia(servidor: str, chave: str, item: Item, campo="icon"):
+    cdn = "https://cdn.discordapp.com"
+    if item.tipo == "emoji":
+        return f"{cdn}/emojis/{chave}.{'gif' if item.animado else 'png'}?size=128"
+    if item.tipo == "som":
+        return f"{cdn}/soundboard-sounds/{chave}"
+    imagem = item.dados.get(campo)
+    if not imagem:
+        return None
+    if item.tipo == "cargo":
+        return f"{cdn}/role-icons/{chave}/{imagem}.png?size=64"
+    pasta = "banners" if campo == "banner" else "icons"
+    extensao = "gif" if imagem.startswith("a_") else "png"
+    return f"{cdn}/{pasta}/{servidor}/{imagem}.{extensao}?size=1024"

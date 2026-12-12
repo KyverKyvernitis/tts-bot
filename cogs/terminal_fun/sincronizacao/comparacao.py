@@ -1,0 +1,352 @@
+from __future__ import annotations
+
+import re
+from collections import defaultdict
+from dataclasses import dataclass, field
+
+import discord
+
+from .estado import Item, Servidor, Vinculo
+
+REFERENCIA = re.compile(r"<(?:#|@&|a?:[A-Za-z0-9_]+:)([0-9]{15,20})>")
+ORDEM = {"cargo": 0, "categoria": 1, "emoji": 2, "canal": 3, "som": 4, "servidor": 5}
+
+
+def fotografia(item: Item) -> dict:
+    return {
+        **item.dados,
+        "_tipo": item.tipo,
+        "_posicao": item.posicao,
+        "_canal": item.canal,
+        "_animado": item.animado,
+    }
+
+
+def assinatura(item: Item):
+    return item.tipo, item.canal, item.animado
+
+
+def _indice(servidor: Servidor):
+    indice = defaultdict(list)
+    for chave, item in servidor.itens.items():
+        if item.gerido or chave in (servidor.id, "perfil"):
+            continue
+        categoria = servidor.itens.get(item.dados.get("parent_id"))
+        nome_pai = categoria.nome.casefold() if categoria else ""
+        indice[assinatura(item), item.nome.casefold(), nome_pai].append(chave)
+    return indice
+
+
+def vincular(a: Servidor, b: Servidor) -> Vinculo:
+    pares = {"perfil": "perfil", a.id: b.id}
+    esquerda, direita = _indice(a), _indice(b)
+    for criterio, ids in esquerda.items():
+        candidatos = direita.get(criterio, [])
+        if len(ids) == len(candidatos) == 1:
+            pares[ids[0]] = candidatos[0]
+    bases = {s.id: {k: fotografia(item) for k, item in s.itens.items()} for s in (a, b)}
+    return Vinculo(a.id, b.id, pares, bases)
+
+
+def referencias(dados: dict) -> set[str]:
+    ids = set(dados.get("roles", []))
+    ids.update(regra["id"] for regra in dados.get("permission_overwrites", []))
+    for campo in ("parent_id", "emoji_id"):
+        if dados.get(campo):
+            ids.add(dados[campo])
+    return ids
+
+
+def traduzir(dados: dict, mapa: dict[str, str]) -> dict:
+    """Converte referências para IDs locais. IDs ainda sem par continuam distinguíveis na prévia."""
+    resultado = dict(dados)
+    for campo in ("parent_id", "emoji_id"):
+        if dados.get(campo):
+            resultado[campo] = mapa.get(dados[campo], dados[campo])
+    if "permission_overwrites" in dados:
+        regras = [dict(regra, id=mapa.get(regra["id"], regra["id"])) for regra in dados["permission_overwrites"]]
+        resultado["permission_overwrites"] = sorted(regras, key=lambda regra: regra["id"])
+    if "roles" in dados:
+        resultado["roles"] = sorted(mapa.get(chave, chave) for chave in dados["roles"])
+    if dados.get("topic"):
+
+        def substituir(match):
+            chave = match[1]
+            return match[0].replace(chave, mapa.get(chave, chave))
+
+        resultado["topic"] = REFERENCIA.sub(substituir, dados["topic"])
+    return resultado
+
+
+@dataclass
+class Mudanca:
+    acao: str
+    chave: str
+    alvo: str | None
+    item: Item
+    campos: tuple[str, ...] = ()
+    aviso: str = ""
+    bloqueio: str = ""
+
+    @property
+    def grupo(self):
+        if self.bloqueio:
+            return "pendente"
+        if self.acao == "excluir":
+            return "excluir"
+        if self.aviso:
+            return "revisar"
+        return self.acao
+
+    @property
+    def aplicavel(self):
+        return self.acao != "local" and not self.bloqueio
+
+    @property
+    def automatica(self):
+        return self.aplicavel and not self.aviso and self.acao != "excluir"
+
+    @property
+    def identidade(self):
+        return self.acao, self.chave, self.alvo, self.campos, self.aviso
+
+    @property
+    def dados(self):
+        return {k: self.item.dados[k] for k in self.campos}
+
+
+def _impedimento(m: Mudanca, destino: Servidor) -> str:
+    item = m.item
+    permissoes = discord.Permissions(destino.permissoes)
+    if m.acao == "excluir" and m.alvo in destino.protegidos:
+        return "Canal reservado nas configurações do servidor."
+    if item.gerido:
+        return "Este item pertence a uma integração."
+    if item.tipo == "cargo":
+        if not permissoes.manage_roles:
+            return "Falta Gerenciar cargos."
+        if m.alvo and m.alvo != destino.id:
+            atual = destino.itens[m.alvo]
+            if (atual.posicao, -int(m.alvo)) >= destino.hierarquia:
+                return "O cargo precisa ficar abaixo do cargo do bot."
+        if not permissoes.administrator and int(m.dados.get("permissions", 0)) & ~destino.permissoes:
+            return "O cargo concede permissões que o bot não tem."
+        if (m.dados.get("icon") or m.dados.get("unicode_emoji")) and "ROLE_ICONS" not in destino.recursos:
+            return "O destino precisa ter ícones de cargo."
+    if item.tipo in ("categoria", "canal"):
+        if not permissoes.manage_channels:
+            return "Falta Gerenciar canais."
+        if (
+            "permission_overwrites" in m.campos
+            and not permissoes.manage_roles
+            and (m.acao != "criar" or m.dados["permission_overwrites"])
+        ):
+            return "Falta Gerenciar cargos para copiar os acessos."
+        if m.acao == "criar" and any(int(regra["deny"]) for regra in item.locais):
+            return "Há restrições individuais ou de integrações. Revise os acessos na origem."
+    if item.tipo in ("som", "emoji"):
+        if m.acao == "criar" and not permissoes.create_expressions:
+            return "Falta Criar expressões."
+        if m.acao != "criar" and not permissoes.manage_expressions:
+            return "Falta Gerenciar expressões."
+    if item.tipo == "servidor" and not permissoes.manage_guild:
+        return "Falta Gerenciar servidor."
+    return ""
+
+
+def grupo_ordem(item: Item, mapa: dict | None = None):
+    pai = item.dados.get("parent_id")
+    if mapa:
+        pai = mapa.get(pai, pai)
+    return item.tipo, pai, item.canal in (2, 13)
+
+
+def ordenados(servidor, ids, base=None):
+    def posicao(chave):
+        item = servidor.itens[chave]
+        pos = base.get(chave, {}).get("_posicao", item.posicao) if base else item.posicao
+        return pos, -int(chave) if item.tipo == "cargo" else int(chave)
+
+    return sorted(ids, key=posicao)
+
+
+@dataclass
+class Plano:
+    vinculo: Vinculo
+    origem: Servidor
+    destino: Servidor
+    mudancas: list[Mudanca] = field(default_factory=list, init=False)
+
+    def __post_init__(self):
+        self.mapa = self.vinculo.mapa(self.origem.id)
+        self.ocupados = set(self.mapa.values())
+        self.livres = defaultdict(list)
+        self.nomes_livres = set()
+        for chave, item in self.destino.itens.items():
+            if chave not in self.ocupados and not item.gerido:
+                self.livres[assinatura(item)].append(chave)
+                self.nomes_livres.add((assinatura(item), item.nome.casefold()))
+        self.base = self.vinculo.bases[self.origem.id]
+        self.outra_base = self.vinculo.bases[self.destino.id]
+        self._comparar()
+
+    def candidatos(self, item: Item):
+        return self.livres.get(assinatura(item), [])
+
+    def _adicionar(self, m):
+        if m.aplicavel:
+            m.bloqueio = _impedimento(m, self.destino)
+        if m.aplicavel and any(
+            k not in self.origem.itens or self.origem.itens[k].gerido for k in referencias(m.dados)
+        ):
+            m.bloqueio = "Há uma dependência ausente ou de uma integração."
+        self.mudancas.append(m)
+
+    def _comparar(self):
+        for chave, item in self.origem.itens.items():
+            if item.gerido:
+                continue
+            alvo = self.mapa.get(chave)
+            outro = self.destino.itens.get(alvo)
+            if outro is None:
+                self._novo(chave, item, alvo)
+            elif assinatura(outro) != assinatura(item) or outro.gerido:
+                self._adicionar(Mudanca("editar", chave, alvo, item, bloqueio="Tipo ou integração mudou."))
+            else:
+                self._edicoes(chave, item, alvo, outro)
+
+        for chave, alvo in self.mapa.items():
+            if chave in self.origem.itens or alvo not in self.destino.itens:
+                continue
+            item = self.destino.itens[alvo]
+            m = Mudanca("excluir", chave, alvo, item)
+            if chave not in self.origem.ausencias:
+                m.bloqueio = "Acesso à origem indisponível. Exclusão bloqueada."
+            elif any(self.outra_base[alvo].get(k) != v for k, v in item.dados.items()):
+                m.aviso = "O destino também foi editado."
+            self._adicionar(m)
+
+        for alvo, item in self.destino.itens.items():
+            if alvo not in self.ocupados and not item.gerido:
+                self._adicionar(Mudanca("local", alvo, alvo, item))
+
+        self._ordem("cargo")
+        self._ordem("canal")
+        self.mudancas.sort(
+            key=lambda m: ("criar", "editar", "ordenar", "excluir", "revisar", "pendente", "local").index(m.grupo)
+        )
+
+    def _novo(self, chave, item, alvo):
+        m = Mudanca("criar", chave, alvo, item, tuple(item.dados))
+        if alvo:
+            if alvo not in self.destino.ausencias:
+                m.bloqueio = "Sem acesso ao item no destino."
+            else:
+                m.aviso = "Apagado no destino. Recriar com um novo ID?"
+        elif chave in self.vinculo.pendentes:
+            m.aviso = "Criação anterior sem resposta. Confira se já existe um par."
+        elif (assinatura(item), item.nome.casefold()) in self.nomes_livres:
+            m.aviso = "Nome repetido. Escolha um par ou crie outro item."
+        self._adicionar(m)
+
+    def _edicoes(self, chave, item, alvo, outro):
+        original, atual = self.base[chave], self.outra_base[alvo]
+        dados = traduzir(item.dados, self.mapa)
+        grupos = defaultdict(list)
+        for campo, valor in dados.items():
+            existente = outro.dados.get(campo)
+            if valor == existente:
+                continue
+            mudou_a = original.get(campo) != item.dados[campo]
+            mudou_b = atual.get(campo) != existente
+            if campo in ("banner", "icon") and atual.get("_ok_" + campo) and not (mudou_a or mudou_b):
+                continue
+            if item.tipo == "servidor" and campo in ("icon", "banner") and valor:
+                recurso = "ANIMATED_" + campo.upper() if valor.startswith("a_") else campo.upper()
+                if recurso != "ICON" and recurso not in self.destino.recursos:
+                    self._adicionar(
+                        Mudanca(
+                            "editar", chave, alvo, item, (campo,), bloqueio="O destino não suporta essa imagem."
+                        )
+                    )
+                    continue
+            aviso = ""
+            if mudou_b:
+                aviso = "Conflito nos dois servidores." if mudou_a else "Editado só no destino."
+            elif campo in ("permissions", "permission_overwrites", "roles"):
+                aviso = "Mudança de acesso."
+            elif item.tipo == "servidor":
+                aviso = "Identidade do servidor."
+            grupos[aviso].append(campo)
+
+        # O Discord recebe cada representação de emoji como um par de campos.
+        for par in (("emoji_id", "emoji_name"), ("icon", "unicode_emoji")):
+            if not all(c in dados for c in par):
+                continue
+            avisos = [a for a, campos in grupos.items() if set(par).intersection(campos)]
+            if avisos:
+                for a in avisos:
+                    grupos[a] = [c for c in grupos[a] if c not in par]
+                grupos[max(avisos, key=bool)].extend(par)
+        for aviso, campos in grupos.items():
+            if campos:
+                self._adicionar(Mudanca("editar", chave, alvo, item, tuple(campos), aviso))
+
+    def _ordem(self, tipo):
+        grupos = defaultdict(list)
+        quantidades = defaultdict(int)
+        novos_grupos = set()
+        novos = {m.chave for m in self.mudancas if m.acao == "criar" and m.aplicavel}
+        for chave, item in self.origem.itens.items():
+            if (item.tipo == "categoria" and tipo == "canal") or item.tipo == tipo:
+                if item.gerido or chave == self.origem.id:
+                    continue
+                alvo = self.mapa.get(chave)
+                grupo = grupo_ordem(item, self.mapa)
+                if alvo not in self.destino.itens:
+                    if chave in novos:
+                        quantidades[grupo] += 1
+                        novos_grupos.add(grupo)
+                    continue
+                outro = self.destino.itens[alvo]
+                if tipo == "cargo" and (outro.posicao, -int(alvo)) >= self.destino.hierarquia:
+                    continue
+                quantidades[grupo] += 1
+                if grupo == grupo_ordem(outro):
+                    grupos[grupo].append(chave)
+                else:
+                    novos_grupos.add(grupo)
+        mudou, aviso = False, ""
+        for ids in grupos.values():
+            desejada = [self.mapa[k] for k in ordenados(self.origem, ids)]
+            existente = ordenados(self.destino, desejada)
+            if desejada != existente:
+                mudou = True
+                if existente != ordenados(self.destino, desejada, self.outra_base):
+                    aviso = "A ordem também mudou no destino."
+        if mudou or any(quantidades[g] > 1 for g in novos_grupos):
+            rotulo = "Ordem dos cargos" if tipo == "cargo" else "Ordem dos canais"
+            m = Mudanca("ordenar", tipo, None, Item(tipo, {"name": rotulo}), aviso=aviso)
+            self._adicionar(m)
+
+    def selecionadas(self):
+        selecao = {n for n, m in enumerate(self.mudancas) if m.automatica}
+        # Uma dependência bloqueada não deve travar todo o lote.
+        while faltam := self.dependencias(selecao):
+            selecao = {n for n in selecao if not faltam.intersection(self.requisitos(self.mudancas[n]))}
+        return selecao
+
+    def requisitos(self, m):
+        ids = referencias(m.dados)
+        for chave in REFERENCIA.findall(m.dados.get("topic") or ""):
+            if chave in self.origem.itens and not self.origem.itens[chave].gerido:
+                ids.add(chave)
+        return ids
+
+    def dependencias(self, selecao: set[int]):
+        disponiveis = {k for k, v in self.mapa.items() if v in self.destino.itens}
+        disponiveis.update(self.mudancas[n].chave for n in selecao if self.mudancas[n].acao == "criar")
+        faltam = set()
+        for n in selecao:
+            faltam.update(self.requisitos(self.mudancas[n]) - disponiveis)
+        return faltam

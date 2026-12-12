@@ -1,0 +1,354 @@
+from __future__ import annotations
+
+from collections import Counter
+from textwrap import wrap
+
+import discord
+from discord import ui
+
+from .. import _progress_bar
+from .comparacao import grupo_ordem, ordenados
+from .inventario import CANAIS, url_midia
+
+AZUL = 0x737CF7
+VERDE = 0x33B580
+AMBAR = 0xE4A451
+VERMELHO = 0xD34558
+NEUTRO = 0x767E91
+GRUPOS = {
+    "todas": ("Todas as mudanças", "📋"),
+    "criar": ("Criações", "➕"),
+    "editar": ("Edições", "✏️"),
+    "ordenar": ("Posições", "↕️"),
+    "excluir": ("Exclusões", "🗑️"),
+    "revisar": ("Para revisar", "⚠️"),
+    "pendente": ("Bloqueios", "🔒"),
+    "local": ("Só no destino", "📌"),
+}
+ACOES = {
+    "criar": "Criar",
+    "editar": "Editar",
+    "ordenar": "Organizar",
+    "excluir": "Excluir",
+    "local": "Só no destino",
+}
+TIPOS = {"cargo": "Cargo", "emoji": "Emoji", "som": "Som", "servidor": "Servidor"}
+CAMPOS = {
+    "name": "Nome",
+    "icon": "Ícone",
+    "banner": "Banner",
+    "description": "Descrição",
+    "colors": "Cor",
+    "hoist": "Destaque",
+    "mentionable": "Mencionável",
+    "unicode_emoji": "Emoji",
+    "permissions": "Permissões",
+    "permission_overwrites": "Acesso",
+    "parent_id": "Categoria",
+    "topic": "Assunto",
+    "nsfw": "Restrição de idade",
+    "rate_limit_per_user": "Modo lento",
+    "bitrate": "Taxa de bits",
+    "user_limit": "Limite de pessoas",
+    "rtc_region": "Região",
+    "video_quality_mode": "Qualidade do vídeo",
+    "default_thread_rate_limit_per_user": "Intervalo dos posts",
+    "default_sort_order": "Ordem dos posts",
+    "default_forum_layout": "Layout do fórum",
+    "roles": "Cargos permitidos",
+    "volume": "Volume",
+    "emoji_id": "Emoji do servidor",
+    "emoji_name": "Emoji",
+}
+PERMISSOES = {
+    "administrator": "Administrador",
+    "view_channel": "Ver canais",
+    "read_messages": "Ver canais",
+    "send_messages": "Enviar mensagens",
+    "connect": "Conectar",
+    "speak": "Falar",
+    "manage_channels": "Gerenciar canais",
+    "manage_roles": "Gerenciar cargos",
+    "manage_guild": "Gerenciar servidor",
+    "manage_messages": "Gerenciar mensagens",
+    "ban_members": "Banir",
+    "kick_members": "Expulsar",
+    "attach_files": "Anexar arquivos",
+    "read_message_history": "Ler histórico",
+    "mention_everyone": "Mencionar todos",
+    "manage_webhooks": "Gerenciar webhooks",
+    "moderate_members": "Moderar membros",
+    "manage_expressions": "Gerenciar expressões",
+    "view_audit_log": "Ver auditoria",
+    "add_reactions": "Adicionar reações",
+    "create_instant_invite": "Criar convite",
+    "priority_speaker": "Voz prioritária",
+    "stream": "Transmitir",
+    "send_tts_messages": "Enviar TTS",
+    "embed_links": "Inserir links",
+    "external_emojis": "Usar emojis externos",
+    "view_guild_insights": "Ver estatísticas",
+    "mute_members": "Silenciar membros",
+    "deafen_members": "Ensurdecer membros",
+    "move_members": "Mover membros",
+    "use_voice_activation": "Atividade de voz",
+    "change_nickname": "Alterar apelido",
+    "manage_nicknames": "Gerenciar apelidos",
+    "use_application_commands": "Usar comandos",
+    "request_to_speak": "Pedir para falar",
+    "manage_events": "Gerenciar eventos",
+    "manage_threads": "Gerenciar tópicos",
+    "create_public_threads": "Criar tópicos públicos",
+    "create_private_threads": "Criar tópicos privados",
+    "external_stickers": "Usar figurinhas externas",
+    "send_messages_in_threads": "Enviar em tópicos",
+    "use_embedded_activities": "Usar atividades",
+    "view_creator_monetization_analytics": "Ver monetização",
+    "use_soundboard": "Usar painel de sons",
+    "create_expressions": "Criar expressões",
+    "create_events": "Criar eventos",
+    "use_external_sounds": "Usar sons externos",
+    "send_voice_messages": "Enviar áudios",
+    "set_voice_channel_status": "Definir status de voz",
+    "send_polls": "Criar enquetes",
+    "use_external_apps": "Usar apps externos",
+    "pin_messages": "Fixar mensagens",
+    "bypass_slowmode": "Ignorar modo lento",
+}
+
+
+def curto(valor, limite=64):
+    texto = " ".join(str(valor).split()).replace("`", "ʼ")
+    return texto if len(texto) <= limite else texto[: limite - 1] + "…"
+
+
+def codigo(valor, limite=64):
+    return f"`{curto(valor, limite)}`"
+
+
+def rotulo(item):
+    return CANAIS.get(item.canal) or TIPOS.get(item.tipo, "Canais")
+
+
+def nome(item):
+    prefixo = "#" if item.canal in (0, 5, 15, 16) else "@" if item.tipo == "cargo" else ""
+    return prefixo + item.nome.lstrip("@") if prefixo else item.nome
+
+
+def cartao(titulo, texto, cor=AZUL):
+    vista = ui.LayoutView(timeout=None)
+    vista.add_item(ui.Container(ui.TextDisplay(f"## {titulo}\n{texto}"), accent_color=cor))
+    return vista
+
+
+def servidor(s, legenda):
+    texto = ui.TextDisplay(f"-# {legenda}  ·  {s.id}\n**{discord.utils.escape_markdown(curto(s.nome, 55))}**")
+    icone = url_midia(s.id, "perfil", s.itens["perfil"])
+    if icone:
+        return ui.Section(texto, accessory=ui.Thumbnail(icone, description=legenda))
+    return texto
+
+
+def cabecalho(plano, titulo):
+    return [
+        ui.TextDisplay("## " + titulo),
+        servidor(plano.origem, "Origem ↓"),
+        servidor(plano.destino, "Destino"),
+        ui.Separator(),
+    ]
+
+
+def resumo(plano):
+    contagem = Counter(m.grupo for m in plano.mudancas)
+    if not contagem:
+        return "Tudo em dia."
+    linhas = []
+    for grupo, (texto, icone) in GRUPOS.items():
+        if contagem[grupo]:
+            linhas.append(f"{icone} {texto} **{contagem[grupo]}**")
+    return "　".join(linhas)
+
+
+def linha(plano, m):
+    antes = plano.destino.itens.get(m.alvo)
+    if m.acao == "ordenar":
+        return m.item.nome
+    if m.acao == "editar" and "name" in m.campos:
+        extra = f" · +{len(m.campos) - 1}" if len(m.campos) > 1 else ""
+        return f"{codigo(nome(antes), 28)} → {codigo(nome(m.item), 28)}" + extra
+    if m.acao == "editar" and m.campos == ("parent_id",):
+        pai = plano.origem.itens.get(m.dados["parent_id"])
+        return f"{codigo(nome(m.item), 28)} → {codigo(pai.nome if pai else 'Sem categoria', 28)}"
+    extra = ""
+    if m.acao == "editar":
+        extra = " · " + curto(", ".join(CAMPOS[c] for c in m.campos), 42)
+    elif m.item.dados.get("parent_id"):
+        lado = plano.destino if m.acao in ("local", "excluir") else plano.origem
+        pai = lado.itens.get(m.item.dados["parent_id"])
+        if pai:
+            extra = " · " + codigo(pai.nome, 28)
+    elif m.item.tipo == "som":
+        extra = f" · {m.item.dados['volume']:.0%}"
+    return codigo(nome(m.item), 38) + extra
+
+
+def _permissoes(numero):
+    permissoes = discord.Permissions(int(numero))
+    return ", ".join(PERMISSOES.get(k, k.replace("_", " ")) for k, v in permissoes if v) or "Nenhuma"
+
+
+def _valor(campo, valor, lado):
+    if valor is None:
+        return "Nenhum"
+    if isinstance(valor, bool):
+        return "Sim" if valor else "Não"
+    if campo == "volume":
+        return f"{valor:.0%}"
+    if campo in ("icon", "banner"):
+        return "Imagem"
+    if campo in ("parent_id", "emoji_id"):
+        return nome(lado.itens[valor]) if valor in lado.itens else valor
+    if campo == "roles":
+        return ", ".join(nome(lado.itens[k]) for k in valor if k in lado.itens) or "Todos"
+    if campo == "colors":
+        return " · ".join(f"#{cor:06X}" for cor in valor.values() if cor is not None)
+    if campo == "permissions":
+        return _permissoes(valor)
+    if campo == "permission_overwrites":
+        regras = []
+        for regra in valor:
+            chave = regra["id"]
+            cargo = lado.itens.get(chave)
+            partes = [nome(cargo) if cargo else chave]
+            if int(regra["allow"]):
+                partes.append("+ " + _permissoes(regra["allow"]))
+            if int(regra["deny"]):
+                partes.append("− " + _permissoes(regra["deny"]))
+            regras.append(" ".join(partes))
+        return " · ".join(regras) or "Padrão"
+    if campo == "bitrate":
+        return f"{valor // 1000} kbps"
+    if campo in ("rate_limit_per_user", "default_thread_rate_limit_per_user"):
+        return f"{valor} s"
+    return str(valor)
+
+
+def _ordem(plano, tipo):
+    lado = plano.origem
+    chaves = [
+        chave
+        for chave, item in lado.itens.items()
+        if not item.gerido
+        and chave != lado.id
+        and (item.tipo == tipo or (tipo == "canal" and item.tipo == "categoria"))
+    ]
+    grupos = {}
+    for chave in ordenados(lado, chaves):
+        item = lado.itens[chave]
+        grupos.setdefault(grupo_ordem(item), []).append(codigo(nome(item), 32))
+    linhas = []
+    for (categoria, pai, voz), nomes in grupos.items():
+        titulo = "Cargos" if categoria == "cargo" else "Categorias" if categoria == "categoria" else "Canais"
+        if pai in lado.itens:
+            titulo = codigo(lado.itens[pai].nome, 28)
+        if voz:
+            titulo += " · voz"
+        for i in range(0, len(nomes), 6):
+            linhas.append(f"**{titulo}**\n" + " → ".join(nomes[i : i + 6]))
+    return linhas
+
+
+def _blocos(campo, texto):
+    return [f"**{campo}**\n{codigo(parte, 420)}" for parte in wrap(texto, width=420, break_on_hyphens=False)]
+
+
+def detalhes(plano, m, pagina):
+    lado = plano.destino if m.acao in ("local", "excluir") else plano.origem
+    chave = m.alvo if lado is plano.destino else m.chave
+    titulo = f"## {ACOES[m.acao]} · {rotulo(m.item)}"
+    if m.acao == "editar" and "name" in m.campos:
+        antes = plano.destino.itens[m.alvo]
+        titulo += f"\n{codigo(nome(antes), 110)} → {codigo(nome(m.item), 110)}"
+    elif m.acao != "ordenar":
+        titulo += "\n" + codigo(nome(m.item), 110)
+    linhas = []
+    if m.acao == "ordenar":
+        linhas.extend(_ordem(plano, m.chave))
+    elif chave != "perfil":
+        titulo += f"\n-# ID {chave}" + (f" → {m.alvo}" if m.alvo and chave != m.alvo else "")
+    if m.bloqueio or m.aviso:
+        linhas.append("**" + (m.bloqueio or m.aviso) + "**")
+    if m.acao == "excluir":
+        linhas.append(
+            "O histórico do canal será perdido." if m.item.tipo == "canal" else "A exclusão é permanente."
+        )
+    if m.acao == "editar":
+        antes = plano.destino.itens[m.alvo].dados
+        for campo in m.campos:
+            de = _valor(campo, antes.get(campo), plano.destino)
+            para = _valor(campo, m.dados[campo], plano.origem)
+            if campo == "name" or (de == para == "Nenhum"):
+                continue
+            if len(de) + len(para) > 80:
+                linhas.extend(_blocos(CAMPOS[campo] + " · antes", de))
+                linhas.extend(_blocos(CAMPOS[campo] + " · depois", para))
+            else:
+                linhas.append(f"**{CAMPOS[campo]}**  {codigo(de, 80)} → {codigo(para, 80)}")
+    if m.acao == "criar":
+        for campo, valor in m.dados.items():
+            if campo != "name" and valor:
+                linhas.extend(_blocos(CAMPOS[campo], _valor(campo, valor, lado)))
+
+    paginas = [titulo]
+    for linha_detalhe in linhas:
+        if len(paginas[-1]) + len(linha_detalhe) > 950:
+            paginas.append(titulo)
+        paginas[-1] += "\n" + linha_detalhe
+    itens = [ui.TextDisplay(paginas[pagina])]
+    galeria = ui.MediaGallery()
+    for campo in ("icon", "banner"):
+        if campo not in m.campos and not (campo == "icon" and m.item.tipo == "emoji"):
+            continue
+        if m.acao == "editar":
+            url = url_midia(plano.destino.id, m.alvo, plano.destino.itens[m.alvo], campo)
+            if url:
+                galeria.add_item(media=url, description="Antes · " + CAMPOS[campo])
+        url = url_midia(lado.id, chave, m.item, campo)
+        if url:
+            galeria.add_item(media=url, description=rotulo(m.item) + " · " + curto(m.item.nome))
+    if galeria.items:
+        itens.append(galeria)
+    return itens, len(paginas)
+
+
+def progresso(destino, indice, total, m):
+    percentual = round(100 * indice / total)
+    return cartao(
+        f"Aplicando em {codigo(destino.nome, 40)}",
+        f"{_progress_bar(percentual, blocks=12)} **{indice}/{total}**\n"
+        f"-# {ACOES[m.acao]} · {codigo(m.item.nome, 52)}",
+    )
+
+
+def resultado(lote, destino, restantes):
+    cor, titulo = (AMBAR, "Push parcial") if lote.falhas else (VERDE, "Push concluído")
+    contagem = Counter(m.acao for m in lote.feitos)
+    texto = "  ·  ".join(f"{ACOES[k]} **{v}**" for k, v in contagem.items())
+    linhas = [f"## {titulo}", texto or "Nenhuma mudança aplicada."]
+    if restantes:
+        linhas.append(f"-# Fora do lote · {restantes}")
+    if lote.falhas:
+        linhas.extend(["", f"**Pendências · {len(lote.falhas)}**"])
+        for m, erro in lote.falhas[:6]:
+            linhas.append(f"{codigo(m.item.nome, 40)} · {erro}")
+        if len(lote.falhas) > 6:
+            linhas.append(f"-# Mais {len(lote.falhas) - 6} itens.")
+        linhas.append("Confira os pendentes com `_cmd push`.")
+    linhas.append(f"-# Lote {lote.lote}")
+    vista = ui.LayoutView(timeout=None)
+    vista.add_item(
+        ui.Container(
+            servidor(destino, "Destino"), ui.Separator(), ui.TextDisplay("\n".join(linhas)), accent_color=cor
+        )
+    )
+    return vista
