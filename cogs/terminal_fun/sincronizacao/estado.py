@@ -110,6 +110,11 @@ class Banco:
                 codigo TEXT REFERENCES vinculos(codigo) ON DELETE CASCADE,
                 lote TEXT, autor TEXT, destino TEXT, acao TEXT, item TEXT,
                 antes TEXT, depois TEXT, instante INTEGER DEFAULT (strftime('%s', 'now')))""")
+            db.execute("""CREATE TABLE IF NOT EXISTS execucoes (
+                codigo TEXT PRIMARY KEY REFERENCES vinculos(codigo) ON DELETE CASCADE,
+                lote TEXT NOT NULL, dados TEXT NOT NULL, cancelado INTEGER NOT NULL DEFAULT 0)""")
+            db.execute("""CREATE TABLE IF NOT EXISTS limites (
+                destino TEXT, fila TEXT, ate REAL NOT NULL, PRIMARY KEY(destino, fila))""")
             yield db
 
     @staticmethod
@@ -144,7 +149,7 @@ class Banco:
                 (vinculo.codigo, *ids, vinculo.versao, self._json(vinculo)),
             )
 
-    def salvar(self, vinculo: Vinculo, registro: tuple | None = None) -> None:
+    def salvar(self, vinculo: Vinculo, registro: tuple | None = None, *, execucao=None) -> None:
         with self._conexao() as db:
             alterada = db.execute(
                 "UPDATE vinculos SET dados=?, versao=versao+1 WHERE codigo=? AND versao=?",
@@ -157,10 +162,73 @@ class Banco:
                 db.execute(
                     """INSERT INTO historico
                     (codigo,lote,autor,destino,acao,item,antes,depois) VALUES (?,?,?,?,?,?,?,?)""",
-                    (vinculo.codigo, lote, str(autor), destino, acao, chave, json.dumps(antes), json.dumps(depois)),
+                    (
+                        vinculo.codigo,
+                        lote,
+                        str(autor),
+                        destino,
+                        acao,
+                        chave,
+                        json.dumps(antes),
+                        json.dumps(depois),
+                    ),
                 )
                 db.execute("DELETE FROM historico WHERE instante < strftime('%s','now','-30 days')")
+            if execucao is not None:
+                # A fila, os pares e o histórico avançam na mesma transação.
+                # Um cancelamento concorrente nunca é sobrescrito pelo progresso.
+                gravada = db.execute(
+                    """INSERT INTO execucoes(codigo, lote, dados) VALUES (?, ?, ?)
+                    ON CONFLICT(codigo) DO UPDATE SET dados=excluded.dados
+                    WHERE execucoes.lote=excluded.lote""",
+                    (vinculo.codigo, execucao.lote, execucao.serializar()),
+                )
+                if not gravada.rowcount:
+                    raise VinculoAlterado("Já existe outro push entre esses servidores.")
+                if execucao.esperas:
+                    # O prazo é do servidor de destino e sobrevive ao cancelamento.
+                    destino = vinculo.outro(execucao.origem)
+                    db.executemany(
+                        """INSERT INTO limites(destino,fila,ate) VALUES (?,?,?)
+                        ON CONFLICT(destino,fila) DO UPDATE SET ate=max(ate,excluded.ate)""",
+                        [(destino, fila, ate) for fila, ate in execucao.esperas.items()],
+                    )
         vinculo.versao += 1
+
+    def limites(self, destino):
+        with self._conexao() as db:
+            db.execute("DELETE FROM limites WHERE ate <= CAST(strftime('%s','now') AS INTEGER)")
+            return dict(db.execute("SELECT fila,ate FROM limites WHERE destino=?", (destino,)))
+
+    def execucoes(self, codigo=None):
+        with self._conexao() as db:
+            return db.execute(
+                "SELECT codigo, dados, cancelado FROM execucoes WHERE ? IS NULL OR codigo=?",
+                (codigo, codigo),
+            ).fetchall()
+
+    def cancelar(self, codigo, lote):
+        with self._conexao() as db:
+            return bool(
+                db.execute(
+                    "UPDATE execucoes SET cancelado=1 WHERE codigo=? AND lote=?", (codigo, lote)
+                ).rowcount
+            )
+
+    def trocar_painel(self, codigo, lote, canal, mensagem):
+        with self._conexao() as db:
+            db.execute("BEGIN IMMEDIATE")
+            linha = db.execute(
+                "SELECT dados FROM execucoes WHERE codigo=? AND lote=?", (codigo, lote)
+            ).fetchone()
+            if linha:
+                dados = json.loads(linha[0])
+                dados.update(canal=canal, mensagem=mensagem)
+                db.execute("UPDATE execucoes SET dados=? WHERE codigo=?", (json.dumps(dados), codigo))
+
+    def encerrar(self, codigo, lote):
+        with self._conexao() as db:
+            db.execute("DELETE FROM execucoes WHERE codigo=? AND lote=?", (codigo, lote))
 
     def excluir(self, vinculo: Vinculo) -> None:
         with self._conexao() as db:

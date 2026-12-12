@@ -6,17 +6,24 @@ import asyncio
 import copy
 import json
 import tempfile
+import time
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, patch
 
+import aiohttp
 import discord
-from discord.http import HTTPClient
+from aiohttp import web
+from aiohttp.test_utils import TestServer
+from discord.http import HTTPClient, Route
 
 from cogs.terminal_cmd import TerminalCommandCog
 from cogs.terminal_fun.sincronizacao import Sincronizacao, visual
+from cogs.terminal_fun.sincronizacao.acompanhamento import Controle
 from cogs.terminal_fun.sincronizacao.estado import Aviso
+from cogs.terminal_fun.sincronizacao.limites import Escritas, observar
+from cogs.terminal_fun.sincronizacao.lote import Lote
 from cogs.terminal_fun.sincronizacao.painel import Abertura, Botao, Painel
 
 A, B = "100000000000000001", "200000000000000001"
@@ -317,7 +324,10 @@ class SincronizacaoTests(unittest.IsolatedAsyncioTestCase):
         abertura = Abertura(self.servico, AUTOR, await self.plano(), "push")
         resposta = SimpleNamespace(defer=AsyncMock(), send_message=AsyncMock())
         toque = SimpleNamespace(
-            user=SimpleNamespace(id=BOT), guild_id=int(A), response=resposta, edit_original_response=AsyncMock()
+            user=SimpleNamespace(id=BOT),
+            guild_id=int(A),
+            response=resposta,
+            edit_original_response=AsyncMock(),
         )
         self.assertFalse(await abertura.interaction_check(toque))
         self.assertTrue(resposta.send_message.await_args.kwargs["ephemeral"])
@@ -448,3 +458,446 @@ class SincronizacaoTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(lote.falhas), 2)
         self.assertEqual(self.b["channels"][0]["id"], "22")
         self.assertFalse(any(metodo == "DELETE" for metodo, _, _ in self.http.escritas))
+
+    def limitar(self, *recursos, segundos=3555.66):
+        original = self.http.request
+        tentativas = []
+
+        async def com_limite(route, **kwargs):
+            for recurso in recursos:
+                if route.method == "POST" and route.url.endswith("/" + recurso):
+                    tentativas.append(recurso)
+                    if tentativas.count(recurso) == 1:
+                        resposta = SimpleNamespace(
+                            status=429,
+                            headers={"Via": "teste"},
+                            json=AsyncMock(return_value={"retry_after": segundos, "global": False}),
+                        )
+                        await kwargs["raise_for_status"](resposta)
+            return await original(route, **kwargs)
+
+        self.http.request = com_limite
+        return tentativas
+
+    async def aguardar(self, condicao):
+        async def aguardar_evento():
+            while not condicao():
+                await asyncio.sleep(0.005)
+
+        await asyncio.wait_for(aguardar_evento(), 3)
+
+    async def test_429_do_discord_py_real_sem_espera_interna(self):
+        async def responder(request):
+            return web.json_response(
+                {"retry_after": 3555.66, "global": False}, status=429, headers={"Via": "teste"}
+            )
+
+        api = web.Application()
+        api.router.add_post("/guilds/{guild}/emojis", responder)
+        async with TestServer(api) as servidor, aiohttp.ClientSession() as sessao:
+            cliente = HTTPClient(asyncio.get_running_loop())
+            cliente._HTTPClient__session = sessao
+            cliente._global_over = asyncio.Event()
+            cliente._global_over.set()
+            with (
+                patch.object(Route, "BASE", str(servidor.make_url("/")).rstrip("/")),
+                self.assertRaises(discord.RateLimited) as erro,
+            ):
+                await asyncio.wait_for(Escritas(cliente).create_custom_emoji(int(A), "abc", "imagem"), 2)
+            self.assertEqual(erro.exception.retry_after, 3555.66)
+            self.assertTrue(cliente._global_over.is_set())
+            self.assertIsNone(cliente.max_ratelimit_timeout)
+
+    async def test_429_global_fica_com_cliente_do_bot(self):
+        resposta = SimpleNamespace(
+            status=429,
+            headers={"Via": "teste"},
+            json=AsyncMock(return_value={"global": True, "retry_after": 20}),
+        )
+        await observar(resposta)
+        resposta.json.return_value = {"global": False}
+        resposta.headers["Retry-After"] = "91.73"
+        with self.assertRaises(discord.RateLimited) as limite:
+            await observar(resposta)
+        self.assertEqual(limite.exception.retry_after, 91.73)
+
+    async def test_emoji_limitado_nao_trava_canal_cargo_som_e_cancelar_acorda(self):
+        self.a["roles"].append({"id": "31", "name": "Editor", "position": 1, "permissions": "1024"})
+        self.a["emojis"].append({"id": "34", "name": "privado"})
+        self.a["channels"].extend(
+            [
+                {"id": "32", "type": 4, "name": "Equipe"},
+                {"id": "33", "type": 0, "name": "assuntos", "parent_id": "32"},
+            ]
+        )
+        self.a["soundboard-sounds"].extend(
+            [
+                {"sound_id": "35", "name": "preso", "emoji_id": "34"},
+                {"sound_id": "36", "name": "livre"},
+            ]
+        )
+        tentativas = self.limitar("emojis")
+        p = await self.plano(A, B)
+        pausado = asyncio.Event()
+
+        async def progresso(app):
+            if app.lote.esperas and not app.ativos:
+                pausado.set()
+
+        tarefa = asyncio.create_task(self.servico.aplicar(p, AUTOR, p.selecionadas(), progresso))
+        await asyncio.wait_for(pausado.wait(), 2)
+        app, painel = self.servico.ativos[p.vinculo.codigo]
+        try:
+            self.assertEqual(tentativas, ["emojis"])
+            self.assertEqual([s["name"] for s in self.b["soundboard-sounds"]], ["livre"])
+            self.assertEqual(self.b["channels"][-1]["name"], "assuntos")
+            self.assertEqual(self.b["roles"][-1]["name"], "Editor")
+            self.assertFalse(p.vinculo.pendentes)
+            self.assertGreater(app.lote.esperas["emoji"] - time.time(), 3500)
+            vista = Controle(painel, app)
+            texto = json.dumps(vista.to_components(), ensure_ascii=False)
+            self.assertIn("Cancelar push", texto)
+            self.assertIn("Aguardando o Discord", texto)
+            self.assertIn(":R>", texto)
+            self.assertNotIn("privado", texto)
+            self.assertNotIn("Equipe", texto)
+            self.assertNotIn("Oficina", texto)
+            self.assertLessEqual(vista.content_length(), 4000)
+            self.assertLessEqual(vista.total_children_count, 40)
+            self.assertIsNone(vista.timeout)
+            with self.assertRaises(Aviso):
+                await self.aplicar(await self.plano(B))
+        finally:
+            await app.cancelar()
+        lote = await asyncio.wait_for(tarefa, 1)
+        self.assertTrue(lote.cancelado)
+        self.assertFalse(self.servico.banco.execucoes())
+        self.assertFalse(self.servico.ativos)
+        self.assertFalse(self.b["emojis"])
+        self.assertEqual(len(self.b["channels"]), 3)
+
+    async def test_retentativa_respeita_prazo_e_envia_dependencia(self):
+        self.a["emojis"].append({"id": "34", "name": "ok"})
+        self.a["soundboard-sounds"].append({"sound_id": "35", "name": "bip", "emoji_id": "34"})
+        tentativas = self.limitar("emojis", segundos=1)
+        p = await self.plano(A, B)
+        inicio = time.monotonic()
+        lote = await asyncio.wait_for(self.aplicar(p), 3)
+        self.assertGreaterEqual(time.monotonic() - inicio, 1)
+        self.assertEqual(tentativas, ["emojis", "emojis"])
+        self.assertEqual(len(lote.feitos), 2)
+        self.assertEqual(self.b["soundboard-sounds"][0]["emoji_id"], self.b["emojis"][0]["id"])
+        self.assertFalse((await self.plano()).mudancas)
+
+    async def suspender_apos_limite(self, p, mensagem=None, selecao=None):
+        if selecao is None:
+            selecao = p.selecionadas()
+
+        async def suspender(app):
+            if app.lote.esperas and not app.ativos:
+                app.suspender()
+
+        lote = await asyncio.wait_for(
+            self.servico.aplicar(p, AUTOR, selecao, suspender, mensagem=mensagem), 2
+        )
+        self.assertTrue(lote.suspenso)
+        self.assertEqual(len(self.servico.banco.execucoes()), 1)
+        return lote
+
+    def reiniciar(self, expirar=True):
+        banco = self.servico.banco
+        codigo, dados, cancelado = banco.execucoes()[0]
+        lote = Lote.ler(dados, cancelado)
+        if expirar:
+            lote.esperas = {k: time.time() - 2 for k in lote.esperas}
+            banco.salvar(banco.carregar(lote.origem), execucao=lote)
+        self.servico = Sincronizacao(self.bot, banco.caminho)
+        self.bot.wait_until_ready = AsyncMock()
+        self.servico.iniciar()
+        return codigo
+
+    async def test_retomada_preserva_selecao_direcao_id_e_assunto_adiado(self):
+        emoji = "200000000000000034"
+        self.b["emojis"].append({"id": emoji, "name": "nuvem"})
+        self.b["channels"].append({"id": "88", "type": 0, "name": "novidades", "topic": f"<:nuvem:{emoji}>"})
+        self.b["soundboard-sounds"].append({"sound_id": "35", "name": "fora"})
+        self.limitar("emojis")
+        p = await self.plano(B, A)
+        selecao = {i for i in p.selecionadas() if p.mudancas[i].chave != "35"}
+        lote = await self.suspender_apos_limite(p, selecao=selecao)
+        self.assertEqual(len(self.a["channels"]), 2)
+        self.assertFalse(self.a["channels"][-1].get("topic"))
+        self.reiniciar()
+        await asyncio.wait_for(self.servico.recuperacao, 2)
+        self.assertFalse(self.servico.banco.execucoes())
+        self.assertEqual(len(self.a["channels"]), 2)
+        self.assertEqual(len(self.a["emojis"]), 1)
+        self.assertIn(self.a["emojis"][0]["id"], self.a["channels"][-1]["topic"])
+        self.assertFalse(self.a["soundboard-sounds"])
+        with self.servico.banco._conexao() as db:
+            self.assertEqual(db.execute("SELECT DISTINCT lote FROM historico").fetchall(), [(lote.lote,)])
+
+    async def test_reinicio_mantem_duas_esperas_e_restabelece_controle(self):
+        self.a["emojis"].append({"id": "34", "name": "privado"})
+        self.a["soundboard-sounds"].append({"sound_id": "35", "name": "bip"})
+        tentativas = self.limitar("emojis", "soundboard-sounds")
+        p = await self.plano(A, B)
+        msg = SimpleNamespace(id=500, channel=SimpleNamespace(id=600), edit=AsyncMock())
+        self.bot.get_partial_messageable = lambda *args, **kwargs: SimpleNamespace(
+            get_partial_message=lambda _: msg
+        )
+        lote = await self.suspender_apos_limite(p, mensagem=msg)
+        self.assertEqual(set(lote.esperas), {"emoji", "som"})
+        msg.edit.reset_mock()
+        codigo = self.reiniciar(expirar=False)
+        await self.aguardar(lambda: msg.edit.await_count > 0)
+        app, _painel = self.servico.ativos[codigo]
+        try:
+            self.assertEqual(len(tentativas), 2)
+            controle = msg.edit.await_args.kwargs["view"]
+            self.assertEqual(str(controle.to_components()).count(":R>"), 2)
+            toque = SimpleNamespace(
+                user=SimpleNamespace(id=BOT),
+                guild_id=int(A),
+                response=SimpleNamespace(defer=AsyncMock(), send_message=AsyncMock()),
+                edit_original_response=AsyncMock(),
+            )
+            self.assertFalse(await controle.interaction_check(toque))
+            toque.user.id = AUTOR
+            self.assertTrue(await controle.interaction_check(toque))
+            self.b["owner_id"] = "0"
+            await controle.clicar(toque, "parar")
+            self.assertFalse(app.parar.is_set())
+            self.b["owner_id"] = str(AUTOR)
+            await controle.clicar(toque, "detalhes")
+            self.assertIn(
+                "Oficina", str(toque.edit_original_response.await_args.kwargs["view"].to_components())
+            )
+            await controle.clicar(toque, "parar")
+            self.assertTrue(app.lote.cancelado)
+        finally:
+            await app.cancelar()
+            await asyncio.wait_for(self.servico.recuperacao, 2)
+        self.assertIn("Push cancelado", str(msg.edit.await_args.kwargs["view"].to_components()))
+        self.assertFalse(self.servico.banco.execucoes())
+
+    async def test_retomada_bloqueada_se_origem_mudou(self):
+        self.a["emojis"].append({"id": "34", "name": "antes"})
+        self.limitar("emojis")
+        await self.suspender_apos_limite(await self.plano(A, B))
+        self.a["emojis"][0]["name"] = "depois"
+        self.reiniciar()
+        await self.servico.recuperacao
+        self.assertFalse(self.b["emojis"])
+        self.assertFalse(self.servico.banco.execucoes())
+
+    async def test_retomada_bloqueada_se_admin_revogado(self):
+        self.a["emojis"].append({"id": "34", "name": "antes"})
+        self.limitar("emojis")
+        await self.suspender_apos_limite(await self.plano(A, B))
+        self.b["owner_id"] = "0"
+        self.reiniciar()
+        await self.servico.recuperacao
+        self.assertFalse(self.b["emojis"])
+        self.assertFalse(self.servico.banco.execucoes())
+
+    async def test_cancelar_preserva_post_enviado_e_impede_exclusoes(self):
+        await self.plano(A, B)
+        self.a["channels"] = [{"id": "60", "type": 0, "name": "um"}, {"id": "61", "type": 0, "name": "dois"}]
+        p = await self.plano()
+        enviado = asyncio.Event()
+        confirmar = asyncio.Event()
+        requisitar = self.http.request
+
+        async def aguardar_resposta(route, **kwargs):
+            retorno = await requisitar(route, **kwargs)
+            if route.method == "POST":
+                enviado.set()
+                await confirmar.wait()
+            return retorno
+
+        self.http.request = aguardar_resposta
+        tarefa = asyncio.create_task(self.aplicar(p, set(range(len(p.mudancas)))))
+        await asyncio.wait_for(enviado.wait(), 2)
+        app, _ = self.servico.ativos[p.vinculo.codigo]
+        await app.cancelar()
+        self.assertTrue(self.servico.banco.execucoes()[0][2])
+        confirmar.set()
+        lote = await asyncio.wait_for(tarefa, 2)
+        self.assertTrue(lote.cancelado)
+        self.assertEqual(len(lote.feitos), 1)
+        self.assertEqual([i["name"] for i in self.b["channels"]], ["geral", "um"])
+        self.assertEqual((await self.plano()).mapa["60"], self.b["channels"][-1]["id"])
+        self.assertFalse(self.servico.banco.execucoes())
+
+    async def test_recuperar_painel_apagado_com_push_sem_repetir_pedidos(self):
+        self.a["emojis"].append({"id": "34", "name": "interno"})
+        tentativas = self.limitar("emojis")
+        p = await self.plano(A, B)
+        erro = discord.NotFound(SimpleNamespace(status=404, reason=""), {"code": 10008})
+        antiga = SimpleNamespace(id=101, channel=SimpleNamespace(id=102), edit=AsyncMock(side_effect=erro))
+        nova = SimpleNamespace(id=201, channel=SimpleNamespace(id=202), edit=AsyncMock())
+        ctx = SimpleNamespace(
+            guild=SimpleNamespace(id=int(A)),
+            reply=AsyncMock(return_value=nova),
+            author=SimpleNamespace(id=AUTOR, guild_permissions=discord.Permissions(administrator=True)),
+        )
+        tarefa = asyncio.create_task(self.servico.aplicar(p, AUTOR, p.selecionadas(), mensagem=antiga))
+        await self.aguardar(
+            lambda: bool(self.servico.ativos) and bool(self.servico.ativos[p.vinculo.codigo][0].lote.esperas)
+        )
+        app, _ = self.servico.ativos[p.vinculo.codigo]
+        try:
+            await self.servico.executar(ctx, "push", [])
+            await self.aguardar(lambda: nova.edit.await_count > 0)
+            vista = nova.edit.await_args.kwargs["view"]
+            self.assertIsInstance(vista, Controle)
+            self.assertIn("Cancelar push", str(vista.to_components()))
+            self.assertEqual(tentativas, ["emojis"])
+            dados = json.loads(self.servico.banco.execucoes()[0][1])
+            self.assertEqual((dados["canal"], dados["mensagem"]), (202, 201))
+        finally:
+            await app.cancelar()
+            await asyncio.wait_for(tarefa, 2)
+        self.assertIn("Push cancelado", str(nova.edit.await_args.kwargs["view"].to_components()))
+
+    async def test_cancelar_nao_apaga_o_prazo_do_servidor(self):
+        self.a["emojis"].append({"id": "34", "name": "ok"})
+        tentativas = self.limitar("emojis")
+        prazos = []
+
+        async def cancelar(app):
+            if app.lote.esperas:
+                prazos.append(app.lote.esperas["emoji"])
+                await app.cancelar()
+
+        for argumento in (B, None):
+            p = await self.plano(A, argumento)
+            await asyncio.wait_for(self.servico.aplicar(p, AUTOR, p.selecionadas(), cancelar), 2)
+        self.assertEqual(tentativas, ["emojis"])
+        self.assertEqual(prazos[0], prazos[1])
+        self.assertFalse(self.servico.banco.limites(A))
+        self.assertFalse(self.servico.banco.execucoes())
+
+    async def test_queda_com_post_sem_resposta_nao_duplica_nem_exclui(self):
+        await self.plano(A, B)
+        self.a["channels"] = [{"id": "31", "name": "outro", "type": 0}]
+        p = await self.plano()
+        lote = Lote.criar(p, AUTOR, set(range(len(p.mudancas))))
+        p.vinculo.pendentes["31"] = lote.lote
+        self.servico.banco.salvar(p.vinculo, execucao=lote)
+        self.b["channels"].append({"id": "32", "name": "outro", "type": 0})
+        self.reiniciar()
+        await self.servico.recuperacao
+        self.assertFalse(self.servico.banco.execucoes())
+        self.assertFalse(self.http.escritas)
+        novo = await self.plano()
+        self.assertEqual(next(m.grupo for m in novo.mudancas if m.chave == "31"), "revisar")
+        self.assertFalse(novo.selecionadas())
+
+    async def test_queda_depois_de_cancelar_nao_reinicia_o_push(self):
+        self.a["emojis"].append({"id": "34", "name": "ok"})
+        p = await self.plano(A, B)
+        lote = Lote.criar(p, AUTOR, p.selecionadas())
+        self.servico.banco.salvar(p.vinculo, execucao=lote)
+        self.servico.banco.cancelar(p.vinculo.codigo, lote.lote)
+        self.servico.banco.salvar(p.vinculo, execucao=lote)
+        self.reiniciar(expirar=False)
+        await self.servico.recuperacao
+        self.assertFalse(self.http.escritas)
+        self.assertFalse(self.servico.banco.execucoes())
+
+    async def test_relatorio_de_falha_tem_detalhes_somente_no_privado(self):
+        self.a["emojis"].append({"id": "34", "name": "confidencial"})
+        self.http.interromper = True
+        p = await self.plano(A, B)
+        msg = SimpleNamespace(id=2, channel=SimpleNamespace(id=3), edit=AsyncMock())
+        lote = await self.servico.aplicar(p, AUTOR, p.selecionadas(), mensagem=msg)
+        publico = msg.edit.await_args.kwargs["view"]
+        self.assertIsInstance(publico, Controle)
+        self.assertTrue(publico.final)
+        self.assertIn("Ver pendências", str(publico.to_components()))
+        self.assertNotIn("confidencial", str(publico.to_components()))
+        self.assertIn("confidencial", str(visual.resultado(lote, p.destino).to_components()))
+        await publico.on_timeout()
+        self.assertNotIn("Ver pendências", str(msg.edit.await_args.kwargs["view"].to_components()))
+
+    async def test_oitenta_operacoes_confirmadas_e_queda_na_proxima(self):
+        self.a["emojis"] = [{"id": str(1000 + i), "name": f"item_{i}"} for i in range(82)]
+        original = self.http.request
+        limitar = True
+
+        async def enviar(route, **kwargs):
+            nonlocal limitar
+            if route.method == "POST" and len(self.b["emojis"]) == 80 and limitar:
+                limitar = False
+                raise discord.RateLimited(3555.66)
+            return await original(route, **kwargs)
+
+        self.http.request = enviar
+        p = await self.plano(A, B)
+        pausa = asyncio.Event()
+
+        async def progresso(app):
+            if app.lote.esperas and not app.ativos:
+                pausa.set()
+
+        tarefa = asyncio.create_task(self.servico.aplicar(p, AUTOR, p.selecionadas(), progresso))
+        await asyncio.wait_for(pausa.wait(), 10)
+        await asyncio.wait_for(self.servico.fechar(), 2)
+        lote = await tarefa
+        self.assertEqual(len(lote.feitos), 80)
+        self.assertTrue(lote.suspenso)
+        self.assertFalse(self.servico.banco.carregar(A).pendentes)
+        self.reiniciar()
+        await asyncio.wait_for(self.servico.recuperacao, 3)
+        self.assertEqual(len(self.b["emojis"]), 82)
+        self.assertEqual(len(self.http.escritas), 82)
+        self.assertFalse(self.servico.banco.execucoes())
+        self.assertFalse((await self.plano()).mudancas)
+
+    async def test_perda_de_admin_durante_espera_impede_retentativa_e_exclusao(self):
+        await self.plano(A, B)
+        self.a["channels"].clear()
+        self.a["emojis"].append({"id": "34", "name": "ok"})
+        tentativas = self.limitar("emojis")
+        p = await self.plano()
+
+        async def avanca_relogio(app):
+            if app.lote.esperas:
+                self.b["owner_id"] = "0"
+                app.lote.esperas["emoji"] = time.time() - 1
+
+        lote = await asyncio.wait_for(
+            self.servico.aplicar(p, AUTOR, set(range(len(p.mudancas))), avanca_relogio), 2
+        )
+        self.assertIn("Administrador", lote.aviso)
+        self.assertEqual(tentativas, ["emojis"])
+        self.assertFalse(self.http.escritas)
+        self.assertEqual(self.b["channels"][0]["id"], "22")
+
+    async def test_duas_esperas_terminam_em_horarios_diferentes(self):
+        self.a["emojis"].append({"id": "34", "name": "ok"})
+        self.a["soundboard-sounds"].append({"sound_id": "35", "name": "bip"})
+        tentativas = self.limitar("emojis", "soundboard-sounds")
+        p = await self.plano(A, B)
+        passos = []
+
+        async def progresso(app):
+            if app.ativos:
+                return
+            if set(app.lote.esperas) == {"emoji", "som"}:
+                passos.append("primeiro")
+                app.lote.esperas["som"] = time.time() - 1
+            elif "emoji" in app.lote.esperas:
+                passos.append("segundo")
+                self.assertEqual(len(self.b["soundboard-sounds"]), 1)
+                self.assertFalse(self.b["emojis"])
+                app.lote.esperas["emoji"] = time.time() - 1
+
+        lote = await asyncio.wait_for(self.servico.aplicar(p, AUTOR, p.selecionadas(), progresso), 2)
+        self.assertEqual(passos, ["primeiro", "segundo"])
+        self.assertEqual(tentativas[-2:], ["soundboard-sounds", "emojis"])
+        self.assertEqual(len(lote.feitos), 2)
+        self.assertFalse(lote.aviso)
+        self.assertFalse(lote.esperas)

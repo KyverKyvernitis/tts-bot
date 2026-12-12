@@ -1,0 +1,172 @@
+"""Só as operações aprovadas podem voltar a rodar depois de uma pausa."""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import time
+import uuid
+from dataclasses import dataclass, field
+
+from .comparacao import Mudanca, Plano, grupo_ordem, ordenados
+from .estado import Aviso
+
+FILAS = {
+    "cargo": "Cargos",
+    "canal": "Canais e categorias",
+    "emoji": "Emojis",
+    "som": "Sons",
+    "servidor": "Perfil",
+}
+REVISAO = "A prévia mudou. As alterações concluídas foram mantidas. Revise o restante com `_cmd push`."
+
+
+def fila(m):
+    return "canal" if m.item.tipo == "categoria" else m.item.tipo
+
+
+def _ordem(lado, tipo, ids=None):
+    chaves = [
+        k
+        for k, item in lado.itens.items()
+        if (ids is None or k in ids)
+        and not item.gerido
+        and k != lado.id
+        and (item.tipo == tipo or tipo == "canal" and item.tipo == "categoria")
+    ]
+    return [(k, grupo_ordem(lado.itens[k])) for k in ordenados(lado, chaves)]
+
+
+def _selo(p: Plano, m: Mudanca, anteriores):
+    # IDs estáveis e conteúdo dos campos aprovados. Índices mudam ao refazer o diff.
+    # Na ordenação as criações do próprio lote podem deslocar as posições numéricas.
+    if m.acao == "ordenar":
+        dados = (_ordem(p.origem, m.chave), _ordem(p.destino, m.chave, anteriores))
+    elif m.acao == "excluir":
+        dados = (m.alvo, m.item.dados, m.item.locais, m.item.canal, m.item.animado)
+    else:
+        antes = p.destino.itens.get(m.alvo)
+        campos = {k: antes.dados.get(k) for k in m.campos} if antes else None
+        dados = (
+            m.alvo,
+            m.dados,
+            m.item.canal,
+            m.item.animado,
+            m.item.locais,
+            campos,
+            antes and antes.locais,
+            m.aviso,
+        )
+    bruto = json.dumps((m.acao, m.chave, fila(m), dados), sort_keys=True, separators=(",", ":"))
+    return hashlib.sha256(bruto.encode()).hexdigest()
+
+
+@dataclass
+class Etapa:
+    acao: str
+    chave: str
+    fila: str
+    selo: str
+    nome: str
+    estado: str = "pendente"
+    erro: str = ""
+    falta_assunto: bool = False
+
+
+@dataclass
+class Lote:
+    origem: str
+    autor: int
+    canal: int
+    mensagem: int
+    itens: list[Etapa]
+    anteriores: list[str]
+    restantes: int
+    lote: str = field(default_factory=lambda: uuid.uuid4().hex[:10])
+    esperas: dict[str, float] = field(default_factory=dict)
+    inicio: float = field(default_factory=time.time)
+    cancelado: bool = False
+    suspenso: bool = False
+    aviso: str = ""
+
+    @classmethod
+    def criar(cls, p, autor, selecao, mensagem=None):
+        escolhidas = [p.mudancas[i] for i in sorted(selecao)]
+        if not escolhidas or not all(m.aplicavel for m in escolhidas) or p.dependencias(selecao):
+            raise Aviso("Confira a seleção. Faltam itens necessários para aplicar o push.")
+        anteriores = set(p.destino.itens) if any(m.acao == "ordenar" for m in escolhidas) else set()
+        itens = [Etapa(m.acao, m.chave, fila(m), _selo(p, m, anteriores), m.item.nome) for m in escolhidas]
+        canal = mensagem.channel.id if mensagem else 0
+        return cls(
+            p.origem.id,
+            autor,
+            canal,
+            mensagem.id if mensagem else 0,
+            itens,
+            sorted(anteriores),
+            sum(m.aplicavel for m in p.mudancas) - len(itens),
+        )
+
+    def serializar(self):
+        # Não persistir tokens, mídia ou a sessão da interação.
+        return json.dumps(
+            {
+                "origem": self.origem,
+                "autor": self.autor,
+                "canal": self.canal,
+                "mensagem": self.mensagem,
+                "lote": self.lote,
+                "itens": [vars(item) for item in self.itens],
+                "anteriores": self.anteriores,
+                "restantes": self.restantes,
+                "esperas": self.esperas,
+                "inicio": self.inicio,
+            },
+            ensure_ascii=False,
+            separators=(",", ":"),
+        )
+
+    @classmethod
+    def ler(cls, dados, cancelado=False):
+        campos = json.loads(dados)
+        campos["itens"] = [Etapa(**item) for item in campos["itens"]]
+        return cls(**campos, cancelado=bool(cancelado))
+
+    @property
+    def feitos(self):
+        return [item for item in self.itens if item.estado == "feito"]
+
+    @property
+    def falhas(self):
+        return [(item, item.erro) for item in self.itens if item.estado == "falha"]
+
+    def adiar_assunto(self, indice, plano, mudanca):
+        # Um canal já criado volta apenas como uma edição do assunto.
+        self.itens[indice].selo = _selo(plano, mudanca, None)
+        self.itens[indice].falta_assunto = True
+
+    def revalidar(self, p: Plano):
+        anteriores = set(self.anteriores)
+        possiveis = {_selo(p, m, anteriores): (i, m) for i, m in enumerate(p.mudancas) if m.aplicavel}
+        fila_atual = {}
+        indices = set()
+        for n, etapa in enumerate(self.itens):
+            if etapa.estado != "pendente":
+                continue
+            if etapa.acao == "criar" and p.vinculo.pendentes.get(etapa.chave) == self.lote:
+                raise Aviso(
+                    "Uma criação ficou sem confirmação. Confira o item em `_cmd push` antes de repetir."
+                )
+            if etapa.selo not in possiveis:
+                if etapa.acao == "ordenar" and not any(
+                    m.acao == "ordenar" and m.chave == etapa.chave for m in p.mudancas
+                ):
+                    etapa.estado = "feito"
+                    continue
+                raise Aviso(REVISAO)
+            indice, m = possiveis[etapa.selo]
+            indices.add(indice)
+            fila_atual[n] = m
+        if len(indices) != len(fila_atual) or p.dependencias(indices):
+            raise Aviso(REVISAO)
+        return fila_atual

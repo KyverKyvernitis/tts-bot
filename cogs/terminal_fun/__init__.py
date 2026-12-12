@@ -154,11 +154,11 @@ FUN_SPECS: tuple[SubcommandSpec, ...] = (
 
 
 SYNC_SPECS = (
-    SubcommandSpec("link", "Vincula dois servidores. Sem argumento, mostra a prévia a partir daqui.",
+    SubcommandSpec("link", "Vincula sem copiar. Use sem argumento para comparar os dois servidores.",
                    "_cmd link [convite ou ID]", "_cmd link 123456789012345678", "Sincronização"),
-    SubcommandSpec("push", "Revise o que vai daqui para o outro servidor. Exclusões são opcionais.",
+    SubcommandSpec("push", "Escolha o que enviar daqui para o outro servidor ou acompanhe um push em andamento.",
                    "_cmd push", "_cmd push", "Sincronização"),
-    SubcommandSpec("unlink", "Encerra o vínculo e apaga o histórico de sincronização.",
+    SubcommandSpec("unlink", "Apaga o vínculo e o histórico. Os itens dos dois servidores ficam intactos.",
                    "_cmd unlink", "_cmd unlink", "Sincronização"),
 )
 ALL_SPECS: tuple[SubcommandSpec, ...] = TOOL_SPECS + FUN_SPECS + SYNC_SPECS

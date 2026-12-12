@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import contextlib
 import logging
+import time
 from collections import Counter
 
 import discord
@@ -44,6 +45,7 @@ class Vista(ui.LayoutView):
         self.plano = plano
         self.modo = modo
         self.mensagem = None
+        self.publica = None
         self.ocupado = False
 
     async def interaction_check(self, interaction):
@@ -55,7 +57,7 @@ class Vista(ui.LayoutView):
         ):
             return True
         await interaction.response.send_message(
-            view=v.cartao("Painel reservado", "Use o seu próprio comando.", v.NEUTRO),
+            view=v.cartao("Painel privado", "Abra o seu painel com `_cmd link`.", v.NEUTRO),
             ephemeral=True,
             allowed_mentions=SEM_MENCOES,
         )
@@ -86,18 +88,23 @@ class Abertura(Vista):
     def __init__(self, servico, autor, plano, modo, criado=False):
         super().__init__(servico, autor, plano, modo)
         if modo == "unlink":
-            titulo, texto, botao = "Encerrar vínculo", "Confira os servidores antes de desvincular.", "Ver vínculo"
+            titulo, texto, botao = (
+                "Encerrar vínculo",
+                "Revise os dois servidores antes de encerrar o vínculo.",
+                "Ver vínculo",
+            )
         elif modo == "push":
-            titulo, texto, botao = "Preparar push", v.resumo(plano), "Revisar push"
+            titulo, texto, botao = "Enviar mudanças", v.resumo(plano), "Escolher mudanças"
         elif criado:
             qtd = max(0, len(plano.mapa) - 2)
             titulo, texto, botao = (
                 "Servidores vinculados",
-                f"Pares identificados **{qtd}** · só leitura",
+                (f"**{qtd}** pares encontrados." if qtd != 1 else "**1** par encontrado.")
+                + " Nada foi copiado.",
                 "Ver prévia",
             )
         else:
-            titulo, texto, botao = "Prévia do push", v.resumo(plano), "Ver detalhes"
+            titulo, texto, botao = "Diferenças entre servidores", v.resumo(plano), "Comparar"
         self.add_item(
             ui.Container(
                 ui.TextDisplay(f"## {titulo}\n{texto}"),
@@ -111,12 +118,15 @@ class Abertura(Vista):
         await interaction.response.defer(ephemeral=True, thinking=True)
         await self.servico.validar(self.plano, self.autor)
         painel = Painel(self.servico, self.autor, self.plano, self.modo)
+        painel.publica = self.mensagem
         painel.mensagem = await interaction.edit_original_response(view=painel, allowed_mentions=SEM_MENCOES)
         self.stop()
         if self.mensagem:
             with contextlib.suppress(discord.HTTPException):
                 await self.mensagem.edit(
-                    view=v.cartao("Painel aberto", "Os detalhes estão visíveis só para você.", v.NEUTRO),
+                    view=v.cartao(
+                        "Painel aberto", "Os detalhes ficam visíveis só para quem abriu o painel.", v.NEUTRO
+                    ),
                     allowed_mentions=SEM_MENCOES,
                 )
 
@@ -148,8 +158,12 @@ class Painel(Vista):
             itens = v.cabecalho(self.plano, "Desvincular servidores")
             itens.extend(
                 [
-                    ui.TextDisplay("Só o vínculo e o histórico de sincronização serão removidos."),
-                    ui.ActionRow(Botao("cancelar", "Cancelar"), Botao("desvincular", "Desvincular", estilo=PERIGO)),
+                    ui.TextDisplay(
+                        "O histórico será apagado. Os canais, cargos e outros itens serão mantidos."
+                    ),
+                    ui.ActionRow(
+                        Botao("cancelar", "Cancelar"), Botao("desvincular", "Desvincular", estilo=PERIGO)
+                    ),
                 ]
             )
             cor = v.AMBAR
@@ -164,11 +178,13 @@ class Painel(Vista):
     def _lista(self):
         p = self.plano
         push = self.modo == "push"
-        itens = v.cabecalho(p, "Revisar push" if push else "Prévia do push")
+        itens = v.cabecalho(p, "Escolha o que enviar" if push else "Comparar servidores")
         contagem = Counter(m.grupo for m in p.mudancas)
         contagem["todas"] = len(p.mudancas)
         opcoes = [
-            discord.SelectOption(label=f"{rotulo} · {contagem[k]}", emoji=emoji, value=k, default=k == self.filtro)
+            discord.SelectOption(
+                label=f"{rotulo} · {contagem[k]}", emoji=emoji, value=k, default=k == self.filtro
+            )
             for k, (rotulo, emoji) in v.GRUPOS.items()
             if contagem[k]
         ]
@@ -181,9 +197,9 @@ class Painel(Vista):
         for i, m in linhas[inicio : inicio + PAGINA]:
             marca = ""
             if push and m.aplicavel:
-                marca = " · no lote" if i in self.selecao else " · fora do lote"
+                marca = " · incluído" if i in self.selecao else " · fora da seleção"
             if m.bloqueio:
-                marca = " · bloqueado"
+                marca = " · indisponível"
             elif m.aviso and i not in self.selecao:
                 marca = " · revisar"
             icone = v.GRUPOS[m.grupo][1]
@@ -197,7 +213,7 @@ class Painel(Vista):
             exclusoes = sum(p.mudancas[i].acao == "excluir" for i in self.selecao)
             if exclusoes:
                 cor = v.VERMELHO
-                itens.append(ui.TextDisplay(f"**Exclusões no lote · {exclusoes}**"))
+                itens.append(ui.TextDisplay(f"**Exclusões na seleção · {exclusoes}**"))
             elif self.filtro in ("revisar", "pendente", "excluir"):
                 cor = v.AMBAR
             if contagem["excluir"] and self.filtro != "excluir":
@@ -206,7 +222,9 @@ class Painel(Vista):
                 Botao("revisar", f"Revisar {len(self.selecao)}", estilo=PRIMARIO, desativado=not self.selecao)
             )
         else:
-            itens.append(ui.TextDisplay("-# Para enviar daqui, use `_cmd push`."))
+            itens.append(
+                ui.TextDisplay("-# Use `_cmd push` no servidor de origem para escolher o que enviar.")
+            )
         itens.append(ui.ActionRow(*acoes))
         return itens, cor
 
@@ -237,33 +255,35 @@ class Painel(Vista):
                         default=self.par == chave,
                     )
                 )
-            itens.append(ui.ActionRow(Menu("escolher", "Qual é o item no destino?", opcoes)))
+            itens.append(ui.ActionRow(Menu("escolher", "Selecione o item correspondente no destino", opcoes)))
             if len(candidatos) > 25:
                 itens.append(navegacao(self.pagina_pares, (len(candidatos) + 24) // 25, "menos", "mais"))
             itens.append(
                 ui.ActionRow(
                     Botao("voltar", "Voltar"),
-                    Botao("associar", "Salvar par", estilo=PRIMARIO, desativado=not self.par),
+                    Botao("associar", "Vincular itens", estilo=PRIMARIO, desativado=not self.par),
                 )
             )
             return itens, cor
 
         acoes = [Botao("voltar", "Voltar")]
         if candidatos:
-            acoes.append(Botao("pares", "Parear", "🔗"))
+            acoes.append(Botao("pares", "Vincular", "🔗"))
         if self.modo == "push" and m.aplicavel:
             if self.indice in self.selecao:
-                acoes.append(Botao("alternar", "Retirar"))
+                acoes.append(Botao("alternar", "Retirar da seleção"))
             elif m.acao == "excluir":
                 acoes.append(Botao("alternar", "Incluir exclusão", estilo=PERIGO))
             else:
-                acoes.append(Botao("alternar", "Usar origem" if m.acao == "editar" else "Incluir", estilo=PRIMARIO))
+                acoes.append(
+                    Botao("alternar", "Usar origem" if m.acao == "editar" else "Incluir", estilo=PRIMARIO)
+                )
         itens.append(ui.ActionRow(*acoes))
         return itens, cor
 
     def _confirmacao(self):
         p = self.plano
-        itens = v.cabecalho(p, "Confirmar push")
+        itens = v.cabecalho(p, "Revisão final")
         escolhidas = [p.mudancas[i] for i in sorted(self.selecao)]
         excluir = [m for m in escolhidas if m.acao == "excluir"]
         faltam = p.dependencias(self.selecao)
@@ -279,9 +299,10 @@ class Painel(Vista):
         if faltam:
             cor = v.AMBAR
             nomes = [
-                v.codigo(v.nome(p.origem.itens[k]) if k in p.origem.itens else k, 30) for k in sorted(faltam)[:6]
+                v.codigo(v.nome(p.origem.itens[k]) if k in p.origem.itens else k, 30)
+                for k in sorted(faltam)[:6]
             ]
-            itens.append(ui.TextDisplay("**Inclua ou pareie primeiro**\n" + ", ".join(nomes)))
+            itens.append(ui.TextDisplay("**Inclua ou vincule estes itens primeiro**\n" + ", ".join(nomes)))
         acoes = [Botao("voltar", "Voltar"), Botao("cancelar", "Cancelar")]
         if not faltam:
             acoes.append(Botao("aplicar", f"Aplicar {len(escolhidas)}", estilo=estilo))
@@ -295,7 +316,9 @@ class Painel(Vista):
             if acao == "cancelar":
                 self.stop()
                 titulo = "Prévia fechada" if self.modo == "link" else "Operação cancelada"
-                await interaction.edit_original_response(view=v.cartao(titulo, "O vínculo foi mantido.", v.NEUTRO))
+                await interaction.edit_original_response(
+                    view=v.cartao(titulo, "Nenhuma mudança foi enviada aos servidores.", v.NEUTRO)
+                )
                 return
             if acao in ("aplicar", "desvincular"):
                 self.stop()
@@ -305,7 +328,9 @@ class Painel(Vista):
                 selecionadas = {self.plano.mudancas[i].identidade for i in self.selecao}
                 self.plano = await self.servico.associar(self.plano, self.autor, self.indice, self.par)
                 self.selecao = {
-                    i for i, m in enumerate(self.plano.mudancas) if m.aplicavel and m.identidade in selecionadas
+                    i
+                    for i, m in enumerate(self.plano.mudancas)
+                    if m.aplicavel and m.identidade in selecionadas
                 }
                 self.filtro, self.pagina = "todas", 0
                 self.indice = self.pagina_pares = self.par = None
@@ -350,15 +375,21 @@ class Painel(Vista):
         async def atualizar(vista):
             await interaction.edit_original_response(view=vista, allowed_mentions=SEM_MENCOES)
 
-        async def progresso(indice, total, m):
-            with contextlib.suppress(discord.HTTPException):
-                await atualizar(v.progresso(self.plano.destino, indice, total, m))
-
         if acao == "desvincular" and self.modo == "unlink":
             await self.servico.desvincular(self.plano, self.autor)
             await atualizar(v.cartao("Vínculo removido", "Os dois servidores seguem independentes.", v.VERDE))
         elif acao == "aplicar" and self.modo == "push" and self.confirmando:
-            await atualizar(v.cartao("Conferindo a prévia", "Verificando os dois servidores…"))
-            lote = await self.servico.aplicar(self.plano, self.autor, self.selecao, progresso)
-            restantes = sum(m.aplicavel for m in self.plano.mudancas) - len(self.selecao)
-            await atualizar(v.resultado(lote, self.plano.destino, restantes))
+            inicio = time.monotonic()
+            await atualizar(
+                v.cartao(
+                    "Acompanhe o push", "O progresso e o botão de cancelar ficam na mensagem do comando."
+                )
+            )
+            lote = await self.servico.aplicar(
+                self.plano, self.autor, set(self.selecao), mensagem=self.publica
+            )
+            # O resultado público já foi publicado. Só complementar a prévia privada
+            # quando o token original ainda estiver válido.
+            if time.monotonic() - inicio < 840:
+                with contextlib.suppress(discord.HTTPException, OSError):
+                    await atualizar(v.resultado(lote, self.plano.destino))

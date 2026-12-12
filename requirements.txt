@@ -1,4 +1,5 @@
 discord.py[voice]>=2.7.1,<2.8
+aiohttp>=3.10,<4
 davey
 -r cogs/musica/requirements.txt
 flask

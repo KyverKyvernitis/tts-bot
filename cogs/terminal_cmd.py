@@ -419,11 +419,12 @@ class TerminalCommandCog(commands.Cog):
     async def cog_load(self) -> None:
         self.bot.record_tts_announcement_usage = self._anuncios.registrar_uso
         self._anuncios.iniciar()
+        self._sincronizacao.iniciar()
 
     async def cog_unload(self) -> None:
         if getattr(self.bot, "record_tts_announcement_usage", None) == self._anuncios.registrar_uso:
             del self.bot.record_tts_announcement_usage
-        await self._anuncios.fechar()
+        await asyncio.gather(self._anuncios.fechar(), self._sincronizacao.fechar())
 
     async def _is_owner(self, ctx: commands.Context) -> bool:
         user_id = _safe_int(getattr(ctx.author, "id", 0))

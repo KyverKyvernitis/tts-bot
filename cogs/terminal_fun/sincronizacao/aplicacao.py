@@ -5,10 +5,8 @@ import base64
 import copy
 import logging
 import time
-import uuid
 from collections import defaultdict
-from dataclasses import dataclass, field
-from itertools import chain
+from dataclasses import dataclass
 
 import aiohttp
 import discord
@@ -23,8 +21,10 @@ from .comparacao import (
     referencias,
     traduzir,
 )
-from .estado import Aviso, Banco, Servidor, VinculoAlterado
-from .inventario import autorizar, ler, ler_par, url_midia, validar_exclusao
+from .estado import Aviso, Banco, Servidor
+from .inventario import autorizar, ler_par, montar, url_midia, validar_exclusao
+from .limites import Escritas, prazo
+from .lote import Lote, fila
 
 logger = logging.getLogger(__name__)
 DESATUALIZADO = "Algo mudou desde a prévia. Abra `_cmd push` de novo para revisar."
@@ -35,20 +35,26 @@ def motivo(erro):
     if isinstance(erro, Aviso):
         return str(erro)
     if isinstance(erro, discord.Forbidden):
-        return "Confira as permissões e a hierarquia do bot."
+        return "Confira as permissões e a posição do cargo do bot."
     if isinstance(erro, discord.NotFound):
-        return "Item indisponível no Discord."
+        return "O Discord não encontrou este item."
+    if (
+        isinstance(erro, discord.RateLimited)
+        or isinstance(erro, discord.HTTPException)
+        and erro.status == 429
+    ):
+        return "O Discord limitou os pedidos. Tente novamente mais tarde."
     if isinstance(erro, discord.HTTPException):
         return {
-            30005: "Limite de cargos atingido.",
-            30008: "Limite de emojis atingido.",
-            30013: "Limite de canais atingido.",
-            30018: "Limite de emojis animados atingido.",
+            30005: "O servidor não tem espaço para mais cargos.",
+            30008: "O servidor não tem espaço para mais emojis.",
+            30013: "O servidor não tem espaço para mais canais.",
+            30018: "O servidor não tem espaço para mais emojis animados.",
             50035: "Confira os limites e recursos do destino.",
         }.get(erro.code, f"Discord · erro {erro.code or erro.status}")
     if isinstance(erro, FALHAS_REDE):
-        return "Conexão interrompida. Confira a próxima prévia."
-    return "Falha ao concluir. Confira o vínculo novamente."
+        return "A conexão caiu. Confira o destino antes de tentar de novo."
+    return "Algo impediu a sincronização. Confira a prévia com `_cmd link`."
 
 
 async def _arquivo(http, url, audio=False):
@@ -65,7 +71,7 @@ async def _arquivo(http, url, audio=False):
 
 async def _preparar(http, plano, m, mapa):
     if any(mapa.get(chave) not in plano.destino.itens for chave in referencias(m.dados)):
-        raise Aviso("Falta um cargo, categoria ou emoji vinculado.")
+        raise Aviso("Vincule primeiro o cargo, a categoria ou o emoji necessário.")
     campos = traduzir(m.dados, mapa)
     if m.acao == "criar":
         campos = {campo: valor for campo, valor in campos.items() if valor is not None}
@@ -172,13 +178,14 @@ def posicoes(plano: Plano, atual: Servidor, tipo: str):
 
 
 @dataclass
-class Resultado:
-    lote: str = field(default_factory=lambda: uuid.uuid4().hex[:10])
-    feitos: list[Mudanca] = field(default_factory=list)
-    falhas: list[tuple[Mudanca, str]] = field(default_factory=list)
+class Pedido:
+    indice: int
+    m: Mudanca
+    enviado: bool = False
+    adiar: bool = False
 
 
-def _prioridade(m: Mudanca):
+def _prioridade(m):
     if m.acao == "excluir":
         return 3, -ORDEM[m.item.tipo]
     if m.acao == "ordenar":
@@ -187,128 +194,310 @@ def _prioridade(m: Mudanca):
 
 
 class Aplicacao:
-    def __init__(self, bot, banco: Banco, plano: Plano, autor: int):
+    """Uma requisição por fila. Só o coordenador altera os pares e grava o banco."""
+
+    def __init__(self, bot, banco: Banco, plano: Plano, lote: Lote):
         self.bot = bot
-        self.http = bot.http
+        self.http = Escritas(bot.http)
         self.banco = banco
         self.plano = plano
-        self.autor = autor
-        self.resultado = Resultado()
-        self.razao = f"Osaka • push {self.resultado.lote} • admin {autor}"
+        self.lote = lote
+        self.autor = lote.autor
+        self.razao = f"Osaka • push {lote.lote} • admin {self.autor}"
         self.destino = int(plano.destino.id)
+        self.parar = asyncio.Event()
+        self.pendentes = {}
+        self.ativos = {}
+        self.reler = set(lote.esperas)
+        self.renovar = 0
+        self.iniciado = False
 
-    async def _registrar(self, m, chave, antes, depois):
-        registro = (self.resultado.lote, self.autor, self.destino, m.acao, chave, antes, depois)
-        await asyncio.to_thread(self.banco.salvar, self.plano.vinculo, registro)
+    @property
+    def codigo(self):
+        return self.plano.vinculo.codigo
 
-    async def _ordenar(self, m):
+    def suspender(self):
+        self.lote.suspenso = True
+        self.parar.set()
+
+    async def cancelar(self):
+        if self.parar.is_set():
+            return
+        self.lote.cancelado = True
+        self.parar.set()
+        await asyncio.to_thread(self.banco.cancelar, self.codigo, self.lote.lote)
+        logger.info("Push %s | cancelamento solicitado", self.lote.lote)
+
+    async def _salvar(self, registro=None):
+        await asyncio.to_thread(self.banco.salvar, self.plano.vinculo, registro, execucao=self.lote)
+
+    async def _revalidar(self):
+        p = self.plano
+        a, b = await ler_par(self.bot, p.origem.id, p.destino.id, self.autor, p.vinculo)
+        novo = Plano(p.vinculo, a, b)
+        self.pendentes = self.lote.revalidar(novo)
+        self.plano = novo
+        self.renovar = time.monotonic() + 30
+
+    async def _ordenar(self, pedido):
         p = self.plano
         guild = await autorizar(self.bot, p.destino.id, self.autor)
-        atual = await ler(self.bot, guild)
-        mudancas = posicoes(p, atual, m.chave)
+        tipo = pedido.m.chave
+        # Ordenar cargos ou canais não depende da rota de emojis nem da de sons.
+        gid = int(p.destino.id)
+        membro = await self.bot.http.get_member(gid, self.bot.user.id)
+        canais = await self.bot.http.get_all_guild_channels(gid) if tipo == "canal" else []
+        atual = montar(guild, canais, [], [], membro)
+        mudancas = posicoes(p, atual, tipo)
         antes = {d["id"]: atual.itens[d["id"]].posicao for d in mudancas}
-        if mudancas:
-            if m.chave == "cargo":
+        if mudancas and not self.parar.is_set():
+            pedido.enviado = True
+            if tipo == "cargo":
                 await self.http.move_role_position(self.destino, mudancas, reason=self.razao)
             else:
                 await self.http.bulk_channel_update(self.destino, mudancas, reason=self.razao)
         depois = {d["id"]: d["position"] for d in mudancas}
-        tipos = {"cargo"} if m.chave == "cargo" else {"categoria", "canal"}
+        return atual, antes, depois
+
+    def _confirmar_ordem(self, tipo, resultado):
+        atual, antes, depois = resultado
+        p = self.plano
+        tipos = {"cargo"} if tipo == "cargo" else {"categoria", "canal"}
         for origem, alvo in p.mapa.items():
             if alvo in atual.itens and origem in p.origem.itens and atual.itens[alvo].tipo in tipos:
                 p.base[origem]["_posicao"] = p.origem.itens[origem].posicao
                 p.outra_base[alvo]["_posicao"] = depois.get(alvo, atual.itens[alvo].posicao)
-        await self._registrar(m, m.chave, antes, depois)
+        return tipo, antes, depois
 
-    async def _excluir(self, m):
-        p = self.plano
-        # Verificação imediatamente antes da ação irreversível, inclusive em lotes longos.
-        alvo = await validar_exclusao(self.bot, p.origem, p.destino, m)
-        await _enviar(self.http, self.destino, m, {}, self.razao)
-        p.vinculo.separar(p.origem.id, m.chave, m.alvo)
-        p.mapa.pop(m.chave)
-        p.destino.itens.pop(m.alvo)
-        await self._registrar(m, m.alvo, fotografia(alvo), None)
+    async def _requisitar(self, pedido):
+        p, m = self.plano, pedido.m
+        if self.parar.is_set():
+            return None
+        if m.acao == "ordenar":
+            return await self._ordenar(pedido)
+        if m.acao == "excluir":
+            alvo = await validar_exclusao(self.bot, p.origem, p.destino, m)
+            if self.parar.is_set():
+                return None
+            pedido.enviado = True
+            await _enviar(self.http, self.destino, m, {}, self.razao)
+            return alvo
+        # Fixar o mapa antes de baixar arquivos. Os pares de outras filas podem mudar.
+        mapa = dict(p.mapa)
+        dados = await _preparar(self.bot.http, p, m, mapa)
+        if m.acao == "criar" and any(mapa.get(k) not in p.destino.itens for k in p.requisitos(m)):
+            pedido.adiar = True
+            dados.pop("topic", None)
+        if self.parar.is_set():
+            return None
+        pedido.enviado = True
+        return await _enviar(self.http, self.destino, m, dados, self.razao)
 
-    async def _gravar(self, m):
-        p = self.plano
-        dados = await _preparar(self.http, p, m, p.mapa)
+    def _confirmar(self, pedido, resultado):
+        p, m = self.plano, pedido.m
+        if m.acao == "ordenar":
+            return self._confirmar_ordem(m.chave, resultado)
+        if m.acao == "excluir":
+            p.vinculo.separar(p.origem.id, m.chave, m.alvo)
+            p.mapa.pop(m.chave)
+            p.destino.itens.pop(m.alvo)
+            return m.alvo, fotografia(resultado), None
         criar = m.acao == "criar"
-        falta_id = any(p.mapa.get(chave) not in p.destino.itens for chave in p.requisitos(m))
-        if falta_id and not criar:
-            raise Aviso("Falta criar o item mencionado no assunto.")
-        if falta_id:
-            # Canais podem mencionar a si mesmos ou outros canais criados neste lote.
-            # A descrição só é publicada quando todos os IDs do destino existem.
-            dados.pop("topic")
         antes = None if criar else fotografia(p.destino.itens[m.alvo])
-        if criar:
-            # Persistir a intenção antes do POST. Uma queda pode ocorrer após a criação remota.
-            p.vinculo.pendentes[m.chave] = self.resultado.lote
-            await asyncio.to_thread(self.banco.salvar, p.vinculo)
-        try:
-            retorno = await _enviar(self.http, self.destino, m, dados, self.razao)
-        except discord.HTTPException as erro:
-            if criar and 400 <= erro.status < 500:
-                p.vinculo.pendentes.pop(m.chave, None)
-                await asyncio.to_thread(self.banco.salvar, p.vinculo)
-            raise
-        alvo = str(retorno["sound_id" if m.item.tipo == "som" else "id"]) if criar else m.alvo
-        _confirmar_campos(p, m, alvo, retorno)
-        if falta_id:
+        alvo = str(resultado["sound_id" if m.item.tipo == "som" else "id"]) if criar else m.alvo
+        _confirmar_campos(p, m, alvo, resultado)
+        if pedido.adiar:
             p.destino.itens[alvo].dados["topic"] = None
             p.outra_base[alvo]["topic"] = None
-        await self._registrar(m, alvo, antes, fotografia(p.destino.itens[alvo]))
-        return falta_id
+            assunto = Mudanca("editar", m.chave, alvo, m.item, ("topic",))
+            self.pendentes[pedido.indice] = assunto
+            self.lote.adiar_assunto(pedido.indice, p, assunto)
+        return alvo, antes, fotografia(p.destino.itens[alvo])
 
-    async def aplicar(self, selecao, progresso):
-        p = self.plano
-        lista = [p.mudancas[n] for n in sorted(selecao)]
-        if not lista or not all(m.aplicavel for m in lista) or p.dependencias(selecao):
-            raise Aviso("Confira os itens selecionados e suas dependências.")
-        a, b = await ler_par(self.bot, p.origem.id, p.destino.id, self.autor, p.vinculo)
-        if a != p.origem or b != p.destino:
-            raise Aviso(DESATUALIZADO)
+    def _falhar(self, indice, motivo_falha):
+        etapa = self.lote.itens[indice]
+        etapa.estado, etapa.erro = "falha", motivo_falha
+        self.pendentes.pop(indice)
 
-        proxima_edicao = time.monotonic()
-        renovar_acesso = proxima_edicao + 30
-        fila = sorted(lista, key=_prioridade)
-        criacoes = [m for m in fila if m.acao == "criar"]
-        assuntos = []
-        adiados = {}
-        exclusoes_iniciadas = False
-        for m in chain(criacoes, assuntos, fila[len(criacoes) :]):
-            agora = time.monotonic()
-            if agora >= proxima_edicao:
-                concluidos = len(self.resultado.feitos) + len(self.resultado.falhas)
-                await progresso(concluidos, len(lista), m)
-                proxima_edicao = agora + 3
-            primeira_exclusao = m.acao == "excluir" and not exclusoes_iniciadas
-            if primeira_exclusao and self.resultado.falhas:
-                self.resultado.falhas.extend(
-                    (exclusao, "Revise as falhas antes de excluir.")
-                    for exclusao in fila
-                    if exclusao.acao == "excluir"
+    async def _receber(self, tarefa):
+        pedido = self.ativos.pop(tarefa)
+        i, m = pedido.indice, pedido.m
+        grupo = fila(m)
+        registro = None
+        try:
+            retorno = tarefa.result()
+        except (Aviso, *FALHAS_REDE) as erro:
+            ate = prazo(erro)
+            rejeitado = isinstance(erro, discord.HTTPException) and 400 <= erro.status < 500
+            if m.acao == "criar" and (not pedido.enviado or rejeitado or ate):
+                self.plano.vinculo.pendentes.pop(m.chave, None)
+            if ate:
+                self.lote.esperas[grupo] = ate
+                if ate - time.time() >= 29:
+                    self.reler.add(grupo)
+                logger.warning(
+                    "Push %s | fila=%s item=%s limite retomada=%.3f espera=%.2fs",
+                    self.lote.lote,
+                    grupo,
+                    m.chave,
+                    ate,
+                    ate - time.time(),
                 )
-                break
-            if primeira_exclusao or agora >= renovar_acesso:
-                await asyncio.gather(autorizar(self.bot, a.id, self.autor), autorizar(self.bot, b.id, self.autor))
-                renovar_acesso = agora + 30
-            try:
-                if m.acao == "ordenar":
-                    await self._ordenar(m)
-                elif m.acao == "excluir":
-                    exclusoes_iniciadas = True
-                    await self._excluir(m)
-                elif await self._gravar(m):
-                    adiados[m.chave] = m
-                    assuntos.append(Mudanca("editar", m.chave, p.mapa[m.chave], m.item, ("topic",)))
-                    continue
-            except VinculoAlterado:
-                raise
-            except (Aviso, *FALHAS_REDE) as erro:
-                self.resultado.falhas.append((m, motivo(erro)))
-                logger.info("Push %s | item=%s falha=%s", self.resultado.lote, m.chave, type(erro).__name__)
             else:
-                self.resultado.feitos.append(adiados.pop(m.chave, m))
-        return self.resultado
+                self._falhar(i, motivo(erro))
+                logger.warning(
+                    "Push %s | fila=%s item=%s falha=%s status=%s codigo=%s",
+                    self.lote.lote,
+                    grupo,
+                    m.chave,
+                    type(erro).__name__,
+                    getattr(erro, "status", None),
+                    getattr(erro, "code", None),
+                )
+        else:
+            if self.parar.is_set() and not pedido.enviado:
+                if m.acao == "criar":
+                    self.plano.vinculo.pendentes.pop(m.chave, None)
+            else:
+                chave, antes, depois = self._confirmar(pedido, retorno)
+                registro = (self.lote.lote, self.autor, self.destino, m.acao, chave, antes, depois)
+                if not pedido.adiar:
+                    self.lote.itens[i].estado = "feito"
+                    self.pendentes.pop(i)
+        await self._salvar(registro)
+
+    def _disponiveis(self):
+        p = self.plano
+        ocupadas = {fila(pedido.m) for pedido in self.ativos.values()} | set(self.lote.esperas)
+        escolhidas = []
+        # Um assunto que espera por um emoji não impede organizar os canais.
+        antes_da_ordem = {
+            fila(m) for m in self.pendentes.values() if m.acao == "criar" or "parent_id" in m.campos
+        }
+        for i, m in sorted(self.pendentes.items(), key=lambda x: _prioridade(x[1])):
+            grupo = fila(m)
+            if m.acao == "excluir":
+                # Última fase, em ordem inversa das dependências. Nunca ultrapassar
+                # uma exclusão limitada ou enviar várias remoções simultâneas.
+                if (
+                    grupo not in ocupadas
+                    and not self.ativos
+                    and all(x.acao == "excluir" for x in self.pendentes.values())
+                ):
+                    escolhidas.append(Pedido(i, m))
+                break
+            if grupo in ocupadas or m.acao == "ordenar" and grupo in antes_da_ordem:
+                continue
+            ids = referencias(m.dados) if m.acao == "criar" else p.requisitos(m)
+            if any(p.mapa.get(k) not in p.destino.itens for k in ids):
+                continue
+            ocupadas.add(grupo)
+            escolhidas.append(Pedido(i, m))
+        return escolhidas
+
+    async def _iniciar(self, prontos):
+        if prontos[0].m.acao == "excluir" and self.lote.falhas:
+            for i in list(self.pendentes):
+                self._falhar(i, "Exclusão suspensa. Revise as falhas primeiro.")
+            await self._salvar()
+            return
+        excluir = prontos[0].m.acao == "excluir"
+        if excluir or time.monotonic() >= self.renovar:
+            await asyncio.gather(
+                autorizar(self.bot, self.plano.origem.id, self.autor),
+                autorizar(self.bot, self.plano.destino.id, self.autor),
+            )
+            self.renovar = time.monotonic() + 30
+        if self.parar.is_set():
+            return
+        criacoes = [pedido.m.chave for pedido in prontos if pedido.m.acao == "criar"]
+        if criacoes:
+            # Uma queda após o POST e antes da confirmação exige revisão manual.
+            self.plano.vinculo.pendentes.update(dict.fromkeys(criacoes, self.lote.lote))
+            await self._salvar()
+        for pedido in prontos:
+            tarefa = asyncio.create_task(self._requisitar(pedido))
+            self.ativos[tarefa] = pedido
+
+    async def _aguardar(self, parada):
+        limites = self.lote.esperas.values()
+        tempo = max(0, min(limites) - time.time()) if limites else None
+        prontas, _ = await asyncio.wait(
+            [*self.ativos, parada], timeout=tempo, return_when=asyncio.FIRST_COMPLETED
+        )
+        for tarefa in prontas:
+            if tarefa != parada:
+                await self._receber(tarefa)
+
+    async def _filas(self, progresso, parada):
+        while self.pendentes and not self.parar.is_set():
+            liberadas = {k for k, ate in self.lote.esperas.items() if ate <= time.time()}
+            if self.reler & liberadas:
+                # A nova leitura precisa refletir todas as respostas em andamento.
+                if self.ativos:
+                    prontas, _ = await asyncio.wait(
+                        [*self.ativos, parada], return_when=asyncio.FIRST_COMPLETED
+                    )
+                    for tarefa in prontas - {parada}:
+                        await self._receber(tarefa)
+                    continue
+                await self._revalidar()
+                self.reler.difference_update(liberadas)
+            for grupo in liberadas:
+                self.lote.esperas.pop(grupo)
+                logger.info("Push %s | fila=%s retomando", self.lote.lote, grupo)
+            if not self.pendentes or self.parar.is_set():
+                break
+            prontos = self._disponiveis()
+            if prontos:
+                await self._iniciar(prontos)
+            await progresso(self)
+            if not self.pendentes or self.parar.is_set():
+                break
+            if not self.ativos and not self.lote.esperas:
+                # Uma criação falhou. Marcar só o que depende dela e reavaliar a ordem.
+                bloqueados = [i for i, m in self.pendentes.items() if m.acao not in ("ordenar", "excluir")]
+                if not bloqueados:
+                    raise Aviso("Não foi possível concluir a fila. Revise o push.")
+                for i in bloqueados:
+                    self._falhar(i, "Um item necessário não pôde ser criado.")
+                await self._salvar()
+                continue
+            await self._aguardar(parada)
+
+    async def aplicar(self, progresso, selecao=None):
+        p = self.plano
+        if selecao is None:
+            self.pendentes = self.lote.revalidar(p)
+        else:
+            a, b = await ler_par(self.bot, p.origem.id, p.destino.id, self.autor, p.vinculo)
+            if a != p.origem or b != p.destino:
+                raise Aviso(DESATUALIZADO)
+            self.pendentes = {i: p.mudancas[n] for i, n in enumerate(sorted(selecao))}
+            grupos = {fila(m) for m in self.pendentes.values()}
+            limites = await asyncio.to_thread(self.banco.limites, p.destino.id)
+            self.lote.esperas = {k: ate for k, ate in limites.items() if k in grupos}
+            self.reler.update(self.lote.esperas)
+        self.renovar = time.monotonic() + 30
+        await self._salvar()
+        self.iniciado = True
+        logger.info(
+            "Push %s | %s total=%d concluidos=%d",
+            self.lote.lote,
+            "retomado" if selecao is None else "iniciado",
+            len(self.lote.itens),
+            len(self.lote.feitos),
+        )
+        parada = asyncio.create_task(self.parar.wait())
+        try:
+            await self._filas(progresso, parada)
+        finally:
+            parada.cancel()
+            await asyncio.gather(parada, return_exceptions=True)
+            # As escritas já iniciadas podem ter sido aceitas. Nunca cancelar a
+            # conexão para depois repetir o POST às cegas.
+            if self.ativos:
+                await asyncio.gather(*self.ativos, return_exceptions=True)
+                for tarefa in list(self.ativos):
+                    await self._receber(tarefa)
+        return self.lote

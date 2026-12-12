@@ -8,8 +8,8 @@ import discord
 from .estado import Aviso, Item, Servidor, Vinculo
 
 CANAIS = {0: "Texto", 2: "Voz", 4: "Categoria", 5: "Anúncios", 13: "Palco", 15: "Fórum", 16: "Mídia"}
-ADMIN = "Você precisa de **Administrador** nos dois servidores."
-ACESSO = "Confira se você e o bot estão nos dois servidores e se você administra ambos."
+ADMIN = "Você precisa da permissão **Administrador** nos dois servidores."
+ACESSO = "Confira se o bot está nos dois servidores e se você administra ambos."
 
 
 async def resolver(bot, argumento: str) -> str:
@@ -79,7 +79,9 @@ def _cargo(bruto, servidor):
             icon=bruto.get("icon"),
             unicode_emoji=bruto.get("unicode_emoji"),
         )
-    return Item("cargo", dados, posicao=bruto["position"], gerido="Integração" if bruto.get("managed") else "")
+    return Item(
+        "cargo", dados, posicao=bruto["position"], gerido="Integração" if bruto.get("managed") else ""
+    )
 
 
 def _canal(bruto, itens):
@@ -89,7 +91,12 @@ def _canal(bruto, itens):
     locais, regras = [], []
     for entrada in bruto.get("permission_overwrites", []):
         chave = str(entrada["id"])
-        regra = {"id": chave, "type": entrada["type"], "allow": str(entrada["allow"]), "deny": str(entrada["deny"])}
+        regra = {
+            "id": chave,
+            "type": entrada["type"],
+            "allow": str(entrada["allow"]),
+            "deny": str(entrada["deny"]),
+        }
         if entrada["type"] == 1 or (chave in itens and itens[chave].gerido):
             locais.append(regra)
         else:
@@ -97,7 +104,8 @@ def _canal(bruto, itens):
     dados = {"name": bruto["name"], "permission_overwrites": sorted(regras, key=lambda r: r["id"])}
     if tipo != 4:
         dados.update(
-            parent_id=str(bruto["parent_id"]) if bruto.get("parent_id") else None, nsfw=bruto.get("nsfw", False)
+            parent_id=str(bruto["parent_id"]) if bruto.get("parent_id") else None,
+            nsfw=bruto.get("nsfw", False),
         )
     if tipo in (0, 5, 15, 16):
         dados.update(topic=bruto.get("topic") or None)
@@ -130,7 +138,10 @@ def _canal(bruto, itens):
 def _emoji(bruto):
     dados = {"name": bruto["name"], "roles": sorted(map(str, bruto.get("roles", [])))}
     return Item(
-        "emoji", dados, animado=bruto.get("animated", False), gerido="Integração" if bruto.get("managed") else ""
+        "emoji",
+        dados,
+        animado=bruto.get("animated", False),
+        gerido="Integração" if bruto.get("managed") else "",
     )
 
 
@@ -173,7 +184,9 @@ def montar(guild, canais, emojis, sons, membro_bot):
     for bruto in sons:
         itens[str(bruto["sound_id"])] = _som(bruto)
     permissoes, hierarquia = _poderes(guild, membro_bot)
-    return Servidor(servidor, itens, set(guild.get("features", [])), _protegidos(guild), permissoes, hierarquia)
+    return Servidor(
+        servidor, itens, set(guild.get("features", [])), _protegidos(guild), permissoes, hierarquia
+    )
 
 
 async def ler(bot, guild):
@@ -237,7 +250,9 @@ async def validar_exclusao(bot, origem, destino, m):
             canais = await http.get_all_guild_channels(gid)
             if any(str(c.get("parent_id")) == m.alvo for c in canais):
                 raise Aviso("Mova ou remova primeiro os canais da categoria.")
-        bruto, guild = await asyncio.gather(http.get_channel(int(m.alvo)), http.get_guild(gid, with_counts=False))
+        bruto, guild = await asyncio.gather(
+            http.get_channel(int(m.alvo)), http.get_guild(gid, with_counts=False)
+        )
         if m.alvo in _protegidos(guild):
             raise Aviso("Canal reservado nas configurações do servidor.")
         if str(bruto.get("guild_id", gid)) != destino.id:
@@ -260,9 +275,9 @@ async def validar_exclusao(bot, origem, destino, m):
         or m.alvo in destino.protegidos
         or alvo.gerido
     ):
-        raise Aviso("Acesso ou item mudou. Revise a exclusão.")
+        raise Aviso("O item ou o acesso mudou. Revise a exclusão.")
     if alvo.tipo == "cargo" and (alvo.posicao, -int(m.alvo)) >= destino.hierarquia:
-        raise Aviso("O cargo está acima do bot.")
+        raise Aviso("O cargo está fora do alcance do bot.")
     return alvo
 
 

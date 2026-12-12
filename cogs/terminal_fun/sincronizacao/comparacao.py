@@ -64,7 +64,9 @@ def traduzir(dados: dict, mapa: dict[str, str]) -> dict:
         if dados.get(campo):
             resultado[campo] = mapa.get(dados[campo], dados[campo])
     if "permission_overwrites" in dados:
-        regras = [dict(regra, id=mapa.get(regra["id"], regra["id"])) for regra in dados["permission_overwrites"]]
+        regras = [
+            dict(regra, id=mapa.get(regra["id"], regra["id"])) for regra in dados["permission_overwrites"]
+        ]
         resultado["permission_overwrites"] = sorted(regras, key=lambda regra: regra["id"])
     if "roles" in dados:
         resultado["roles"] = sorted(mapa.get(chave, chave) for chave in dados["roles"])
@@ -124,33 +126,33 @@ def _impedimento(m: Mudanca, destino: Servidor) -> str:
         return "Este item pertence a uma integração."
     if item.tipo == "cargo":
         if not permissoes.manage_roles:
-            return "Falta Gerenciar cargos."
+            return "O bot precisa da permissão Gerenciar cargos."
         if m.alvo and m.alvo != destino.id:
             atual = destino.itens[m.alvo]
             if (atual.posicao, -int(m.alvo)) >= destino.hierarquia:
-                return "O cargo precisa ficar abaixo do cargo do bot."
+                return "Coloque este cargo abaixo do cargo do bot."
         if not permissoes.administrator and int(m.dados.get("permissions", 0)) & ~destino.permissoes:
             return "O cargo concede permissões que o bot não tem."
         if (m.dados.get("icon") or m.dados.get("unicode_emoji")) and "ROLE_ICONS" not in destino.recursos:
-            return "O destino precisa ter ícones de cargo."
+            return "O servidor de destino não aceita ícones nos cargos."
     if item.tipo in ("categoria", "canal"):
         if not permissoes.manage_channels:
-            return "Falta Gerenciar canais."
+            return "O bot precisa da permissão Gerenciar canais."
         if (
             "permission_overwrites" in m.campos
             and not permissoes.manage_roles
             and (m.acao != "criar" or m.dados["permission_overwrites"])
         ):
-            return "Falta Gerenciar cargos para copiar os acessos."
+            return "Para copiar os acessos, o bot precisa de Gerenciar cargos."
         if m.acao == "criar" and any(int(regra["deny"]) for regra in item.locais):
             return "Há restrições individuais ou de integrações. Revise os acessos na origem."
     if item.tipo in ("som", "emoji"):
         if m.acao == "criar" and not permissoes.create_expressions:
-            return "Falta Criar expressões."
+            return "O bot precisa da permissão Criar expressões."
         if m.acao != "criar" and not permissoes.manage_expressions:
-            return "Falta Gerenciar expressões."
+            return "O bot precisa da permissão Gerenciar expressões."
     if item.tipo == "servidor" and not permissoes.manage_guild:
-        return "Falta Gerenciar servidor."
+        return "O bot precisa da permissão Gerenciar servidor."
     return ""
 
 
@@ -199,7 +201,7 @@ class Plano:
         if m.aplicavel and any(
             k not in self.origem.itens or self.origem.itens[k].gerido for k in referencias(m.dados)
         ):
-            m.bloqueio = "Há uma dependência ausente ou de uma integração."
+            m.bloqueio = "Um item necessário está ausente ou pertence a uma integração."
         self.mudancas.append(m)
 
     def _comparar(self):
@@ -211,7 +213,9 @@ class Plano:
             if outro is None:
                 self._novo(chave, item, alvo)
             elif assinatura(outro) != assinatura(item) or outro.gerido:
-                self._adicionar(Mudanca("editar", chave, alvo, item, bloqueio="Tipo ou integração mudou."))
+                self._adicionar(
+                    Mudanca("editar", chave, alvo, item, bloqueio="O tipo do item ou a integração mudou.")
+                )
             else:
                 self._edicoes(chave, item, alvo, outro)
 
@@ -221,7 +225,7 @@ class Plano:
             item = self.destino.itens[alvo]
             m = Mudanca("excluir", chave, alvo, item)
             if chave not in self.origem.ausencias:
-                m.bloqueio = "Acesso à origem indisponível. Exclusão bloqueada."
+                m.bloqueio = "Sem acesso à origem, o bot não pode confirmar a exclusão."
             elif any(self.outra_base[alvo].get(k) != v for k, v in item.dados.items()):
                 m.aviso = "O destino também foi editado."
             self._adicionar(m)
@@ -233,20 +237,22 @@ class Plano:
         self._ordem("cargo")
         self._ordem("canal")
         self.mudancas.sort(
-            key=lambda m: ("criar", "editar", "ordenar", "excluir", "revisar", "pendente", "local").index(m.grupo)
+            key=lambda m: ("criar", "editar", "ordenar", "excluir", "revisar", "pendente", "local").index(
+                m.grupo
+            )
         )
 
     def _novo(self, chave, item, alvo):
         m = Mudanca("criar", chave, alvo, item, tuple(item.dados))
-        if alvo:
+        if chave in self.vinculo.pendentes:
+            m.aviso = "O Discord não confirmou a criação. Confira o destino antes de tentar de novo."
+        elif alvo:
             if alvo not in self.destino.ausencias:
                 m.bloqueio = "Sem acesso ao item no destino."
             else:
-                m.aviso = "Apagado no destino. Recriar com um novo ID?"
-        elif chave in self.vinculo.pendentes:
-            m.aviso = "Criação anterior sem resposta. Confira se já existe um par."
+                m.aviso = "Este item foi apagado no destino. Uma nova cópia terá outro ID."
         elif (assinatura(item), item.nome.casefold()) in self.nomes_livres:
-            m.aviso = "Nome repetido. Escolha um par ou crie outro item."
+            m.aviso = "Já existe um item com esse nome. Vincule os dois ou crie uma cópia."
         self._adicionar(m)
 
     def _edicoes(self, chave, item, alvo, outro):
@@ -266,17 +272,26 @@ class Plano:
                 if recurso != "ICON" and recurso not in self.destino.recursos:
                     self._adicionar(
                         Mudanca(
-                            "editar", chave, alvo, item, (campo,), bloqueio="O destino não suporta essa imagem."
+                            "editar",
+                            chave,
+                            alvo,
+                            item,
+                            (campo,),
+                            bloqueio="O destino não suporta essa imagem.",
                         )
                     )
                     continue
             aviso = ""
             if mudou_b:
-                aviso = "Conflito nos dois servidores." if mudou_a else "Editado só no destino."
+                aviso = (
+                    "Os dois servidores mudaram. Confira qual versão manter."
+                    if mudou_a
+                    else "A versão do destino foi alterada. Confira antes de substituir."
+                )
             elif campo in ("permissions", "permission_overwrites", "roles"):
-                aviso = "Mudança de acesso."
+                aviso = "Confira quem ganha ou perde acesso."
             elif item.tipo == "servidor":
-                aviso = "Identidade do servidor."
+                aviso = "Confira como o servidor vai aparecer para os membros."
             grupos[aviso].append(campo)
 
         # O Discord recebe cada representação de emoji como um par de campos.

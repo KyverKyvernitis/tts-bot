@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import math
 from collections import Counter
 from textwrap import wrap
 
@@ -9,6 +10,7 @@ from discord import ui
 from .. import _progress_bar
 from .comparacao import grupo_ordem, ordenados
 from .inventario import CANAIS, url_midia
+from .lote import FILAS, fila
 
 AZUL = 0x737CF7
 VERDE = 0x33B580
@@ -21,8 +23,8 @@ GRUPOS = {
     "editar": ("Edições", "✏️"),
     "ordenar": ("Posições", "↕️"),
     "excluir": ("Exclusões", "🗑️"),
-    "revisar": ("Para revisar", "⚠️"),
-    "pendente": ("Bloqueios", "🔒"),
+    "revisar": ("Revisar", "⚠️"),
+    "pendente": ("Indisponíveis", "🔒"),
     "local": ("Só no destino", "📌"),
 }
 ACOES = {
@@ -52,8 +54,8 @@ CAMPOS = {
     "user_limit": "Limite de pessoas",
     "rtc_region": "Região",
     "video_quality_mode": "Qualidade do vídeo",
-    "default_thread_rate_limit_per_user": "Intervalo dos posts",
-    "default_sort_order": "Ordem dos posts",
+    "default_thread_rate_limit_per_user": "Intervalo entre publicações",
+    "default_sort_order": "Ordem das publicações",
     "default_forum_layout": "Layout do fórum",
     "roles": "Cargos permitidos",
     "volume": "Volume",
@@ -161,7 +163,7 @@ def cabecalho(plano, titulo):
 def resumo(plano):
     contagem = Counter(m.grupo for m in plano.mudancas)
     if not contagem:
-        return "Tudo em dia."
+        return "Os itens vinculados já estão em dia."
     linhas = []
     for grupo, (texto, icone) in GRUPOS.items():
         if contagem[grupo]:
@@ -280,7 +282,9 @@ def detalhes(plano, m, pagina):
         linhas.append("**" + (m.bloqueio or m.aviso) + "**")
     if m.acao == "excluir":
         linhas.append(
-            "O histórico do canal será perdido." if m.item.tipo == "canal" else "A exclusão é permanente."
+            "As mensagens deste canal também serão apagadas."
+            if m.item.tipo == "canal"
+            else "A exclusão é permanente."
         )
     if m.acao == "editar":
         antes = plano.destino.itens[m.alvo].dados
@@ -321,34 +325,110 @@ def detalhes(plano, m, pagina):
     return itens, len(paginas)
 
 
-def progresso(destino, indice, total, m):
-    percentual = round(100 * indice / total)
-    return cartao(
-        f"Aplicando em {codigo(destino.nome, 40)}",
-        f"{_progress_bar(percentual, blocks=12)} **{indice}/{total}**\n"
-        f"-# {ACOES[m.acao]} · {codigo(m.item.nome, 52)}",
-    )
+def _barra(lote):
+    total = len(lote.itens)
+    finalizados = sum(t.estado != "pendente" for t in lote.itens)
+    percentual = int(100 * finalizados / total)
+    return f"`{_progress_bar(percentual, blocks=10)}`  **{finalizados}/{total}**  ·  {percentual}%"
 
 
-def resultado(lote, destino, restantes):
-    cor, titulo = (AMBAR, "Push parcial") if lote.falhas else (VERDE, "Push concluído")
+def progresso(app, privado=False):
+    """O cartão público nunca contém nomes de itens ou dados do outro servidor."""
+    lote = app.lote
+    trabalhando = {fila(p.m): p.m for p in app.ativos.values()}
+    aguardando = bool(lote.esperas) and not trabalhando
+    titulo = "Aguardando o Discord" if aguardando else "Sincronizando servidores"
+    cor = AMBAR if aguardando else AZUL
+    if lote.cancelado:
+        titulo, cor = "Encerrando o push", AMBAR
+    itens = [ui.TextDisplay(f"## {titulo}\n{_barra(lote)}")]
+    if privado:
+        itens.append(servidor(app.plano.destino, "Destino"))
+    linhas = []
+    for grupo, nome_fila in FILAS.items():
+        grupo_itens = [item for item in lote.itens if item.fila == grupo]
+        if not grupo_itens:
+            continue
+        total = len(grupo_itens)
+        feitos = sum(item.estado == "feito" for item in grupo_itens)
+        falhas = sum(item.estado == "falha" for item in grupo_itens)
+        status = f"**{nome_fila}**  ·  {feitos}/{total}"
+        if falhas:
+            status += f"  ·  {falhas} com falha"
+        if grupo in lote.esperas and not lote.cancelado:
+            quando = math.ceil(lote.esperas[grupo])
+            status += f"\n-# ⏳ Nova tentativa <t:{quando}:R>  ·  <t:{quando}:T>"
+            if privado:
+                pendente = next((t for t in grupo_itens if t.estado == "pendente"), None)
+                if pendente:
+                    status += f"\n-# Na fila · {codigo(pendente.nome, 48)}"
+        elif grupo in trabalhando:
+            m = trabalhando[grupo]
+            if privado:
+                status += f"\n-# {ACOES[m.acao]} · {codigo(nome(m.item), 48)}"
+            else:
+                status += "  ·  em andamento"
+        elif total == feitos:
+            status = "✓  " + status
+        elif feitos + falhas < total and not lote.cancelado:
+            status += "  ·  na fila"
+        linhas.append(status)
+    itens.extend((ui.Separator(), ui.TextDisplay("\n".join(linhas))))
+    rodape = "Se cancelar, o que já foi aplicado fica como está."
+    if lote.cancelado:
+        rodape = "Concluindo apenas os pedidos já enviados."
+    elif aguardando:
+        rodape = "A sincronização continua automaticamente assim que o Discord liberar."
+    elif lote.esperas:
+        rodape = "As outras filas continuam enquanto o Discord limita os pedidos."
+    itens.append(ui.TextDisplay(f"-# {rodape}"))
+    return ui.Container(*itens, accent_color=cor)
+
+
+def resultado(lote, destino=None):
+    privado = destino is not None
+    if lote.cancelado:
+        cor, titulo = NEUTRO, "Push cancelado"
+    elif lote.suspenso:
+        cor, titulo = AMBAR, "Progresso salvo"
+    elif lote.aviso:
+        cor, titulo = AMBAR, "Revise o push"
+    elif lote.falhas:
+        cor, titulo = AMBAR, "Push com pendências"
+    else:
+        cor, titulo = VERDE, "Push concluído"
     contagem = Counter(m.acao for m in lote.feitos)
-    texto = "  ·  ".join(f"{ACOES[k]} **{v}**" for k, v in contagem.items())
-    linhas = [f"## {titulo}", texto or "Nenhuma mudança aplicada."]
-    if restantes:
-        linhas.append(f"-# Fora do lote · {restantes}")
-    if lote.falhas:
-        linhas.extend(["", f"**Pendências · {len(lote.falhas)}**"])
-        for m, erro in lote.falhas[:6]:
-            linhas.append(f"{codigo(m.item.nome, 40)} · {erro}")
-        if len(lote.falhas) > 6:
-            linhas.append(f"-# Mais {len(lote.falhas) - 6} itens.")
-        linhas.append("Confira os pendentes com `_cmd push`.")
-    linhas.append(f"-# Lote {lote.lote}")
-    vista = ui.LayoutView(timeout=None)
-    vista.add_item(
-        ui.Container(
-            servidor(destino, "Destino"), ui.Separator(), ui.TextDisplay("\n".join(linhas)), accent_color=cor
+    resumo_acoes = "  ·  ".join(f"{GRUPOS[k][1]} {GRUPOS[k][0]} **{n}**" for k, n in contagem.items())
+    linhas = [f"## {titulo}", resumo_acoes or "Nenhuma alteração concluída."]
+    assuntos = sum(t.falta_assunto and t.estado != "feito" for t in lote.itens)
+    if assuntos:
+        linhas.append(f"Canais criados com assunto pendente · **{assuntos}**")
+    faltam = len(lote.itens) - len(lote.feitos) - len(lote.falhas)
+    if lote.cancelado:
+        if faltam:
+            linhas.append(f"Ficaram na fila · **{faltam}**")
+        linhas.append("As mudanças já aplicadas foram mantidas.")
+    elif lote.suspenso:
+        linhas.append("O bot vai conferir os dois servidores ao voltar.")
+    elif lote.aviso:
+        linhas.append(
+            lote.aviso if privado else "As mudanças já aplicadas foram mantidas. Confira `_cmd push`."
         )
-    )
+    if lote.falhas:
+        linhas.append(f"**Pendências · {len(lote.falhas)}**")
+        if privado:
+            for etapa, erro in lote.falhas[:6]:
+                linhas.append(f"{codigo(etapa.nome, 40)} · {curto(erro, 150)}")
+            if len(lote.falhas) > 6:
+                linhas.append(f"-# E mais {len(lote.falhas) - 6} na prévia.")
+        if not lote.aviso:
+            linhas.append("Use `_cmd push` para conferir o que faltou.")
+    if privado and lote.restantes:
+        linhas.append(f"-# Fora da seleção · {lote.restantes}")
+    linhas.append(f"-# Início <t:{int(lote.inicio)}:t>  ·  Push {lote.lote}")
+    itens = [ui.TextDisplay("\n".join(linhas))]
+    if privado:
+        itens = [servidor(destino, "Destino"), ui.Separator(), *itens]
+    vista = ui.LayoutView(timeout=None)
+    vista.add_item(ui.Container(*itens, accent_color=cor))
     return vista
