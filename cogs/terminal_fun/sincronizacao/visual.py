@@ -11,7 +11,7 @@ from discord import ui
 from .. import _progress_bar
 from . import emojis, foruns
 from .comparacao import grupo_ordem, ordenados
-from .hierarquia import pares_ordenaveis
+from .hierarquia import EMPATE_MANTIDO, EMPATE_RECUSADO, faixa_cargos, pares_ordenaveis
 from .inventario import CANAIS, url_midia
 from .lote import FILAS, fila
 
@@ -340,6 +340,13 @@ def _valor(campo, valor, lado):
     return str(valor)
 
 
+def resumo_hierarquia(destino):
+    faixa = faixa_cargos(destino)
+    if faixa.empatados:
+        return f"-# Abaixo do bot · {faixa.abaixo} cargos  ·  {faixa.empatados} com posição repetida"
+    return ""
+
+
 def mudancas_de_ordem(plano):
     if plano.ordem_cargos is None or not plano.mudancas[plano.ordem_cargos].aplicavel:
         return []
@@ -612,12 +619,22 @@ def resultado(lote, destino=None):
                 linhas.append(", ".join(nomes[:3]) + (f" e mais {quantidade - 3}" if quantidade > 3 else ""))
             if len(causas) > 6:
                 linhas.append(f"-# Outros motivos · {len(causas) - 6}. Confira a prévia.")
+        falhou_desempate = privado and any(
+            erro in (EMPATE_RECUSADO, EMPATE_MANTIDO) for _, erro in lote.falhas
+        )
+        if falhou_desempate:
+            linhas.append(
+                "No destino, tente mover um dos cargos empatados para a posição desejada e salve. "
+                "Depois, use `_cmd push` → **Só ordenar cargos**."
+            )
         if por_vaga:
             linhas.append("Libere vagas no destino e revise com `_cmd push`.")
-        elif not lote.aviso:
+        elif not lote.aviso and not falhou_desempate:
             linhas.append("Use `_cmd push` para conferir o que faltou.")
     if privado and lote.restantes:
-        linhas.append(f"-# Fora da seleção · {lote.restantes}")
+        so_ordem = len(lote.itens) == 1 and lote.itens[0].acao == "ordenar" and lote.itens[0].chave == "cargo"
+        rotulo = "Outras mudanças fora deste push" if so_ordem else "Fora da seleção"
+        linhas.append(f"-# {rotulo} · {lote.restantes}")
     linhas.append(f"-# Início <t:{int(lote.inicio)}:t>  ·  Push {lote.lote}")
     itens = [ui.TextDisplay("\n".join(linhas))]
     if privado:

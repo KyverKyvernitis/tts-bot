@@ -2139,15 +2139,225 @@ class SincronizacaoTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(lote.feitos)
         self.assertIn("Administrador", lote.falhas[0][1])
 
-    async def test_empate_ate_o_topo_nao_envia_posicao_ilegal(self):
-        self.b["roles"][1]["position"] = 1
-        for n in range(1, 5):
+    def _empatar_com_bot(self, total=4, topo=1):
+        self.a["roles"][1]["position"] = total + 2
+        self.b["roles"][1]["position"] = topo
+        for n in range(1, total + 1):
             self._cargo(self.a, 1000 + n, f"cor{n}", n)
-            self._cargo(self.b, int(B) + 1000 + n, f"cor{n}", 1)
+            self._cargo(self.b, int(B) + 1000 + n * 10, f"cor{n}", 1)
+
+    def _simular_desempate(self, interceptar=None):
+        """Usa o comparador do discord.py e simula a renumeração após o PATCH."""
+        original = self.http.request
+        envios = []
+        destino = SimpleNamespace(id=int(B))
+
+        async def enviar(route, **kwargs):
+            if route.method != "PATCH" or not route.url.endswith("/roles"):
+                return await original(route, **kwargs)
+            self.assertTrue(route.url.endswith(f"/guilds/{B}/roles"))
+            cargos = self.b["roles"]
+            por_id = {r["id"]: r for r in cargos}
+            # @everyone fica na base mesmo que outro cargo também tenha posição zero.
+            ordem = [B] + sorted(
+                (k for k in por_id if k != B),
+                key=lambda k: discord.Role(guild=destino, state=None, data=por_id[k]),
+            )
+            topo = ordem.index(cargos[1]["id"])
+            dados = kwargs["json"]
+            envios.append(copy.deepcopy(dados))
+            self.assertEqual(len(dados), len({d["id"] for d in dados}))
+            self.assertEqual(len(dados), len({d["position"] for d in dados}))
+            for d in dados:
+                self.assertIn(d["id"], ordem[1:topo])
+                self.assertFalse(por_id[d["id"]].get("managed"))
+                self.assertIn(d["position"], range(1, topo))
+            if interceptar and interceptar(dados, len(envios)):
+                return copy.deepcopy(cargos)
+            nova = ordem.copy()
+            if len(dados) == 1:
+                d = dados[0]
+                nova.remove(d["id"])
+                nova.insert(d["position"], d["id"])
+            else:
+                for d in dados:
+                    nova[d["position"]] = d["id"]
+                self.assertCountEqual(nova, ordem)
+            self.assertEqual(nova[topo:], ordem[topo:])
+            for i, chave in enumerate(nova):
+                por_id[chave]["position"] = i
+            return copy.deepcopy(cargos)
+
+        self.http.request = enviar
+        return envios
+
+    async def test_bot_no_topo_e_115_cargos_na_mesma_posicao(self):
+        self._empatar_com_bot(115)
+        envios = self._simular_desempate()
+        p = await self.plano(A, B)
+        painel = Painel(self.servico, AUTOR, p, "push")
+        painel._navegar("so_ordem", None)
+        painel.montar()
+        self.assertIn("115 com posição repetida", str(painel.to_components()))
+        self.assertLessEqual(painel.total_children_count, 40)
+        self.assertFalse(envios)
+        with self.assertLogs("cogs.terminal_fun.sincronizacao.aplicacao", level="INFO") as logs:
+            lote = await self.aplicar(p, painel.selecao)
+        self.assertIn("topo_bruto=1 abaixo=115 empatados=115", " ".join(logs.output))
+        self.assertFalse(lote.falhas or lote.aviso)
+        self.assertEqual(lote.ordem_cargos.certos, 115)
+        self.assertEqual(envios[0], [{"id": str(int(B) + 1010), "position": 1}])
+        self.assertEqual(len(envios), 2)
+        self.assertEqual([r["position"] for r in self.b["roles"][2:]], list(range(1, 116)))
+        self.assertFalse((await self.plano()).mudancas)
+        self.assertFalse((await self.plano(B)).mudancas)
+
+    async def test_empate_quando_a_primeira_vaga_ja_esta_certa(self):
+        self._empatar_com_bot(6, topo=2)
+        self.b["roles"][2]["id"] = str(int(B) + 2000)
+        envios = self._simular_desempate()
+        lote = await self.aplicar(await self.plano(A, B))
+        self.assertFalse(lote.falhas or lote.aviso)
+        self.assertEqual(envios[0], [{"id": str(int(B) + 1020), "position": 2}])
+        self.assertFalse((await self.plano()).mudancas)
+
+    async def test_cargos_na_posicao_zero_nao_incluem_everyone_nem_superior(self):
+        self._empatar_com_bot()
+        self._cargo(self.a, 1100, "Protegido", 5)
+        self._cargo(self.b, 1200, "Protegido", 0)
+        for cargo in self.b["roles"]:
+            cargo["position"] = 0
+        envios = self._simular_desempate()
+        p = await self.plano(A, B)
+        self.assertEqual(p.cargos_protegidos, ["1100"])
+        lote = await self.aplicar(p, {p.ordem_cargos})
+        self.assertFalse(lote.falhas or lote.aviso)
+        self.assertEqual(lote.ordem_cargos.certos, 4)
+        self.assertFalse(any(d["id"] in {B, str(int(B) + 1), "1200"} for ds in envios for d in ds))
+        self.assertEqual(self.b["roles"][0]["position"], 0)
+        self.assertEqual(self.b["roles"][-1]["position"], 6)
+
+    async def test_desempate_preserva_local_integracao_e_cargo_acima_por_id(self):
+        self._empatar_com_bot(2)
+        local = self._cargo(self.b, int(B) + 1016, "Local", 1)
+        integracao = self._cargo(self.b, int(B) + 1014, "Integração", 1, True)
+        self._cargo(self.a, 1100, "Protegido", 3)
+        protegido = self._cargo(self.b, 1200, "Protegido", 1)
+        envios = self._simular_desempate()
+        p = await self.plano(A, B)
+        self.assertEqual(p.cargos_protegidos, ["1100"])
+        lote = await self.aplicar(p, {p.ordem_cargos})
+        self.assertFalse(lote.falhas or lote.aviso)
+        self.assertEqual(len(envios), 1)
+        self.assertEqual({d["id"] for d in envios[0]}, {str(int(B) + 1010), str(int(B) + 1020)})
+        self.assertEqual(
+            [r["position"] for r in (local, integracao, self.b["roles"][1], protegido)], [2, 3, 5, 6]
+        )
+        self.assertIsNone((await self.plano()).ordem_cargos)
+
+    async def test_desempate_aceito_sem_efeito_tenta_troca_e_confere(self):
+        self._empatar_com_bot()
+        envios = self._simular_desempate(lambda dados, n: n == 1)
+        lote = await self.aplicar(await self.plano(A, B))
+        self.assertFalse(lote.falhas or lote.aviso)
+        self.assertEqual([len(d) for d in envios], [1, 2, 2])
+        self.assertFalse((await self.plano()).mudancas)
+
+    async def test_desempate_sem_efeito_nao_confirma_nem_repete(self):
+        self._empatar_com_bot()
+        envios = self._simular_desempate(lambda dados, n: True)
         p = await self.plano(A, B)
         lote = await self.aplicar(p)
-        self.assertFalse(lote.feitos or self.http.escritas)
-        self.assertIn("empatadas", lote.falhas[0][1])
+        self.assertEqual([len(d) for d in envios], [1, 2])
+        self.assertFalse(lote.feitos)
+        self.assertIn("manteve as posições", lote.falhas[0][1])
+        self.assertIn("Só ordenar cargos", str(visual.resultado(lote, p.destino).to_components()))
+        self.assertIsNotNone((await self.plano()).ordem_cargos)
+
+    async def test_desempate_so_renumera_antes_de_aplicar_a_ordem(self):
+        self._empatar_com_bot(6)
+
+        def renumerar(dados, n):
+            if n == 1:
+                for i, cargo in enumerate(reversed(self.b["roles"][1:]), 1):
+                    cargo["position"] = i
+                return True
+
+        envios = self._simular_desempate(renumerar)
+        lote = await self.aplicar(await self.plano(A, B))
+        self.assertFalse(lote.falhas or lote.aviso)
+        self.assertEqual([len(d) for d in envios], [1, 6])
+        self.assertFalse((await self.plano()).mudancas)
+
+    async def test_nao_confia_no_patch_se_o_get_mantem_os_empates(self):
+        self._empatar_com_bot(5)
+        original = self.http.request
+        pedidos = []
+
+        async def simular(route, **kwargs):
+            if route.method == "PATCH" and route.url.endswith("/roles"):
+                pedidos.append(kwargs["json"])
+                resposta = copy.deepcopy(self.b["roles"])
+                resposta[1]["position"] = 6
+                for i, cargo in enumerate(resposta[2:], 1):
+                    cargo["position"] = i
+                return resposta
+            return await original(route, **kwargs)
+
+        self.http.request = simular
+        lote = await self.aplicar(await self.plano(A, B))
+        self.assertEqual(len(pedidos), 2)
+        self.assertFalse(lote.feitos)
+        self.assertIn("manteve as posições", lote.falhas[0][1])
+        self.assertIsNotNone((await self.plano()).ordem_cargos)
+
+    async def test_50013_com_empate_real_nao_insiste_nem_manda_subir_o_bot(self):
+        self._empatar_com_bot()
+        envios = self._simular_desempate(lambda dados, n: self._negar_cargo(403))
+        p = await self.plano(A, B)
+        lote = await self.aplicar(p)
+        self.assertEqual(len(envios), 1)
+        self.assertFalse(lote.feitos)
+        self.assertIn("50013", lote.falhas[0][1])
+        self.assertNotIn("reposicione", lote.falhas[0][1].lower())
+        self.assertFalse(lote.ordem_cargos.isolados)
+
+    async def test_429_apos_desempate_retomada_com_cargo_local_renumerado(self):
+        self._empatar_com_bot(6)
+        local = self._cargo(self.b, int(B) + 1035, "Local", 1)
+
+        def limitar(dados, n):
+            if n == 2:
+                raise discord.RateLimited(60)
+
+        envios = self._simular_desempate(limitar)
+        p = await self.plano(A, B)
+        lote = await self.suspender_apos_limite(p, selecao={p.ordem_cargos})
+        self.assertEqual(local["position"], 4)
+        self.assertEqual(lote.ordem_cargos.passos, 1)
+        self.reiniciar()
+        await asyncio.wait_for(self.servico.recuperacao, 3)
+        self.assertEqual(envios[1], envios[2])
+        self.assertEqual(envios.count(envios[0]), 1)
+        self.assertEqual(local["position"], 4)
+        self.assertIsNone((await self.plano()).ordem_cargos)
+
+    async def test_429_apos_descida_ignorada_preserva_a_tentativa_de_troca(self):
+        self._empatar_com_bot(6)
+
+        def limitar(dados, n):
+            if n == 2:
+                raise discord.RateLimited(60)
+            return n == 1
+
+        envios = self._simular_desempate(limitar)
+        lote = await self.suspender_apos_limite(await self.plano(A, B))
+        self.assertTrue(lote.ordem_cargos.tentar_troca)
+        self.reiniciar()
+        await asyncio.wait_for(self.servico.recuperacao, 3)
+        self.assertEqual([len(d) for d in envios], [1, 2, 2, 4])
+        self.assertEqual(envios[1], envios[2])
+        self.assertFalse((await self.plano()).mudancas)
 
     async def test_ordem_usa_rota_de_cargos_mesmo_se_posicao_no_servidor_desatualizada(self):
         self._inverter_cargos(6)

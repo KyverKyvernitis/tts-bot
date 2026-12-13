@@ -38,11 +38,14 @@ def _poderes(guild, membro):
     if str(membro["user"]["id"]) == str(guild["owner_id"]):
         return discord.Permissions.all().value, (10**6, 0)
     ids = {str(chave) for chave in membro["roles"]} | {str(guild["id"])}
-    permissoes, topo = 0, (0, 0)
+    # @everyone concede permissões, mas fica abaixo de todo cargo, inclusive
+    # quando a API também informa posição zero para outros cargos.
+    permissoes, topo = 0, (-1, 0)
     for cargo in guild["roles"]:
         if str(cargo["id"]) in ids:
             permissoes |= int(cargo["permissions"])
-            topo = max(topo, (cargo["position"], -int(cargo["id"])))
+            if str(cargo["id"]) != str(guild["id"]):
+                topo = max(topo, (cargo["position"], -int(cargo["id"])))
     if discord.Permissions(permissoes).administrator:
         permissoes = discord.Permissions.all().value
     return permissoes, topo

@@ -391,6 +391,8 @@ class Painel(Vista):
                     + "\n-# Do topo para a base. Nomes, permissões e canais ficam como estão."
                 )
             )
+            if resumo := v.resumo_hierarquia(p.destino):
+                itens.append(ui.TextDisplay(resumo))
             if p.cargos_protegidos:
                 itens.append(ui.TextDisplay(f"-# Fora do alcance do bot · {len(p.cargos_protegidos)}"))
             aviso = p.mudancas[p.ordem_cargos].aviso

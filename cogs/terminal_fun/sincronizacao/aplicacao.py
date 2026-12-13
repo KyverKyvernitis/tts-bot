@@ -23,7 +23,7 @@ from .comparacao import (
     traduzir,
 )
 from .estado import Aviso, Banco, Servidor
-from .hierarquia import OrdemCargos, hierarquia
+from .hierarquia import OrdemCargos, faixa_cargos, hierarquia
 from .inventario import autorizar, ler_par, montar, url_midia, validar_exclusao
 from .limites import Escritas, prazo
 from .lote import Lote, fila
@@ -354,26 +354,37 @@ class Aplicacao:
             return montar(dict(guild, roles=roles), [], [], [], membro)
 
         atual = await ler()
+        sequencia = hierarquia(atual)
+        faixa = faixa_cargos(atual, sequencia)
+        logger.info(
+            "Push %s | ordem=cargos leitura topo_id=%d topo_bruto=%d abaixo=%d empatados=%d total=%d",
+            self.lote.lote,
+            -atual.hierarquia[1],
+            faixa.topo_bruto,
+            faixa.abaixo,
+            faixa.empatados,
+            len(sequencia),
+        )
         if self.lote.ordem_cargos is None:
             anteriores = set(self.lote.anteriores)
             previa = [k for k in hierarquia(self.plano.destino) if k in anteriores]
-            if [k for k in hierarquia(atual) if k in anteriores] != previa:
+            if [k for k in sequencia if k in anteriores] != previa:
                 raise Aviso(DESATUALIZADO)
         ordem = copy.deepcopy(self.lote.ordem_cargos) or OrdemCargos.iniciar(self.plano, atual)
         pedido.cargos = ordem
-        movimento = ordem.planejar(self.plano, atual)
+        movimento = ordem.planejar(self.plano, atual, faixa)
         if movimento is None or self.parar.is_set():
             return atual, {}, {}
         dados = movimento.dados
         logger.info(
-            "Push %s | ordem=cargos pares=%d corretos=%d topo_bot=%d maior_destino=%d enviar=%d tentativa=%d",
+            "Push %s | ordem=cargos pares=%d corretos=%d desempate=%s destino_min=%d destino_max=%d enviar=%d",
             self.lote.lote,
             len(ordem.pares),
             ordem.certos,
-            atual.hierarquia[0],
+            movimento.desempate,
+            min(d["position"] for d in dados),
             max(d["position"] for d in dados),
             len(dados),
-            ordem.passos + ordem.recusas + 1,
         )
         pedido.enviado = True
         try:
@@ -381,8 +392,8 @@ class Aplicacao:
         except discord.HTTPException as erro:
             if erro.code != 50013 or erro.status not in (400, 403):
                 raise
-            # Não repetir o lote negado. A próxima etapa relê cargos, permissões
-            # e hierarquia e só pode propor uma movimentação menor.
+            # Revalidar a hierarquia e as permissões antes de decidir se há
+            # uma operação menor a tentar. Não repetir o lote negado.
             ordem.recusar(movimento)
             logger.warning(
                 "Push %s | ordem=cargos codigo=50013 status=%d recusas=%d tamanho=%d cargo=%s",
@@ -397,21 +408,44 @@ class Aplicacao:
         conferido = None
         if resposta and all("position" in r and "permissions" in r for r in resposta):
             conferido = montar(dict(guild, roles=resposta), [], [], [], membro)
-        if not conferido or hierarquia(conferido) != movimento.esperada or movimento.esperada == ordem.meta:
-            # Confirmar o resultado final por uma leitura independente.
+        if (
+            movimento.desempate
+            or not conferido
+            or hierarquia(conferido) != movimento.esperada
+            or movimento.esperada == ordem.meta
+        ):
+            # Confirmar o desempate e o resultado final por uma leitura independente.
             conferido = await ler()
+        observada = hierarquia(conferido)
+        if movimento.desempate or observada != movimento.esperada:
+            nova_faixa = faixa_cargos(conferido, observada)
+            logger.info(
+                "Push %s | ordem=cargos conferência mudou=%s esperada=%s topo_bruto=%d abaixo=%d empatados=%d",
+                self.lote.lote,
+                observada != sequencia,
+                observada == movimento.esperada,
+                nova_faixa.topo_bruto,
+                nova_faixa.abaixo,
+                nova_faixa.empatados,
+            )
         ordem.conferir(movimento, conferido, atual)
         alterados = [k for k in ordem.pares if atual.itens[k].posicao != conferido.itens[k].posicao]
         antes = {k: atual.itens[k].posicao for k in alterados}
         depois = {k: conferido.itens[k].posicao for k in alterados}
         return conferido, antes, depois
 
-    async def _salvar_passo_cargos(self, pedido, resultado):
-        atual, antes, depois = resultado
+    def _atualizar_posicoes_cargos(self, atual):
         p = self.plano
-        for alvo in pedido.cargos.pares:
-            p.destino.itens[alvo].posicao = atual.itens[alvo].posicao
-        self.lote.salvar_ordem(pedido.indice, p, pedido.m, pedido.cargos)
+        # O Discord pode renumerar também os cargos fixos. A retomada precisa
+        # da mesma ordem do GET, inclusive para os cargos sem par no destino.
+        for alvo, item in atual.itens.items():
+            if item.tipo == "cargo" and alvo in p.destino.itens:
+                p.destino.itens[alvo].posicao = item.posicao
+        p.destino.hierarquia = atual.hierarquia
+
+    async def _salvar_passo_cargos(self, pedido, resultado):
+        _, antes, depois = resultado
+        self.lote.salvar_ordem(pedido.indice, self.plano, pedido.m, pedido.cargos)
         registro = None
         if antes != depois:
             registro = (self.lote.lote, self.autor, self.destino, "ordenar", "cargo", antes, depois)
@@ -589,6 +623,7 @@ class Aplicacao:
                     self.plano.vinculo.pendentes.pop(m.chave, None)
             else:
                 if pedido.cargos is not None:
+                    self._atualizar_posicoes_cargos(retorno[0])
                     if pedido.cargos.atual != pedido.cargos.meta:
                         await self._salvar_passo_cargos(pedido, retorno)
                         return

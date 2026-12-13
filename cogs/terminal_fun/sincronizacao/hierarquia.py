@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections import Counter
 from dataclasses import dataclass, field
 
 import discord
@@ -11,13 +12,47 @@ from .estado import Aviso
 
 MUDOU = "A hierarquia mudou durante o push. Confira a ordem em `_cmd push`."
 SEM_PERMISSAO = "O bot precisa da permissão Gerenciar cargos no destino."
-SEM_VAGA = "Há posições empatadas sem espaço abaixo do bot. Reposicione o cargo do bot no topo e revise."
+EMPATE_RECUSADO = "O Discord recusou o desempate dos cargos (50013)."
+EMPATE_MANTIDO = "O Discord manteve as posições empatadas."
 SEM_CONFIRMACAO = "O Discord não confirmou a ordem dos cargos. Confira a hierarquia e revise as posições."
 
 
 def hierarquia(servidor):
     ids = [k for k, item in servidor.itens.items() if item.tipo == "cargo" and k != servidor.id]
     return ordenados(servidor, ids)
+
+
+@dataclass(frozen=True)
+class FaixaCargos:
+    vagas: list[int]
+    empatados: int
+    topo_bruto: int
+
+    @property
+    def abaixo(self):
+        return len(self.vagas)
+
+
+def faixa_cargos(servidor, ordem=None):
+    """Calcula o limite e as posições na mesma escala, sem @everyone."""
+    if ordem is None:
+        ordem = hierarquia(servidor)
+    topo, menos_id = servidor.hierarquia
+    # A sequência já inclui o desempate por ID, as integrações e os cargos
+    # locais. O índice do bot é a quantidade de vagas abaixo dele.
+    if menos_id:
+        abaixo = ordem.index(str(-menos_id))
+    else:
+        abaixo = len(ordem) if topo > 0 else 0
+    posicoes = [servidor.itens[k].posicao for k in ordem[:abaixo]]
+    contagem = Counter(posicoes)
+    if menos_id:
+        contagem[topo] += 1
+    empatados = sum(contagem[p] > 1 for p in posicoes)
+    # Manter vagas esparsas distintas. Em empates, os índices começam em 1.
+    if empatados or any(p <= 0 for p in posicoes):
+        posicoes = list(range(1, abaixo + 1))
+    return FaixaCargos(posicoes, empatados, topo)
 
 
 def pares_ordenaveis(plano, atual):
@@ -45,6 +80,7 @@ def _encaixar(ordem, pares):
 class Movimento:
     dados: list[dict]
     esperada: list[str]
+    desempate: bool = False
 
 
 @dataclass
@@ -58,6 +94,7 @@ class OrdemCargos:
     isolados: list[str] = field(default_factory=list)
     inverter: bool = False
     passos: int = 0
+    tentar_troca: bool = False
 
     @classmethod
     def iniciar(cls, plano, servidor):
@@ -95,7 +132,7 @@ class OrdemCargos:
             f"O Discord recusou a movimentação (50013). Posições conferidas · {self.certos}/{len(self.pares)}."
         )
 
-    def planejar(self, plano, servidor):
+    def planejar(self, plano, servidor, faixa=None):
         if not discord.Permissions(servidor.permissoes).manage_roles:
             raise Aviso(SEM_PERMISSAO)
         if hierarquia(servidor) != self.atual or pares_ordenaveis(plano, servidor) != self.pares:
@@ -112,17 +149,26 @@ class OrdemCargos:
         if not diferentes:
             raise self._recusa()
 
-        topo = servidor.hierarquia[0]
-        vagas = [servidor.itens[k].posicao for k in self.atual]
-        # Um empate não autoriza transformar o índice visual em uma posição
-        # numérica igual ou superior ao cargo mais alto do bot.
-        empatadas = len(set(vagas)) != len(vagas) or 0 in vagas
-        if empatadas:
-            vagas = list(range(1, len(vagas) + 1))
-        if self.limite == 1 or any(vagas[i] >= topo for i in diferentes):
-            return self._descida(objetivo, diferentes, vagas, topo)
+        faixa = faixa or faixa_cargos(servidor, self.atual)
+        if diferentes[-1] >= faixa.abaixo:
+            raise Aviso(MUDOU)
+        vagas = faixa.vagas
+        # O valor bruto só indica quando experimentar um movimento pequeno.
+        # A autorização depende da hierarquia completa, inclusive nos empates.
+        desempate = bool(faixa.empatados) and vagas[diferentes[-1]] >= faixa.topo_bruto
+        if desempate and self.recusas:
+            raise Aviso(EMPATE_RECUSADO)
+        if self.limite == 1 or (desempate and not self.tentar_troca and not self.passos):
+            movimento = self._descida(objetivo, diferentes, vagas, desempate)
+            if movimento:
+                return movimento
+            if self.limite == 1:
+                raise self._recusa()
 
-        if self.limite and len(diferentes) > self.limite:
+        # Se a descida cruzaria um cargo fixo ou foi aceita sem efeito,
+        # tentar uma troca fechada entre dois pares antes de enviar o resto.
+        limite = 2 if desempate and not self.passos else self.limite
+        if limite and len(diferentes) > limite:
             # Trocas disjuntas. Dividir uma lista de PATCH ao meio deixaria
             # posições sem par e poderia deslocar os cargos exclusivos do destino.
             indices = {k: i for i, k in enumerate(self.atual)}
@@ -134,7 +180,7 @@ class OrdemCargos:
                     continue
                 esperada[i], esperada[j] = self.atual[j], self.atual[i]
                 usadas.update((i, j))
-                if len(usadas) + 2 > self.limite:
+                if len(usadas) + 2 > limite:
                     break
             diferentes = sorted(usadas)
             objetivo = esperada
@@ -142,25 +188,28 @@ class OrdemCargos:
         dados = [{"id": objetivo[i], "position": vagas[i]} for i in diferentes]
         if self.inverter:
             dados.reverse()
-        return Movimento(dados, objetivo)
+        return Movimento(dados, objetivo, desempate)
 
-    def _descida(self, objetivo, diferentes, vagas, topo):
+    def _descida(self, objetivo, diferentes, vagas, desempate):
         # Um movimento para baixo pode fazer o Discord recalcular posições
         # empatadas. Não deslocar um cargo local ou protegido no intervalo.
         moveis = set(self.pares) - set(self.isolados)
         indices = {k: i for i, k in enumerate(self.atual)}
         for i in diferentes:
             j = indices[objetivo[i]]
-            if j <= i or not 0 < vagas[i] < topo or not moveis.issuperset(self.atual[i : j + 1]):
+            if j <= i or not moveis.issuperset(self.atual[i : j + 1]):
                 continue
             esperada = self.atual.copy()
             esperada.insert(i, esperada.pop(j))
-            return Movimento([{"id": objetivo[i], "position": vagas[i]}], esperada)
-        raise self._recusa() if self.recusas else Aviso(SEM_VAGA)
+            return Movimento([{"id": objetivo[i], "position": vagas[i]}], esperada, desempate)
+        return None
 
     def recusar(self, movimento):
         self.recusas += 1
         self.inverter = False
+        if movimento.desempate:
+            # Uma recusa de desempate não identifica um cargo culpado.
+            return
         n = len(movimento.dados)
         if n == 1:
             self.isolados.append(movimento.dados[0]["id"])
@@ -186,12 +235,19 @@ class OrdemCargos:
                 self.inverter = False
                 return
             raise Aviso(MUDOU)
-        if len(movimento.dados) == 1:
-            if servidor.hierarquia[0] > anterior.hierarquia[0]:
+        if movimento.desempate:
+            # A API pode recalcular os números sem mudar a sequência de IDs.
+            antes = faixa_cargos(anterior, self.atual)
+            depois = faixa_cargos(servidor, self.atual)
+            if depois.empatados < antes.empatados or depois.topo_bruto > antes.topo_bruto:
                 self.passos += 1
+                self.inverter = False
                 return
-            if len(self.pares) >= servidor.hierarquia[0]:
-                raise Aviso(SEM_VAGA)
+            if len(movimento.dados) == 1 and not self.tentar_troca:
+                self.tentar_troca = True
+                return
+            raise Aviso(EMPATE_MANTIDO)
+        if len(movimento.dados) == 1:
             raise Aviso(SEM_CONFIRMACAO)
         if self.inverter:
             raise Aviso(SEM_CONFIRMACAO)
