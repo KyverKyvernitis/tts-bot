@@ -9,7 +9,7 @@ import discord
 from discord import ui
 
 from .. import _progress_bar
-from . import emojis
+from . import emojis, foruns
 from .comparacao import grupo_ordem, ordenados
 from .inventario import CANAIS, url_midia
 from .lote import FILAS, fila
@@ -36,7 +36,7 @@ ACOES = {
     "excluir": "Excluir",
     "local": "Só no destino",
 }
-TIPOS = {"cargo": "Cargo", "emoji": "Emoji", "som": "Som", "servidor": "Servidor"}
+TIPOS = {"cargo": "Cargo", "emoji": "Emoji", "som": "Som", "servidor": "Servidor", "topico": "Tópico"}
 CAMPOS = {
     "name": "Nome",
     "icon": "Ícone",
@@ -59,6 +59,11 @@ CAMPOS = {
     "default_thread_rate_limit_per_user": "Intervalo entre publicações",
     "default_sort_order": "Ordem das publicações",
     "default_forum_layout": "Layout do fórum",
+    "available_tags": "Etiquetas do fórum",
+    "applied_tags": "Etiquetas do tópico",
+    "auto_archive_duration": "Arquivar após",
+    "archived": "Arquivado",
+    "locked": "Trancado",
     "roles": "Cargos permitidos",
     "volume": "Volume",
     "emoji_id": "Emoji do servidor",
@@ -165,6 +170,8 @@ def cabecalho(plano, titulo):
 def resumo(plano):
     contagem = Counter(m.grupo for m in plano.mudancas)
     if not contagem:
+        if plano.origem.foruns_incompletos or plano.destino.foruns_incompletos:
+            return "Alguns fóruns ficaram com a leitura incompleta. Confira a prévia."
         return "Os itens vinculados já estão em dia."
     linhas = []
     for grupo, (texto, icone) in GRUPOS.items():
@@ -204,12 +211,49 @@ def previa_emojis(plano, selecao=None):
 
 def previa_estrutura(plano, selecao):
     linhas = []
-    if plano.estrutura:
+    if plano.estrutura and selecao is not None:
         incluidos = len(plano.estrutura & selecao)
         linhas.append(f"**Novos canais e categorias**  ·  {incluidos}/{len(plano.estrutura)}")
-    adaptados = sum(bool(plano.adaptacoes(plano.mudancas[i])) for i in selecao)
+    if any(m.bloqueio == foruns.COMUNIDADE for m in plano.mudancas):
+        linhas.append("-# " + foruns.COMUNIDADE)
+    for lado, s in (("Origem", plano.origem), ("Destino", plano.destino)):
+        if s.foruns_incompletos:
+            n = len(s.foruns_incompletos)
+            linhas.append(
+                f"-# {lado} · Leitura incompleta em {n} {'fórum' if n == 1 else 'fóruns'}. Confira o acesso ao histórico."
+            )
+    criacoes = {i for i in plano.topicos if plano.mudancas[i].acao == "criar"}
+    if criacoes:
+        total = str(len(criacoes)) if selecao is None else f"{len(criacoes & selecao)}/{len(criacoes)}"
+        linhas.append(f"**Novos tópicos de fórum**  ·  {total}")
+        if selecao is not None and criacoes & selecao:
+            linhas.append("-# O bot publica uma abertura sem menções. O histórico fica na origem.")
+    sons = {i for i, m in enumerate(plano.mudancas) if m.aplicavel and emojis.novo_som(m)}
+    if sons:
+        n = emojis.vagas_sons(plano.destino)
+        quantidade = str(len(sons)) if selecao is None else f"{len(sons & selecao)}/{len(sons)}"
+        linha = f"**Novos sons**  ·  {quantidade}"
+        if n is not None:
+            linha += f"  ·  {n} {'vaga' if n == 1 else 'vagas'}"
+            if selecao is not None and len(sons & selecao) > n:
+                linha += f"  ·  retire **{len(sons & selecao) - n}**"
+            elif len(sons) > n:
+                linha += f"  ·  **{len(sons) - n}** sem vaga"
+        linhas.append(linha)
+    if plano.cargos_protegidos:
+        linhas.append(f"-# Cargos no nível do bot ou acima · {len(plano.cargos_protegidos)} fora do alcance")
+    if selecao is None:
+        return ui.TextDisplay("\n".join(linhas)) if linhas else None
+    ordem = plano.ordem_cargos
+    if ordem is not None and plano.mudancas[ordem].aplicavel:
+        estado = "incluída" if ordem in selecao else "fora da seleção"
+        linhas.append(f"**Ordem dos cargos**  ·  {estado}")
+    adaptacoes = [plano.adaptacoes(plano.mudancas[i]) for i in selecao]
+    adaptados = sum(bool(a - {"bitrate"}) for a in adaptacoes)
     if adaptados:
         linhas.append(f"-# Cargos com visual adaptado ao destino · {adaptados}")
+    if taxas := sum("bitrate" in a for a in adaptacoes):
+        linhas.append(f"-# Canais com taxa de bits ajustada ao limite do destino · {taxas}")
     pendentes = len(plano.assuntos_pendentes(selecao))
     if pendentes:
         linhas.append(f"-# Canais que serão criados sem o assunto por enquanto · {pendentes}")
@@ -266,6 +310,12 @@ def _valor(campo, valor, lado):
         return nome(lado.itens[valor]) if valor in lado.itens else valor
     if campo == "roles":
         return ", ".join(nome(lado.itens[k]) for k in valor if k in lado.itens) or "Todos"
+    if campo == "applied_tags":
+        return ", ".join(valor) or "Nenhuma"
+    if campo == "available_tags":
+        return ", ".join(e["name"] for e in valor) or "Nenhuma"
+    if campo == "auto_archive_duration":
+        return f"{valor} min"
     if campo == "colors":
         return " · ".join(f"#{cor:06X}" for cor in valor.values() if cor is not None)
     if campo == "permissions":
@@ -299,10 +349,19 @@ def _ordem(plano, tipo):
         and (item.tipo == tipo or (tipo == "canal" and item.tipo == "categoria"))
     ]
     grupos = {}
-    for chave in ordenados(lado, chaves):
+    sequencia = ordenados(lado, chaves)
+    if tipo == "cargo":
+        sequencia.reverse()
+    for chave in sequencia:
         item = lado.itens[chave]
+        if tipo == "cargo" and chave in plano.cargos_protegidos:
+            continue
         grupos.setdefault(grupo_ordem(item), []).append(codigo(nome(item), 32))
-    linhas = []
+    linhas = (
+        ["-# Do topo para a base. Só os cargos vinculados ao alcance do bot mudam de posição."]
+        if tipo == "cargo"
+        else []
+    )
     for (categoria, pai, voz), nomes in grupos.items():
         titulo = "Cargos" if categoria == "cargo" else "Categorias" if categoria == "categoria" else "Canais"
         if pai in lado.itens:
@@ -328,7 +387,9 @@ def detalhes(plano, m, pagina):
     elif m.acao != "ordenar":
         titulo += "\n" + codigo(nome(m.item), 110)
     linhas = []
-    if m.acao == "ordenar":
+    if m.acao == "ordenar" and m.chave == "protegidos":
+        linhas.extend(codigo(nome(lado.itens[k])) for k in plano.cargos_protegidos)
+    elif m.acao == "ordenar":
         linhas.extend(_ordem(plano, m.chave))
     elif chave != "perfil":
         titulo += f"\n-# ID {chave}" + (f" → {m.alvo}" if m.alvo and chave != m.alvo else "")
@@ -339,7 +400,13 @@ def detalhes(plano, m, pagina):
         linhas.append("O destino não aceita ícones de cargo. As permissões serão mantidas.")
     if "colors" in adaptacoes:
         linhas.append("O destino aceita apenas a cor principal do cargo.")
-    if m.acao == "excluir":
+    if "bitrate" in adaptacoes:
+        linhas.append(f"Taxa ajustada ao destino · {m.item.dados['bitrate'] // 1000} kbps")
+    if m.item.tipo == "topico" and m.acao == "criar":
+        linhas.append(f"**Abertura do bot**\n{foruns.ABERTURA}\n-# Sem mensagens ou anexos da origem.")
+    if m.acao == "excluir" and m.item.canal == 15:
+        linhas.append("Apagar este fórum também remove seus tópicos e mensagens.")
+    elif m.acao == "excluir":
         linhas.append(
             "As mensagens deste canal também serão apagadas."
             if m.item.tipo == "canal"
@@ -360,7 +427,8 @@ def detalhes(plano, m, pagina):
     if m.acao == "criar":
         for campo, valor in m.dados.items():
             if campo != "name" and valor:
-                linhas.extend(_blocos(CAMPOS[campo], _valor(campo, valor, lado)))
+                rotulo_campo = "Fórum" if campo == "parent_id" and m.item.tipo == "topico" else CAMPOS[campo]
+                linhas.extend(_blocos(rotulo_campo, _valor(campo, valor, lado)))
 
     paginas = [titulo]
     for linha_detalhe in linhas:
@@ -469,6 +537,8 @@ def resultado(lote, destino=None):
     contagem = Counter(m.acao for m in lote.feitos)
     resumo_acoes = "  ·  ".join(f"{GRUPOS[k][1]} {GRUPOS[k][0]} **{n}**" for k, n in contagem.items())
     linhas = [f"## {titulo}", resumo_acoes or "Nenhuma alteração concluída."]
+    if incompletos := sum(t.falta_estado_topico for t in lote.itens):
+        linhas.append(f"Tópicos criados com arquivamento ou trava pendente · **{incompletos}**")
     assuntos = sum(t.falta_assunto for t in lote.itens)
     if assuntos:
         linhas.append(f"Canais criados com assunto pendente · **{assuntos}**")
@@ -497,10 +567,13 @@ def resultado(lote, destino=None):
             for erro in por_vaga:
                 nomes = [codigo(t.nome, 28) for t, causa in lote.falhas if causa == erro]
                 linhas.append(", ".join(nomes[:4]) + (f" e mais {len(nomes) - 4}" if len(nomes) > 4 else ""))
-            for etapa, erro in demais[:6]:
-                linhas.append(f"{codigo(etapa.nome, 40)} · {curto(erro, 150)}")
-            if len(demais) > 6:
-                linhas.append(f"-# E mais {len(demais) - 6} na prévia.")
+            causas = Counter(erro for _, erro in demais)
+            for erro, quantidade in causas.most_common(6):
+                nomes = [codigo(t.nome, 32) for t, causa in demais if causa == erro]
+                linhas.append(f"**{quantidade}**  ·  {curto(erro, 145)}")
+                linhas.append(", ".join(nomes[:3]) + (f" e mais {quantidade - 3}" if quantidade > 3 else ""))
+            if len(causas) > 6:
+                linhas.append(f"-# Outros motivos · {len(causas) - 6}. Confira a prévia.")
         if por_vaga:
             linhas.append("Libere vagas no destino e revise com `_cmd push`.")
         elif not lote.aviso:

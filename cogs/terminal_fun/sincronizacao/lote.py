@@ -14,6 +14,7 @@ from .estado import Aviso
 FILAS = {
     "cargo": "Cargos",
     "canal": "Canais e categorias",
+    "topico": "Tópicos de fórum",
     "emoji": "Emojis",
     "som": "Sons",
     "servidor": "Perfil",
@@ -71,6 +72,7 @@ class Etapa:
     estado: str = "pendente"
     erro: str = ""
     falta_assunto: bool = False
+    falta_estado_topico: bool = False
 
 
 @dataclass
@@ -95,7 +97,7 @@ class Lote:
         if not escolhidas or not all(m.aplicavel for m in escolhidas) or p.dependencias(selecao):
             raise Aviso("Confira a seleção. Faltam itens necessários para aplicar o push.")
         if p.excedentes(selecao):
-            raise Aviso("A seleção excede as vagas de emojis do destino. Retire alguns antes de aplicar.")
+            raise Aviso("A seleção excede as vagas de emojis ou sons do destino. Revise as quantidades.")
         anteriores = set(p.destino.itens) if any(m.acao == "ordenar" for m in escolhidas) else set()
         itens = [Etapa(m.acao, m.chave, fila(m), _selo(p, m, anteriores), m.item.nome) for m in escolhidas]
         canal = mensagem.channel.id if mensagem else 0
@@ -146,6 +148,11 @@ class Lote:
         # Um canal já criado volta apenas como uma edição do assunto.
         self.itens[indice].selo = _selo(plano, mudanca, None)
         self.itens[indice].falta_assunto = True
+
+    def adiar_estado(self, indice, plano, mudanca):
+        # O POST do tópico já foi confirmado. A retomada só pode executar o PATCH.
+        self.itens[indice].selo = _selo(plano, mudanca, None)
+        self.itens[indice].falta_estado_topico = True
 
     def revalidar(self, p: Plano):
         anteriores = set(self.anteriores)

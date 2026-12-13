@@ -11,7 +11,7 @@ from dataclasses import dataclass
 import aiohttp
 import discord
 
-from . import emojis
+from . import emojis, foruns
 from .comparacao import (
     ORDEM,
     Mudanca,
@@ -32,11 +32,59 @@ DESATUALIZADO = "Algo mudou desde a prévia. Abra `_cmd push` de novo para revis
 FALHAS_REDE = (aiohttp.ClientError, OSError, discord.HTTPException, discord.RateLimited)
 
 
-def motivo(erro):
+_CAMPOS = {
+    "name": "nome",
+    "type": "tipo do canal",
+    "parent_id": "categoria ou fórum",
+    "permission_overwrites": "permissões do canal",
+    "bitrate": "taxa de bits",
+    "user_limit": "limite de pessoas",
+    "rtc_region": "região de voz",
+    "rate_limit_per_user": "modo lento",
+    "video_quality_mode": "qualidade de vídeo",
+    "topic": "assunto",
+    "nsfw": "restrição de idade",
+    "available_tags": "etiquetas do fórum",
+    "applied_tags": "etiquetas do tópico",
+    "position": "posição",
+    "sound": "arquivo de som",
+    "permissions": "permissões",
+    "colors": "cores",
+    "icon": "ícone",
+}
+
+
+def _campos_invalidos(erro):
+    # Somente nomes conhecidos. Nunca gravar a resposta, a mídia ou o texto dos usuários.
+    erros = getattr(erro, "_errors", None)
+    if not isinstance(erros, dict):
+        return []
+    return [
+        c
+        for c in _CAMPOS
+        if c in erros or any(k.isdigit() and isinstance(v, dict) and c in v for k, v in erros.items())
+    ]
+
+
+def motivo(erro, m=None):
     if isinstance(erro, Aviso):
         return str(erro)
-    if isinstance(erro, discord.Forbidden):
-        return "Confira as permissões e a posição do cargo do bot."
+    if isinstance(erro, discord.HTTPException):
+        if erro.code == 50024:
+            if m and m.item.canal in (5, 13, 15):
+                return "O Discord recusou esse tipo de canal. Confira Comunidade no destino (50024)."
+            return "O Discord não permite essa ação neste tipo de canal (50024)."
+        if erro.code == 50035:
+            campos = ", ".join(_CAMPOS[k] for k in _campos_invalidos(erro)[:3])
+            if campos:
+                return f"O Discord recusou o envio. Confira {campos} (50035)."
+            return "O Discord recusou os dados do item sem indicar o campo (50035)."
+        if erro.code == 50013 or isinstance(erro, discord.Forbidden):
+            if m and m.item.tipo == "cargo":
+                return "Dê Gerenciar cargos ao bot e deixe o cargo dele acima dos cargos vinculados."
+            if m and m.item.tipo == "topico":
+                return "Confira Enviar mensagens e Gerenciar tópicos no fórum de destino."
+            return "Confira as permissões e a posição do cargo do bot."
     if isinstance(erro, discord.NotFound):
         return "O Discord não encontrou este item."
     if (
@@ -51,7 +99,7 @@ def motivo(erro):
         return {
             30005: "O servidor não tem espaço para mais cargos.",
             30013: "O servidor não tem espaço para mais canais.",
-            50035: "Confira os limites e recursos do destino.",
+            160006: "O destino atingiu o limite de tópicos ativos.",
         }.get(erro.code, f"Discord · erro {erro.code or erro.status}")
     if isinstance(erro, FALHAS_REDE):
         return "A conexão caiu. Confira o destino antes de tentar de novo."
@@ -72,10 +120,15 @@ async def _arquivo(http, url, audio=False):
 
 async def _preparar(http, plano, m, mapa):
     if any(mapa.get(chave) not in plano.destino.itens for chave in referencias(m.dados)):
-        raise Aviso("Vincule primeiro o cargo, a categoria ou o emoji necessário.")
+        raise Aviso("Vincule primeiro o cargo, a categoria, o fórum ou o emoji necessário.")
     campos = traduzir(m.dados, mapa)
     if m.acao == "criar":
         campos = {campo: valor for campo, valor in campos.items() if valor is not None}
+        if m.item.canal in (2, 13):
+            for campo in ("nsfw", "user_limit", "rate_limit_per_user"):
+                if not campos.get(campo):
+                    campos.pop(campo, None)
+    foruns.preparar(plano, m, campos, mapa)
     if "permission_overwrites" in campos and m.acao == "editar":
         campos["permission_overwrites"].extend(plano.destino.itens[m.alvo].locais)
     for campo in ("icon", "banner"):
@@ -108,6 +161,11 @@ async def _enviar(http, servidor, m, dados, razao):
         if excluir:
             return await http.delete_channel(alvo, reason=razao)
         return await http.edit_channel(alvo, reason=razao, **dados)
+    if tipo == "topico":
+        if criar:
+            return await foruns.criar(http, dados, razao)
+        if not excluir:
+            return await http.edit_channel(alvo, reason=razao, **dados)
     if tipo == "emoji":
         if criar:
             return await http.create_custom_emoji(servidor, reason=razao, **dados)
@@ -138,6 +196,8 @@ def _confirmar_campos(plano, m, alvo, retorno):
         plano.base[m.chave] = fotografia(origem.itens[m.chave])
         plano.outra_base[alvo] = fotografia(novo)
     item = destino.itens[alvo]
+    if item.canal == 15 and "available_tags" in m.campos:
+        item.etiquetas = retorno.get("available_tags") or []
     adaptados = plano.adaptacoes(m)
     for campo, valor in traduzir(m.dados, plano.mapa).items():
         parcial = "_parcial_" + campo
@@ -145,6 +205,8 @@ def _confirmar_campos(plano, m, alvo, retorno):
         plano.outra_base[alvo].pop(parcial, None)
         if campo in adaptados:
             plano.outra_base[alvo][parcial] = True
+        if campo == "available_tags":
+            valor = foruns.definicoes(item.etiquetas)
         if campo in ("icon", "banner"):
             valor = retorno.get(campo)
             plano.base[m.chave]["_ok_" + campo] = campo not in adaptados
@@ -154,13 +216,18 @@ def _confirmar_campos(plano, m, alvo, retorno):
         plano.outra_base[alvo][campo] = valor
 
 
+def _hierarquia(servidor):
+    ids = [k for k, item in servidor.itens.items() if item.tipo == "cargo" and k != servidor.id]
+    return ordenados(servidor, ids)
+
+
 def posicoes(plano: Plano, atual: Servidor, tipo: str):
     """Ordena os pares nas vagas que eles já ocupam. Mantém os itens sem par nas suas vagas."""
     grupos = defaultdict(list)
     for chave, alvo in plano.mapa.items():
         a = plano.origem.itens.get(chave)
         b = atual.itens.get(alvo)
-        if not a or not b or b.gerido or chave == plano.origem.id:
+        if not a or not b or a.gerido or b.gerido or chave == plano.origem.id or alvo == atual.id:
             continue
         if a.tipo != tipo and not (tipo == "canal" and a.tipo == "categoria"):
             continue
@@ -171,10 +238,23 @@ def posicoes(plano: Plano, atual: Servidor, tipo: str):
             grupos[grupo].append(chave)
 
     mudancas = []
+    vagas = {}
+    if tipo == "cargo":
+        # A posição bruta pode se repetir. Conte também integrações e cargos locais
+        # na hierarquia, mas envie somente os IDs dos pares que o bot pode mover.
+        hierarquia = _hierarquia(atual)
+        vagas = {k: atual.itens[k].posicao for k in hierarquia}
+        if 0 in vagas.values() or len(set(vagas.values())) != len(vagas):
+            vagas = {k: n for n, k in enumerate(hierarquia, 1)}
     for ids in grupos.values():
         desejada = [plano.mapa[k] for k in ordenados(plano.origem, ids)]
         existente = ordenados(atual, desejada)
         if desejada == existente:
+            continue
+        if tipo == "cargo":
+            mudancas.extend(
+                {"id": chave, "position": vagas[vaga]} for chave, vaga in zip(desejada, existente)
+            )
             continue
         ultima = -1
         for chave, vaga in zip(desejada, existente):
@@ -190,6 +270,7 @@ class Pedido:
     m: Mudanca
     enviado: bool = False
     adiar: bool = False
+    estado: tuple[str, ...] = ()
 
 
 def _prioridade(m):
@@ -197,6 +278,15 @@ def _prioridade(m):
         return 3, -ORDEM[m.item.tipo]
     if m.acao == "ordenar":
         return 2, 0
+    if m.item.tipo == "topico":
+        if m.acao == "editar" and any(k in m.campos for k in foruns.ESTADO):
+            # Fechar um tópico recém-criado antes de publicar o próximo.
+            return -1, ORDEM["topico"]
+        if m.acao == "criar":
+            return 0, ORDEM["topico"], int(m.chave)
+    if m.acao == "criar" and m.item.tipo == "cargo":
+        # O Discord insere o cargo novo na base. Criar primeiro o mais alto.
+        return 0, ORDEM["cargo"], -m.item.posicao, int(m.chave)
     return 0 if m.acao == "criar" else 1, ORDEM[m.item.tipo]
 
 
@@ -256,16 +346,47 @@ class Aplicacao:
         membro = await self.bot.http.get_member(gid, self.bot.user.id)
         canais = await self.bot.http.get_all_guild_channels(gid) if tipo == "canal" else []
         atual = montar(guild, canais, [], [], membro)
+        if tipo == "cargo":
+            return await self._ordenar_cargos(pedido, guild, membro, atual)
         mudancas = posicoes(p, atual, tipo)
         antes = {d["id"]: atual.itens[d["id"]].posicao for d in mudancas}
         if mudancas and not self.parar.is_set():
             pedido.enviado = True
-            if tipo == "cargo":
-                await self.http.move_role_position(self.destino, mudancas, reason=self.razao)
-            else:
-                await self.http.bulk_channel_update(self.destino, mudancas, reason=self.razao)
+            await self.http.bulk_channel_update(self.destino, mudancas, reason=self.razao)
         depois = {d["id"]: d["position"] for d in mudancas}
         return atual, antes, depois
+
+    async def _ordenar_cargos(self, pedido, guild, membro, atual):
+        p = self.plano
+        mudancas = posicoes(p, atual, "cargo")
+        antes = {d["id"]: atual.itens[d["id"]].posicao for d in mudancas}
+        if not mudancas or self.parar.is_set():
+            return atual, antes, {}
+        ordem = iter(d["id"] for d in mudancas)
+        esperada = [next(ordem) if k in antes else k for k in _hierarquia(atual)]
+
+        # O PATCH retorna a hierarquia inteira. Em caso de divergência, conferir
+        # via REST e tentar uma vez na ordem inversa, sem mover cargos extras.
+        for tentativa in range(2):
+            pedido.enviado = True
+            resposta = await self.http.move_role_position(self.destino, mudancas, reason=self.razao)
+            conferido = None
+            for leitura in range(2):
+                if leitura:
+                    resposta = await self.bot.http.get_roles(self.destino)
+                if not resposta or not all("position" in r and "permissions" in r for r in resposta):
+                    conferido = None
+                    continue
+                conferido = montar(dict(guild, roles=resposta), [], [], [], membro)
+                if _hierarquia(conferido) == esperada:
+                    return conferido, antes, {k: conferido.itens[k].posicao for k in antes}
+            if tentativa or self.parar.is_set() or conferido is None:
+                break
+            segunda = posicoes(p, conferido, "cargo")
+            if segunda != mudancas:
+                break
+            mudancas = list(reversed(segunda))
+        raise Aviso("O Discord não confirmou a ordem dos cargos. Confira a hierarquia e revise as posições.")
 
     def _confirmar_ordem(self, tipo, resultado):
         atual, antes, depois = resultado
@@ -275,6 +396,8 @@ class Aplicacao:
             if alvo in atual.itens and origem in p.origem.itens and atual.itens[alvo].tipo in tipos:
                 p.base[origem]["_posicao"] = p.origem.itens[origem].posicao
                 p.outra_base[alvo]["_posicao"] = depois.get(alvo, atual.itens[alvo].posicao)
+                if alvo in p.destino.itens:
+                    p.destino.itens[alvo].posicao = p.outra_base[alvo]["_posicao"]
         return tipo, antes, depois
 
     async def _requisitar(self, pedido):
@@ -299,7 +422,12 @@ class Aplicacao:
         if self.parar.is_set():
             return None
         pedido.enviado = True
-        return await _enviar(self.http, self.destino, m, dados, self.razao)
+        retorno = await _enviar(self.http, self.destino, m, dados, self.razao)
+        if m.item.tipo == "topico" and m.acao == "editar":
+            meta = retorno.get("thread_metadata", {})
+            if any(meta.get(k) != m.dados[k] for k in foruns.ESTADO if k in m.campos):
+                raise Aviso("O Discord não confirmou o estado do tópico. Confira o arquivamento e a trava.")
+        return retorno
 
     def _confirmar(self, pedido, resultado):
         p, m = self.plano, pedido.m
@@ -314,6 +442,17 @@ class Aplicacao:
         antes = None if criar else fotografia(p.destino.itens[m.alvo])
         alvo = str(resultado["sound_id" if m.item.tipo == "som" else "id"]) if criar else m.alvo
         _confirmar_campos(p, m, alvo, resultado)
+        if criar and m.item.tipo == "topico":
+            # O Discord só aceita arquivar/trancar após criar. Gravar o par e o
+            # selo do PATCH na mesma transação, antes de iniciar outra requisição.
+            meta = resultado.get("thread_metadata", {})
+            for campo in foruns.ESTADO:
+                p.destino.itens[alvo].dados[campo] = p.outra_base[alvo][campo] = meta.get(campo, False)
+            pedido.estado = tuple(k for k in foruns.ESTADO if m.dados[k] != p.outra_base[alvo][k])
+            if pedido.estado:
+                edicao = Mudanca("editar", m.chave, alvo, m.item, pedido.estado, aviso=foruns.REVISAO_ESTADO)
+                self.pendentes[pedido.indice] = edicao
+                self.lote.adiar_estado(pedido.indice, p, edicao)
         if pedido.adiar:
             p.destino.itens[alvo].dados["topic"] = None
             p.outra_base[alvo]["topic"] = None
@@ -333,7 +472,7 @@ class Aplicacao:
         # pausa podem deixar mais criações aprovadas do que vagas no destino.
         fora = emojis.excedentes(self.plano.destino, self.pendentes.items())
         if fora:
-            logger.info("Push %s | emojis sem vaga=%d", self.lote.lote, len(fora))
+            logger.info("Push %s | expressões sem vaga=%d", self.lote.lote, len(fora))
             for i in fora:
                 grupo = emojis.tipo(self.pendentes[i].item)
                 self._falhar(i, emojis.SEM_VAGAS[grupo])
@@ -394,22 +533,26 @@ class Aplicacao:
                     ate - time.time(),
                 )
             else:
-                self._falhar(i, motivo(erro))
-                if emojis.novo(m) and getattr(erro, "code", None) in emojis.LOTACAO:
+                self._falhar(i, motivo(erro, m))
+                if (emojis.novo(m) or emojis.novo_som(m)) and getattr(erro, "code", None) in emojis.LOTACAO:
                     # A resposta do Discord prevalece sobre a estimativa local.
                     # Não repetir o POST para cada emoji da mesma categoria.
                     tipo = emojis.tipo(m.item)
                     for outro, restante in list(self.pendentes.items()):
-                        if emojis.novo(restante) and emojis.tipo(restante.item) == tipo:
+                        if (emojis.novo(restante) or emojis.novo_som(restante)) and emojis.tipo(
+                            restante.item
+                        ) == tipo:
                             self._falhar(outro, motivo(erro))
                 logger.warning(
-                    "Push %s | fila=%s item=%s falha=%s status=%s codigo=%s",
+                    "Push %s | fila=%s item=%s falha=%s status=%s codigo=%s tipo_canal=%s campos=%s",
                     self.lote.lote,
                     grupo,
                     m.chave,
                     type(erro).__name__,
                     getattr(erro, "status", None),
                     getattr(erro, "code", None),
+                    m.item.canal,
+                    ",".join(_campos_invalidos(erro)) or "-",
                 )
         else:
             if self.parar.is_set() and not pedido.enviado:
@@ -419,13 +562,16 @@ class Aplicacao:
                 chave, antes, depois = self._confirmar(pedido, retorno)
                 registro = (self.lote.lote, self.autor, self.destino, m.acao, chave, antes, depois)
                 etapa = self.lote.itens[i]
-                if pedido.adiar:
+                if pedido.estado:
+                    esperar = True
+                elif pedido.adiar:
                     # Só aguardar referências que ainda podem chegar neste lote.
                     # As demais voltam na prévia como uma edição, sem novo POST.
                     disponiveis = self.plano.referencias_disponiveis(self.pendentes.values())
                     esperar = self.plano.requisitos(self.pendentes[i]) <= disponiveis
                 else:
                     etapa.falta_assunto = False
+                    etapa.falta_estado_topico = False
                     esperar = False
                 if not esperar:
                     etapa.estado = "feito"
@@ -442,6 +588,13 @@ class Aplicacao:
         antes_da_ordem = {
             fila(m) for m in self.pendentes.values() if m.acao == "criar" or "parent_id" in m.campos
         }
+        foruns_em_edicao = {
+            m.chave
+            for m in self.pendentes.values()
+            if m.item.canal == 15
+            and m.acao == "editar"
+            and {"permission_overwrites", "nsfw", "available_tags"}.intersection(m.campos)
+        }
         for i, m in sorted(self.pendentes.items(), key=lambda x: _prioridade(x[1])):
             grupo = fila(m)
             if m.acao == "excluir":
@@ -455,6 +608,8 @@ class Aplicacao:
                     escolhidas.append(Pedido(i, m))
                 break
             if grupo in ocupadas or m.acao == "ordenar" and grupo in antes_da_ordem:
+                continue
+            if m.item.tipo == "topico" and m.item.dados["parent_id"] in foruns_em_edicao:
                 continue
             ids = p.obrigatorios(m)
             if any(p.mapa.get(k) not in p.destino.itens for k in ids):

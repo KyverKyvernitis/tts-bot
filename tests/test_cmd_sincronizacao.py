@@ -21,6 +21,7 @@ from discord.http import HTTPClient, Route
 from cogs.terminal_cmd import TerminalCommandCog
 from cogs.terminal_fun.sincronizacao import Sincronizacao, emojis, visual
 from cogs.terminal_fun.sincronizacao.acompanhamento import Controle
+from cogs.terminal_fun.sincronizacao.aplicacao import motivo
 from cogs.terminal_fun.sincronizacao.estado import Aviso
 from cogs.terminal_fun.sincronizacao.limites import Escritas, observar
 from cogs.terminal_fun.sincronizacao.lote import Lote
@@ -40,6 +41,7 @@ def guild(gid):
             {"id": str(int(gid) + 1), "name": "Osaka", "managed": True, "position": 10, "permissions": "8"},
         ],
         "channels": [],
+        "threads": [],
         "emojis": [],
         "soundboard-sounds": [],
     }
@@ -52,6 +54,42 @@ class Transporte(HTTPClient):
         self.proximo = 500000000000000000
         self.interromper = False
         self.invisiveis = set()
+        self.paginas = []
+
+    def _etiquetas(self, item):
+        for e in item.get("available_tags", []):
+            if "id" not in e:
+                self.proximo += 1
+                e["id"] = str(self.proximo)
+
+    def _topicos(self, guild, pai, metodo, dados):
+        if metodo == "GET":
+            antes = dados["params"].get("before")
+            self.paginas.append((pai, antes))
+            itens = [
+                i
+                for i in guild["threads"]
+                if i["parent_id"] == pai
+                and i["thread_metadata"]["archived"]
+                and (not antes or i["thread_metadata"]["archive_timestamp"] < antes)
+            ]
+            itens.sort(key=lambda i: i["thread_metadata"]["archive_timestamp"], reverse=True)
+            limite = dados["params"]["limit"]
+            return {"threads": copy.deepcopy(itens[:limite]), "has_more": len(itens) > limite}
+        assert metodo == "POST" and dados["params"] == {"use_nested_fields": 1}
+        campos = copy.deepcopy(dados["json"])
+        assert campos.pop("message")["content"]
+        assert not {"parent_id", "archived", "locked", "type"}.intersection(campos)
+        self.proximo += 1
+        meta = {
+            "archived": False,
+            "locked": False,
+            "archive_timestamp": "2026-12-12T21:00:00+00:00",
+            "auto_archive_duration": campos.pop("auto_archive_duration", 1440),
+        }
+        item = dict(campos, parent_id=pai, type=11, id=str(self.proximo), thread_metadata=meta)
+        guild["threads"].append(item)
+        return copy.deepcopy(item)
 
     async def get_from_cdn(self, url):
         if "soundboard-sounds" in url:
@@ -70,12 +108,24 @@ class Transporte(HTTPClient):
             if chave in self.invisiveis:
                 raise discord.Forbidden(SimpleNamespace(status=403, reason=""), "Forbidden")
             for guild in self.guilds.values():
+                for topico in guild["threads"]:
+                    if topico["id"] == chave:
+                        assert route.method == "PATCH"
+                        for k, v in kwargs["json"].items():
+                            if k in ("archived", "locked", "auto_archive_duration"):
+                                topico["thread_metadata"][k] = v
+                            else:
+                                topico[k] = v
+                        return copy.deepcopy(topico)
                 for canal in guild["channels"]:
                     if canal["id"] == chave:
+                        if partes[2:3] == ["threads"]:
+                            return self._topicos(guild, chave, route.method, kwargs)
                         if route.method == "DELETE":
                             guild["channels"].remove(canal)
                         elif route.method == "PATCH":
-                            canal.update(kwargs["json"])
+                            canal.update(copy.deepcopy(kwargs["json"]))
+                            self._etiquetas(canal)
                         return copy.deepcopy(canal)
             raise discord.NotFound(SimpleNamespace(status=404, reason=""), {"code": 10003})
         guild = self.guilds[partes[1]]
@@ -87,6 +137,13 @@ class Transporte(HTTPClient):
                         guild[campo] = "novo_hash"
             return copy.deepcopy(guild)
         recurso = partes[2]
+        if recurso == "threads":
+            assert partes[3] == "active" and route.method == "GET"
+            return {
+                "threads": copy.deepcopy(
+                    [t for t in guild["threads"] if not t["thread_metadata"]["archived"]]
+                )
+            }
         if recurso == "members":
             roles = [guild["roles"][1]["id"]] if int(partes[3]) == BOT else guild.get("cargos_autor", [])
             return {"user": {"id": partes[3]}, "roles": roles}
@@ -100,7 +157,13 @@ class Transporte(HTTPClient):
             return copy.deepcopy([i for i in itens if i["id"] not in self.invisiveis])
         if route.method == "POST":
             self.proximo += 1
-            novo = {identificador: str(self.proximo), "position": 1, **kwargs["json"]}
+            novo = {identificador: str(self.proximo), "position": 1, **copy.deepcopy(kwargs["json"])}
+            if recurso == "roles":
+                for anterior in itens:
+                    if anterior["id"] != guild["id"]:
+                        anterior["position"] += 1
+            if recurso == "channels":
+                self._etiquetas(novo)
             if recurso == "emojis":
                 novo["animated"] = novo["image"].startswith("data:image/gif")
             itens.append(novo)
@@ -1369,3 +1432,459 @@ class SincronizacaoTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual({etapa.chave for etapa, _ in lote.falhas}, {"80", "81", "82"})
         self.assertEqual([c["name"] for c in self.b["channels"]], ["geral", "livre"])
         self.assertFalse(p.vinculo.pendentes)
+
+    def _cargo(self, lado, ident, nome, posicao, gerido=False):
+        item = {"id": str(ident), "name": nome, "position": posicao, "permissions": "0", "managed": gerido}
+        lado["roles"].append(item)
+        return item
+
+    async def test_cargos_intercalados_hierarquia_real_e_reverso(self):
+        for numero, nome in enumerate(("Verde", "Verde escuro", "Azul escuro", "Staff"), 1):
+            self._cargo(self.a, 100 + numero, nome, numero)
+            self._cargo(self.b, 200 + numero, nome, (6, 4, 3, 1)[numero - 1])
+        local = self._cargo(self.b, 300, "Somente aqui", 2)
+        bot = self._cargo(self.b, 301, "Integração", 5, True)
+        for lado, n in ((self.a, 1040), (self.b, 2040)):
+            self._cargo(lado, n, "Acima do Osaka", 11)
+        p = await self.plano(A, B)
+        self.assertEqual(len(p.cargos_protegidos), 1)
+        self.assertIn(p.ordem_cargos, p.selecionadas())
+        detalhes = str(visual.detalhes(p, p.mudancas[p.ordem_cargos], 0)[0][0].content)
+        self.assertLess(detalhes.index("Staff"), detalhes.index("Verde escuro"))
+        lote = await self.aplicar(p)
+        self.assertFalse(lote.falhas or lote.aviso)
+        self.assertEqual((local["position"], bot["position"]), (2, 5))
+        self.assertEqual([r["position"] for r in self.b["roles"][2:6]], [1, 3, 4, 6])
+        self.assertEqual({d["id"] for d in self.http.escritas[0][2]}, {"201", "202", "203", "204"})
+        self.assertEqual([m.chave for m in (await self.plano()).mudancas], ["300"])
+        self.b["roles"][2]["position"], self.b["roles"][3]["position"] = 3, 1
+        p = await self.plano()
+        self.assertNotIn(p.ordem_cargos, p.selecionadas())
+        painel = Painel(self.servico, AUTOR, p, "push")
+        self.assertIn("Ver ordem dos cargos", str(painel.to_components()))
+        painel._navegar(str(p.ordem_cargos), None)
+        painel.montar()
+        self.assertIn("Usar ordem da origem", str(painel.to_components()))
+        reverso = await self.plano(B)
+        self.assertIn(reverso.ordem_cargos, reverso.selecionadas())
+        self.assertFalse((await self.aplicar(reverso, {reverso.ordem_cargos})).falhas)
+        self.assertEqual([m.chave for m in (await self.plano()).mudancas], ["300"])
+
+    async def test_cargos_novos_fora_da_ordem_e_empate(self):
+        for ident, nome, posicao in [(55, "Verde", 1), (45, "Azul", 1), (60, "Staff", 7), (53, "Rosa", 1)]:
+            self._cargo(self.a, ident, nome, posicao)
+        self.assertFalse((await self.aplicar(await self.plano(A, B))).falhas)
+        self.assertEqual(
+            [d["name"] for acao, _, d in self.http.escritas if acao == "POST"],
+            ["Staff", "Azul", "Rosa", "Verde"],
+        )
+        self.assertFalse((await self.plano()).mudancas)
+
+    async def test_cargos_115_e_sucesso_sem_movimento(self):
+        self.b["roles"][1]["position"] = 116
+        for n in range(1, 116):
+            self._cargo(self.a, 1000 + n, f"cor_{n}", n)
+            self._cargo(self.b, 2000 + n, f"cor_{n}", 116 - n)
+        p = await self.plano(A, B)
+        original = self.http.request
+        tentativas = []
+
+        async def ignorar(route, **kwargs):
+            if route.method == "PATCH" and route.url.endswith("/roles"):
+                tentativas.append(kwargs["json"])
+                return copy.deepcopy(self.b["roles"])
+            return await original(route, **kwargs)
+
+        self.http.request = ignorar
+        lote = await self.aplicar(p)
+        self.assertEqual(len(tentativas), 2)
+        self.assertFalse(lote.feitos)
+        self.assertIn("não confirmou a ordem", lote.falhas[0][1])
+        self.assertEqual(tentativas[0], list(reversed(tentativas[1])))
+        self.http.request = original
+        self.assertFalse((await self.aplicar(await self.plano())).falhas)
+        self.assertFalse((await self.plano()).mudancas)
+
+    async def test_palco_forum_e_voz_com_e_sem_comunidade(self):
+        self.a.update(features=["COMMUNITY"], premium_tier=3)
+        self.b.update(features=[], premium_tier=0)
+        self.a["channels"].extend(
+            [
+                {"id": "50", "type": 4, "name": "Eventos"},
+                {"id": "51", "type": 13, "name": "Lo-Fi 24hrs", "parent_id": "50", "bitrate": 96000},
+                {
+                    "id": "52",
+                    "type": 2,
+                    "name": "Call Staffs",
+                    "parent_id": "50",
+                    "bitrate": 384000,
+                    "user_limit": 6,
+                },
+                {"id": "53", "type": 15, "name": "Propostas", "parent_id": "50"},
+            ]
+        )
+        p = await self.plano(A, B)
+        self.assertEqual({p.mudancas[i].chave for i in p.estrutura & p.selecionadas()}, {"50", "52"})
+        self.assertIn("Ative Comunidade", str(Painel(self.servico, AUTOR, p, "push").to_components()))
+        lote = await self.aplicar(p)
+        self.assertFalse(lote.falhas)
+        self.assertEqual(self.b["channels"][-1]["bitrate"], 96000)
+        self.assertEqual(self.b["channels"][-1]["user_limit"], 6)
+        self.assertFalse(any(m.item.canal == 2 for m in (await self.plano(B)).mudancas))
+        self.b["features"] = ["COMMUNITY"]
+        p = await self.plano()
+        self.assertFalse((await self.aplicar(p)).falhas)
+        palco = next(c for c in self.b["channels"] if c["type"] == 13)
+        self.assertEqual((palco["bitrate"], palco["parent_id"]), (64000, p.mapa["50"]))
+        self.assertEqual(sum(c["type"] == 15 for c in self.b["channels"]), 1)
+        self.assertFalse((await self.plano()).mudancas)
+        self.b["premium_tier"] = 3
+        p = await self.plano()
+        self.assertEqual([m.campos for m in p.mudancas], [("bitrate",)])
+        self.assertFalse((await self.aplicar(p)).falhas)
+        self.assertFalse((await self.plano(B)).mudancas)
+
+    async def test_sons_excedentes_e_lotacao_antecipada(self):
+        self.b["premium_tier"] = 0
+        self.a["soundboard-sounds"] = [{"sound_id": str(i), "name": f"som_{i}"} for i in range(70, 110)]
+        self.a["channels"].append({"id": "50", "name": "regras", "type": 0})
+        p = await self.plano(A, B)
+        self.assertEqual(sum(emojis.novo_som(p.mudancas[i]) for i in p.selecionadas()), 8)
+        painel = Painel(self.servico, AUTOR, p, "push")
+        self.assertIn("32** sem vaga", str(painel.to_components()))
+        with self.assertRaisesRegex(Aviso, "excede"):
+            await self.aplicar(p, set(range(len(p.mudancas))))
+        self.assertFalse(self.http.escritas)
+        original = self.http.request
+        tentativas = []
+
+        async def lotado(route, **kwargs):
+            if route.method == "POST" and route.url.endswith("/soundboard-sounds"):
+                tentativas.append(kwargs["json"])
+                raise discord.HTTPException(SimpleNamespace(status=400, reason=""), {"code": 30045})
+            return await original(route, **kwargs)
+
+        self.http.request = lotado
+        lote = await self.aplicar(p)
+        self.assertEqual(len(tentativas), 1)
+        self.assertEqual(len(lote.falhas), 8)
+        self.assertEqual(len(self.b["channels"]), 2)
+        self.assertIn("Sem vagas no painel de sons", str(visual.resultado(lote, p.destino).to_components()))
+        self.http.request = original
+        self.assertFalse((await self.aplicar(await self.plano())).falhas)
+        self.assertEqual(len(self.b["soundboard-sounds"]), 8)
+        self.assertFalse((await self.plano()).selecionadas())
+        self.a["soundboard-sounds"][0]["name"] = "atualizado"
+        self.assertFalse((await self.aplicar(await self.plano())).falhas)
+        self.assertEqual(self.b["soundboard-sounds"][0]["name"], "atualizado")
+        for nivel, libres in ((1, 16), (2, 28), (3, 40)):
+            self.b["premium_tier"] = nivel
+            self.assertEqual(emojis.vagas_sons((await self.plano()).destino), libres)
+
+    async def test_erros_50024_e_50035_exibem_causa_sem_imprimir_dados(self):
+        resposta = SimpleNamespace(status=400, reason="")
+        erro = discord.HTTPException(
+            resposta, {"code": 50035, "errors": {"bitrate": {"_errors": [{"message": "texto privado"}]}}}
+        )
+        self.assertIn("taxa de bits", motivo(erro))
+        self.assertNotIn("privado", motivo(erro))
+        self.assertIn("tipo de canal", motivo(discord.HTTPException(resposta, {"code": 50024})))
+
+    def _forum(self, lado, ident="51", nome="Propostas", tags=()):
+        lado.update(features=["COMMUNITY"])
+        forum = {
+            "id": ident,
+            "name": nome,
+            "type": 15,
+            "available_tags": [
+                {"name": nome_tag, "id": str(int(ident) * 100 + n), "moderated": False, "emoji_name": "⭐"}
+                for n, nome_tag in enumerate(tags)
+            ],
+        }
+        lado["channels"].append(forum)
+        return forum
+
+    def _topico(self, lado, ident="71", pai="51", nome="Eventos", arquivo=False, trancado=False, tags=()):
+        topico = {
+            "id": ident,
+            "parent_id": pai,
+            "type": 11,
+            "name": nome,
+            "applied_tags": list(tags),
+            "thread_metadata": {
+                "archived": arquivo,
+                "locked": trancado,
+                "auto_archive_duration": 4320,
+                "archive_timestamp": f"2026-11-02T00:00:00.{int(ident):06d}+00:00",
+            },
+            "rate_limit_per_user": 8,
+        }
+        lado["threads"].append(topico)
+        return topico
+
+    async def test_forum_ativo_arquivado_etiquetas_e_push_inverso(self):
+        self._forum(self.a, tags=["Ideia", "Concluído"])
+        self.b["features"] = ["COMMUNITY"]
+        self._topico(self.a, nome="@everyone Eventos", tags=["5100"])
+        self._topico(self.a, "72", nome="Old", arquivo=True, trancado=True, tags=["5101"])
+        self._topico(self.a, "73", nome="privado")["type"] = 12
+        self._topico(self.a, "74", pai="11", nome="comum")
+        p = await self.plano(A, B)
+        self.assertEqual(len(p.topicos), 2)
+        self.assertFalse(self.http.escritas)
+        painel = Painel(self.servico, AUTOR, p, "push")
+        painel._navegar("filtrar", "topicos")
+        painel.montar()
+        self.assertIn("Retirar tópicos", str(painel.to_components()))
+        self.assertNotIn("privado", str(painel.to_components()))
+        painel._navegar("sem_topicos", None)
+        self.assertFalse(p.topicos & painel.selecao)
+        painel._navegar("incluir_topicos", None)
+        self.assertTrue(p.topicos <= painel.selecao)
+        for i in p.topicos:
+            self.assertIn("Fórum", str(visual.detalhes(p, p.mudancas[i], 0)[0][0].content))
+        painel._navegar("revisar", None)
+        painel.montar()
+        self.assertIn("histórico fica na origem", str(painel.to_components()))
+        lote = await self.aplicar(p, painel.selecao)
+        self.assertFalse(lote.falhas or lote.aviso)
+        self.assertEqual(len(self.b["threads"]), 2)
+        self.assertEqual(len(self.b["channels"]), 2)
+        forum = self.b["channels"][-1]
+        posts = [
+            (partes, corpo)
+            for verbo, partes, corpo in self.http.escritas
+            if verbo == "POST" and partes[-1] == "threads"
+        ]
+        self.assertEqual(len(posts), 2)
+        self.assertNotEqual(forum["available_tags"][0]["id"], "5100")
+        for partes, corpo in posts:
+            self.assertEqual(partes[1], forum["id"])
+            self.assertEqual(corpo["message"]["allowed_mentions"], {"parse": []})
+            self.assertEqual(corpo["message"]["flags"], 4096)
+            self.assertNotIn("@everyone", corpo["message"]["content"])
+            tag = 1 if corpo["name"] == "Old" else 0
+            self.assertEqual(corpo["applied_tags"], [forum["available_tags"][tag]["id"]])
+        fechado = next(t for t in self.b["threads"] if t["name"] == "Old")
+        self.assertTrue(fechado["thread_metadata"]["archived"] and fechado["thread_metadata"]["locked"])
+        self.assertFalse((await self.plano()).mudancas)
+        self.assertFalse((await self.plano(B)).mudancas)
+        ativo = next(t for t in self.b["threads"] if t["name"] != "Old")
+        ativo["name"] = "Título novo"
+        self.assertFalse((await self.aplicar(await self.plano(B))).falhas)
+        self.assertEqual(self.a["threads"][0]["name"], "Título novo")
+        self.assertFalse((await self.plano()).mudancas)
+        self.assertEqual(len(self.b["threads"]), 2)
+
+    async def test_topicos_com_paginacao_duplicatas_e_forum_correto(self):
+        for lado, pai1, pai2 in ((self.a, "51", "52"), (self.b, "61", "62")):
+            self._forum(lado, pai1, "Ideias")
+            self._forum(lado, pai2, "Suporte")
+            self._topico(lado, pai1 + "1", pai1, "Avisos")
+            self._topico(lado, pai2 + "1", pai2, "Avisos")
+        for n in range(125):
+            self._topico(self.a, str(n + 1000), "51", f"Histórico {n}", True)
+        p = await self.plano(A, B)
+        self.assertEqual(len(p.topicos), 125)
+        self.assertEqual((p.mapa["511"], p.mapa["521"]), ("611", "621"))
+        self.assertEqual([k for k, _ in self.http.paginas].count("51"), 2)
+        self.assertEqual(len(p.topicos & p.selecionadas()), 125)
+        self.assertFalse(self.http.escritas)
+        self._topico(self.a, "71", "51", "Repetido")
+        self._topico(self.b, "72", "62", "Repetido")
+        self._topico(self.b, "73", "61", "Igual")
+        p = await self.plano()
+        self.assertIn(p.criacoes["71"], p.selecionadas())
+        self.assertEqual(p.candidatos(p.origem.itens["71"]), ["73"])
+
+    async def test_forum_incompleto_nao_apaga_nem_duplica(self):
+        self._forum(self.a)
+        self._forum(self.b, "61")
+        self._topico(self.a)
+        self._topico(self.b, "81", "61")
+        await self.plano(A, B)
+        self._topico(self.a, "72", nome="Depois")
+        self.http.invisiveis.add("61")
+        p = await self.plano()
+        self.assertFalse(p.selecionadas())
+        self.assertIn("histórico", p.mudancas[p.criacoes["72"]].bloqueio)
+        self.http.invisiveis.clear()
+        self.a["threads"].clear()
+        p = await self.plano()
+        self.assertFalse(any(m.acao == "excluir" for m in p.mudancas))
+        self.assertFalse(self.http.escritas)
+
+    async def test_forum_v5_existente_preserva_tags_locais(self):
+        self._forum(self.a)
+        self._forum(self.b, "61", tags=["Local"])
+        p = await self.plano(A, B)
+        # Simular o vínculo antigo que não guardava etiquetas nem tópicos.
+        for gid, k in ((A, "51"), (B, "61")):
+            p.vinculo.bases[gid][k].pop("available_tags")
+        self.servico.banco.salvar(p.vinculo)
+        self.a["channels"][-1]["available_tags"] = [{"id": "999", "name": "Novidade", "moderated": False}]
+        self._topico(self.a, tags=["999"])
+        p = await self.plano()
+        self.assertFalse((await self.aplicar(p)).falhas)
+        tags = self.b["channels"][-1]["available_tags"]
+        self.assertEqual([t["name"] for t in tags], ["Local", "Novidade"])
+        self.assertEqual(tags[0]["id"], "6100")
+        self.assertEqual(self.b["threads"][0]["applied_tags"], [tags[1]["id"]])
+        self.assertFalse((await self.plano()).mudancas)
+
+    async def test_429_ao_arquivar_e_reinicio_nao_repetem_o_post(self):
+        self._forum(self.a)
+        self._forum(self.b, "61")
+        self._topico(self.a, arquivo=True, trancado=True)
+        original = self.http.request
+        bloqueio = []
+
+        async def limitar_arquivo(route, **kwargs):
+            if route.method == "PATCH" and "archived" in kwargs["json"] and not bloqueio:
+                bloqueio.append(True)
+                raise discord.RateLimited(120)
+            return await original(route, **kwargs)
+
+        self.http.request = limitar_arquivo
+        lote = await self.suspender_apos_limite(await self.plano(A, B))
+        self.assertIn("topico", lote.esperas)
+        self.assertEqual(len(self.b["threads"]), 1)
+        self.reiniciar()
+        await asyncio.wait_for(self.servico.recuperacao, 2)
+        self.assertFalse(self.servico.banco.execucoes())
+        self.assertEqual(len(self.b["threads"]), 1)
+        self.assertTrue(self.b["threads"][0]["thread_metadata"]["archived"])
+        self.assertFalse((await self.plano()).mudancas)
+
+    async def test_sem_acesso_ao_historico_trava_apenas_forum_incompleto(self):
+        self._forum(self.a)
+        self._forum(self.b, "61")
+        self._topico(self.a)
+        self.a["channels"].append({"id": "52", "name": "Voz", "type": 2})
+        original = self.http.request
+
+        async def negar(route, **kwargs):
+            if route.url.endswith("/61/threads/archived/public"):
+                raise discord.Forbidden(SimpleNamespace(status=403, reason=""), {"code": 50013})
+            return await original(route, **kwargs)
+
+        self.http.request = negar
+        p = await self.plano(A, B)
+        self.assertEqual(p.destino.foruns_incompletos, {"61"})
+        self.assertIn("histórico", p.mudancas[p.criacoes["71"]].bloqueio)
+        self.assertIn("Leitura incompleta", str(Painel(self.servico, AUTOR, p, "link").to_components()))
+        self.assertFalse((await self.aplicar(p)).falhas)
+        self.assertFalse(self.b["threads"])
+        self.assertEqual(self.b["channels"][-1]["name"], "Voz")
+
+    async def test_topico_exige_revisao_quando_destino_tem_outros_acessos(self):
+        self._forum(self.a)["permission_overwrites"] = [{"id": A, "type": 0, "allow": "0", "deny": "1024"}]
+        self._forum(self.b, "61")
+        self._topico(self.a)
+        p = await self.plano(A, B)
+        self.assertFalse(p.selecionadas())
+        self.assertIn("acessos diferentes", p.mudancas[p.criacoes["71"]].aviso)
+        acesso = next(i for i, m in enumerate(p.mudancas) if "permission_overwrites" in m.campos)
+        self.assertFalse((await self.aplicar(p, {acesso})).falhas)
+        p = await self.plano()
+        self.assertIn(p.criacoes["71"], p.selecionadas())
+
+    async def test_forum_com_assunto_que_menciona_o_proprio_topico(self):
+        ident = "123456789012345678"
+        self._forum(self.a)["topic"] = f"Veja <#{ident}>"
+        self._topico(self.a, ident)
+        self.b["features"] = ["COMMUNITY"]
+        p = await self.plano(A, B)
+        lote = await self.aplicar(p)
+        self.assertFalse(lote.falhas or lote.aviso)
+        self.assertEqual(self.b["channels"][-1]["topic"], f"Veja <#{self.b['threads'][0]['id']}>")
+        self.assertFalse((await self.plano()).mudancas)
+
+    async def test_cargo_fora_da_hierarquia_nao_aparece_como_sincronizado(self):
+        self._cargo(self.a, 51, "Visitante", 1)
+        self._cargo(self.a, 52, "Mod", 2)
+        self._cargo(self.b, 61, "Visitante", 12)
+        self._cargo(self.b, 62, "Mod", 2)
+        p = await self.plano(A, B)
+        self.assertFalse(p.selecionadas())
+        self.assertTrue(any("Mova o cargo" in m.bloqueio for m in p.mudancas))
+        self.b["roles"][1]["position"] = 13
+        novo = await self.plano()
+        self.assertIn(novo.ordem_cargos, novo.selecionadas())
+        self.assertFalse((await self.aplicar(novo)).falhas)
+        self.assertFalse((await self.plano()).mudancas)
+
+    async def test_painel_v2_com_filtros_e_todas_as_filas(self):
+        self.a["icon"] = self.b["icon"] = "ativo"
+        self._forum(self.a)
+        self._forum(self.b, "61")
+        self.b["premium_tier"] = 0
+        for n in range(6):
+            self._cargo(self.a, 101 + n, f"cargo{n}", n + 1)
+            self._cargo(self.b, 201 + n, f"cargo{n}", n + 1)
+            self._topico(self.a, str(301 + n), nome=f"Evento {n}")
+            self.a["soundboard-sounds"].append({"sound_id": str(401 + n), "name": f"Som {n}"})
+            self.a["emojis"].append({"id": str(501 + n), "name": f"emoji{n}"})
+        await self.plano(A, B)
+        self.b["roles"][2]["position"] = 7
+        self.a["channels"].pop(0)
+        self.a["channels"].append({"id": "777", "type": 0, "name": "Novo"})
+        p = await self.plano()
+        painel = Painel(self.servico, AUTOR, p, "push")
+        painel.selecao.discard(p.criacoes["777"])
+        painel.selecao.update(i for i, m in enumerate(p.mudancas) if m.acao == "excluir")
+        for filtro in ("todas", "topicos", "sons", "cargos", "emojis", "canais"):
+            painel._navegar("filtrar", filtro)
+            painel.montar()
+            self.assertLessEqual(painel.total_children_count, 40)
+            self.assertLessEqual(painel.content_length(), 4000)
+            self.assertTrue(
+                all(
+                    len(linha.children) <= 5
+                    for linha in painel.walk_children()
+                    if isinstance(linha, discord.ui.ActionRow)
+                )
+            )
+        self.assertFalse(self.http.escritas)
+
+    async def test_arquivar_antes_de_criar_o_proximo_e_falha_parcial(self):
+        self._forum(self.a)
+        self._forum(self.b, "61")
+        self._topico(self.a, "72", nome="Recente")
+        self._topico(self.a, "71", nome="Antigo", arquivo=True)
+        original = self.http.request
+
+        async def ignorar_arquivo(route, **kwargs):
+            if route.method == "PATCH" and "archived" in kwargs["json"]:
+                retorno = await original(route, **kwargs)
+                retorno["thread_metadata"]["archived"] = False
+                self.b["threads"][0]["thread_metadata"]["archived"] = False
+                return retorno
+            return await original(route, **kwargs)
+
+        self.http.request = ignorar_arquivo
+        p = await self.plano(A, B)
+        lote = await self.aplicar(p)
+        self.assertEqual([v for v, _, _ in self.http.escritas], ["POST", "PATCH", "POST"])
+        self.assertEqual(len(lote.falhas), 1)
+        self.assertIn("trava pendente", str(visual.resultado(lote, p.destino).to_components()))
+        self.assertEqual(len(self.b["threads"]), 2)
+        p = await self.plano()
+        self.assertEqual([(m.acao, m.campos) for m in p.mudancas], [("editar", ("archived",))])
+        self.http.request = original
+        self.assertFalse((await self.aplicar(p, {0})).falhas)
+        self.assertTrue(self.b["threads"][0]["thread_metadata"]["archived"])
+        self.assertFalse((await self.plano()).mudancas)
+
+    async def test_vagas_de_cargos_esparsas_com_integracao_intermediaria(self):
+        self._cargo(self.a, 101, "Novato", 1)
+        self._cargo(self.a, 102, "Staff", 2)
+        self._cargo(self.b, 201, "Novato", 8)
+        self._cargo(self.b, 202, "Staff", 2)
+        self._cargo(self.b, 203, "Integração", 5, True)
+        lote = await self.aplicar(await self.plano(A, B))
+        self.assertFalse(lote.falhas)
+        self.assertEqual(
+            self.http.escritas[-1][2], [{"id": "201", "position": 2}, {"id": "202", "position": 8}]
+        )
+        self.assertFalse((await self.plano()).mudancas)

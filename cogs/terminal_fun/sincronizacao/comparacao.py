@@ -6,11 +6,11 @@ from dataclasses import dataclass, field, replace
 
 import discord
 
-from . import emojis
+from . import emojis, foruns
 from .estado import Item, Servidor, Vinculo
 
 REFERENCIA = re.compile(r"<(?:#|@&|a?:[A-Za-z0-9_]+:)([0-9]{15,20})>")
-ORDEM = {"cargo": 0, "categoria": 1, "emoji": 2, "canal": 3, "som": 4, "servidor": 5}
+ORDEM = {"cargo": 0, "categoria": 1, "emoji": 2, "canal": 3, "topico": 4, "som": 5, "servidor": 6}
 
 
 def fotografia(item: Item) -> dict:
@@ -28,7 +28,12 @@ def assinatura(item: Item):
 
 
 def _estilo_disponivel(item: Item, destino: Servidor) -> Item:
-    """Projetar só a aparência suportada. O inventário e as permissões ficam intactos."""
+    """Adapta a taxa de voz e a aparência dos cargos sem tocar na origem."""
+    if item.canal in (2, 13):
+        teto = 64000 if item.canal == 13 else destino.limite_bitrate
+        taxa = min(teto, max(8000, item.dados["bitrate"]))
+        if taxa != item.dados["bitrate"]:
+            return replace(item, dados=dict(item.dados, bitrate=taxa))
     if item.tipo != "cargo":
         return item
     dados = dict(item.dados)
@@ -40,10 +45,17 @@ def _estilo_disponivel(item: Item, destino: Servidor) -> Item:
     return replace(item, dados=dados) if dados != item.dados else item
 
 
-def _indice(servidor: Servidor):
+def _indice(servidor: Servidor, pais=None):
     indice = defaultdict(list)
     for chave, item in servidor.itens.items():
         if item.gerido or chave in (servidor.id, "perfil"):
+            continue
+        if item.tipo == "topico":
+            pai = item.dados["parent_id"]
+            if pais and pai in pais and pai not in servidor.foruns_incompletos:
+                indice[assinatura(item), item.nome.casefold(), pais[pai]].append(chave)
+            continue
+        if pais is not None:
             continue
         categoria = servidor.itens.get(item.dados.get("parent_id"))
         nome_pai = categoria.nome.casefold() if categoria else ""
@@ -53,11 +65,14 @@ def _indice(servidor: Servidor):
 
 def vincular(a: Servidor, b: Servidor) -> Vinculo:
     pares = {"perfil": "perfil", a.id: b.id}
-    esquerda, direita = _indice(a), _indice(b)
-    for criterio, ids in esquerda.items():
-        candidatos = direita.get(criterio, [])
-        if len(ids) == len(candidatos) == 1:
-            pares[ids[0]] = candidatos[0]
+    # Dois fóruns podem ter tópicos com o mesmo título. Vincular primeiro os pais.
+    for topicos in (False, True):
+        esquerda = _indice(a, pares if topicos else None)
+        direita = _indice(b, {k: k for k in pares.values()} if topicos else None)
+        for criterio, ids in esquerda.items():
+            candidatos = direita.get(criterio, [])
+            if len(ids) == len(candidatos) == 1:
+                pares[ids[0]] = candidatos[0]
     bases = {s.id: {k: fotografia(item) for k, item in s.itens.items()} for s in (a, b)}
     return Vinculo(a.id, b.id, pares, bases)
 
@@ -150,6 +165,12 @@ def _impedimento(m: Mudanca, destino: Servidor) -> str:
         if (m.dados.get("icon") or m.dados.get("unicode_emoji")) and "ROLE_ICONS" not in destino.recursos:
             return "O servidor de destino não aceita ícones nos cargos."
     if item.tipo in ("categoria", "canal"):
+        if m.acao == "criar" and item.canal in (13, 15) and "COMMUNITY" not in destino.recursos:
+            return foruns.COMUNIDADE
+        if m.acao == "criar" and item.canal == 5 and not destino.recursos.intersection({"COMMUNITY", "NEWS"}):
+            return "Ative Comunidade no destino para criar canais de anúncios."
+        if "available_tags" in m.campos and len(m.dados["available_tags"]) > 20:
+            return "O fórum de destino não tem espaço para todas as etiquetas."
         if not permissoes.manage_channels:
             return "O bot precisa da permissão Gerenciar canais."
         if (
@@ -160,6 +181,19 @@ def _impedimento(m: Mudanca, destino: Servidor) -> str:
             return "Para copiar os acessos, o bot precisa de Gerenciar cargos."
         if m.acao == "criar" and any(int(regra["deny"]) for regra in item.locais):
             return "Há restrições individuais ou de integrações. Revise os acessos na origem."
+    if item.tipo == "topico":
+        if m.acao == "criar" and not permissoes.send_messages:
+            return "O bot precisa de Enviar mensagens no fórum de destino."
+        if (
+            m.acao == "editar" or any(item.dados[c] for c in foruns.ESTADO)
+        ) and not permissoes.manage_threads:
+            return "O bot precisa de Gerenciar tópicos no destino."
+        if (
+            m.acao == "editar"
+            and destino.itens[m.alvo].dados["archived"]
+            and m.dados.get("archived") is not False
+        ):
+            return "Reabra o tópico de destino antes de editar."
     if item.tipo in ("som", "emoji"):
         if m.acao == "criar" and not permissoes.create_expressions:
             return "O bot precisa da permissão Criar expressões."
@@ -210,17 +244,50 @@ class Plano:
         self.estrutura = {
             i for i in self.criacoes.values() if self.mudancas[i].item.tipo in ("canal", "categoria")
         }
+        self.topicos = {i for i, m in enumerate(self.mudancas) if m.item.tipo == "topico"}
+        self.ordem_cargos = next(
+            (i for i, m in enumerate(self.mudancas) if m.acao == "ordenar" and m.chave == "cargo"), None
+        )
 
     def adaptacoes(self, m):
-        if m.item.tipo != "cargo" or m.acao not in ("criar", "editar"):
+        if m.acao not in ("criar", "editar"):
             return set()
         bruto = self.origem.itens[m.chave].dados
-        return {k for k in m.campos if bruto[k] != m.item.dados[k]}
+        return {
+            k
+            for k in m.campos
+            if k in ("icon", "unicode_emoji", "colors", "bitrate") and bruto[k] != m.item.dados[k]
+        }
 
     def candidatos(self, item: Item):
-        return self.livres.get(assinatura(item), [])
+        candidatos = self.livres.get(assinatura(item), [])
+        if item.tipo == "topico":
+            pai = self.mapa.get(item.dados["parent_id"])
+            return [k for k in candidatos if self.destino.itens[k].dados["parent_id"] == pai]
+        return candidatos
 
     def _adicionar(self, m):
+        if m.aplicavel and m.item.tipo == "topico":
+            origem = m.item.dados["parent_id"]
+            pai = self.mapa.get(origem)
+            if pai in self.destino.foruns_incompletos or (
+                pai and pai not in self.destino.itens and pai not in self.destino.ausencias
+            ):
+                m.bloqueio = foruns.LEITURA
+            elif pai not in self.destino.itens and "COMMUNITY" not in self.destino.recursos:
+                m.bloqueio = foruns.COMUNIDADE
+            elif m.acao == "editar" and self.destino.itens[m.alvo].dados["parent_id"] != pai:
+                m.bloqueio = "O tópico pertence a outro fórum. Confira o vínculo."
+            elif pai in self.destino.itens and not m.aviso:
+                forum = self.origem.itens[origem]
+                outro = self.destino.itens[pai]
+                acesso = traduzir(forum.dados, self.mapa)["permission_overwrites"]
+                if (
+                    forum.locais != outro.locais
+                    or acesso != outro.dados["permission_overwrites"]
+                    or forum.dados["nsfw"] != outro.dados["nsfw"]
+                ):
+                    m.aviso = "Os fóruns têm acessos diferentes. Confira quem verá o tópico."
         if m.aplicavel:
             m.bloqueio = _impedimento(m, self.destino)
         if m.aplicavel and any(
@@ -249,6 +316,13 @@ class Plano:
             if chave in self.origem.itens or alvo not in self.destino.itens:
                 continue
             item = self.destino.itens[alvo]
+            if item.tipo == "topico":
+                self._adicionar(
+                    Mudanca(
+                        "local", chave, alvo, item, bloqueio="Tópico ausente na origem. A cópia será mantida."
+                    )
+                )
+                continue
             m = Mudanca("excluir", chave, alvo, item)
             if chave not in self.origem.ausencias:
                 m.bloqueio = "Sem acesso à origem, o bot não pode confirmar a exclusão."
@@ -282,20 +356,33 @@ class Plano:
                 m.bloqueio = "Sem acesso ao item no destino."
             else:
                 m.aviso = "Este item foi apagado no destino. Uma nova cópia terá outro ID."
-        elif (assinatura(item), item.nome.casefold()) in self.nomes_livres:
+        elif (assinatura(item), item.nome.casefold()) in self.nomes_livres and (
+            item.tipo != "topico"
+            or any(
+                self.destino.itens[k].nome.casefold() == item.nome.casefold() for k in self.candidatos(item)
+            )
+        ):
             m.aviso = "Já existe um item com esse nome. Vincule os dois ou crie uma cópia."
         self._adicionar(m)
 
     def _edicoes(self, chave, item, alvo, outro):
         original, atual = self.base[chave], self.outra_base[alvo]
+        if item.canal == 15:
+            # Fóruns de vínculos da v5 já podem ter etiquetas e tópicos locais.
+            etiquetas = foruns.acrescentar(outro.dados["available_tags"], item.dados["available_tags"])
+            item = replace(item, dados=dict(item.dados, available_tags=etiquetas))
         dados = traduzir(item.dados, self.mapa)
         grupos = defaultdict(list)
         for campo, valor in dados.items():
             existente = outro.dados.get(campo)
             if valor == existente:
                 continue
+            if campo == "applied_tags" and sorted(s.casefold() for s in valor) == sorted(
+                s.casefold() for s in existente
+            ):
+                continue
             mudou_a = original.get(campo) != item.dados[campo]
-            mudou_b = atual.get(campo) != existente
+            mudou_b = campo in atual and atual[campo] != existente
             # No sentido inverso, uma adaptação feita pelo bot não é um pedido
             # de apagar o assunto, o ícone ou o gradiente do servidor original.
             if (
@@ -334,6 +421,8 @@ class Plano:
                 )
             elif campo in ("permissions", "permission_overwrites", "roles"):
                 aviso = "Confira quem ganha ou perde acesso."
+            elif item.tipo == "topico" and any(dados[k] != outro.dados[k] for k in foruns.ESTADO):
+                aviso = foruns.REVISAO_ESTADO
             elif item.tipo == "servidor":
                 aviso = "Confira como o servidor vai aparecer para os membros."
             grupos[aviso].append(campo)
@@ -359,6 +448,8 @@ class Plano:
         grupos = defaultdict(list)
         quantidades = defaultdict(int)
         novos_grupos = set()
+        acima = []
+        participantes = []
         novos = {m.chave for m in self.mudancas if m.acao == "criar" and m.aplicavel}
         for chave, item in self.origem.itens.items():
             if (item.tipo == "categoria" and tipo == "canal") or item.tipo == tipo:
@@ -368,11 +459,16 @@ class Plano:
                 grupo = grupo_ordem(item, self.mapa)
                 if alvo not in self.destino.itens:
                     if chave in novos:
+                        participantes.append(chave)
                         quantidades[grupo] += 1
                         novos_grupos.add(grupo)
                     continue
                 outro = self.destino.itens[alvo]
+                if outro.gerido or assinatura(outro) != assinatura(item):
+                    continue
+                participantes.append(chave)
                 if tipo == "cargo" and (outro.posicao, -int(alvo)) >= self.destino.hierarquia:
+                    acima.append(chave)
                     continue
                 quantidades[grupo] += 1
                 if grupo == grupo_ordem(outro):
@@ -387,6 +483,22 @@ class Plano:
                 mudou = True
                 if existente != ordenados(self.destino, desejada, self.outra_base):
                     aviso = "A ordem também mudou no destino."
+        if tipo == "cargo":
+            self.cargos_protegidos = acima
+            if acima:
+                # Os pares protegidos devem ficar no topo, na mesma ordem relativa.
+                # A parte editável continua disponível mesmo quando isso é impossível.
+                topo = ordenados(self.origem, participantes)[-len(acima) :]
+                if [self.mapa.get(k) for k in topo] != ordenados(self.destino, [self.mapa[k] for k in acima]):
+                    self._adicionar(
+                        Mudanca(
+                            "ordenar",
+                            "protegidos",
+                            None,
+                            Item("cargo", {"name": "Cargos acima do bot"}),
+                            bloqueio="Mova o cargo do bot acima dos cargos que deseja ordenar no destino.",
+                        )
+                    )
         if mudou or any(quantidades[g] > 1 for g in novos_grupos):
             rotulo = "Ordem dos cargos" if tipo == "cargo" else "Ordem dos canais"
             m = Mudanca("ordenar", tipo, None, Item(tipo, {"name": rotulo}), aviso=aviso)

@@ -28,6 +28,8 @@ class Item:
     # Exceções locais de membros e integrações ficam no próprio servidor.
     locais: list = field(default_factory=list)
     de_assinante: bool = False
+    # Os IDs das etiquetas são locais ao fórum. Não entram na comparação.
+    etiquetas: list = field(default_factory=list)
 
     @property
     def nome(self) -> str:
@@ -44,6 +46,9 @@ class Servidor:
     hierarquia: tuple[int, int] = (0, 0)
     ausencias: set[str] = field(default_factory=set)
     limite_emojis: int | None = None
+    limite_sons: int | None = None
+    limite_bitrate: int = 96000
+    foruns_incompletos: set[str] = field(default_factory=set)
 
     @property
     def nome(self):

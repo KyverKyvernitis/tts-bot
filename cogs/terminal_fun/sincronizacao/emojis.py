@@ -9,8 +9,9 @@ SEM_VAGAS = {
     "estatico": "Sem vagas para emojis estáticos.",
     "animado": "Sem vagas para emojis animados.",
     "assinante": "Sem vagas para emojis de assinantes.",
+    "som": "Sem vagas no painel de sons do destino.",
 }
-LOTACAO = {30008: "estatico", 30018: "animado", 30056: "assinante"}
+LOTACAO = {30008: "estatico", 30018: "animado", 30056: "assinante", 30045: "som"}
 
 
 def capacidade(guild):
@@ -25,6 +26,8 @@ def capacidade(guild):
 
 
 def tipo(item):
+    if item.tipo == "som":
+        return "som"
     if item.de_assinante:
         return "assinante"
     return "animado" if item.animado else "estatico"
@@ -32,6 +35,17 @@ def tipo(item):
 
 def novo(m):
     return m.item.tipo == "emoji" and m.acao == "criar"
+
+
+def novo_som(m):
+    return m.item.tipo == "som" and m.acao == "criar"
+
+
+def vagas_sons(destino):
+    if destino.limite_sons is None:
+        return None
+    ocupadas = sum(i.tipo == "som" for i in destino.itens.values())
+    return max(0, destino.limite_sons - ocupadas)
 
 
 def vagas(destino):
@@ -47,9 +61,11 @@ def vagas(destino):
 def excedentes(destino, candidatas):
     """Reservar só vagas livres agora. Exclusões são opcionais e acontecem por último."""
     livres = vagas(destino)
+    if (sons := vagas_sons(destino)) is not None:
+        livres["som"] = sons
     fora = set()
     for i, m in candidatas:
-        if not novo(m):
+        if not (novo(m) or novo_som(m)):
             continue
         grupo = tipo(m.item)
         if grupo in livres:

@@ -5,6 +5,7 @@ import re
 
 import discord
 
+from . import foruns
 from .emojis import capacidade
 from .estado import Aviso, Item, Servidor, Vinculo
 
@@ -125,14 +126,18 @@ def _canal(bruto, itens):
             default_thread_rate_limit_per_user=bruto.get("default_thread_rate_limit_per_user", 0),
             default_sort_order=bruto.get("default_sort_order"),
         )
+    etiquetas = []
     if tipo == 15:
         dados.update(default_forum_layout=bruto.get("default_forum_layout", 0))
+        etiquetas = bruto.get("available_tags") or []
+        dados["available_tags"] = foruns.definicoes(etiquetas)
     return Item(
         "categoria" if tipo == 4 else "canal",
         dados,
         canal=tipo,
         posicao=bruto.get("position", 0),
         locais=sorted(locais, key=lambda r: r["id"]),
+        etiquetas=etiquetas,
     )
 
 
@@ -192,6 +197,8 @@ def montar(guild, canais, emojis, sons, membro_bot):
     for bruto in sons:
         itens[str(bruto["sound_id"])] = _som(bruto)
     permissoes, hierarquia = _poderes(guild, membro_bot)
+    nivel = guild.get("premium_tier")
+    bitrate = {0: 96000, 1: 128000, 2: 256000, 3: 384000}.get(nivel, 96000)
     return Servidor(
         servidor,
         itens,
@@ -200,6 +207,8 @@ def montar(guild, canais, emojis, sons, membro_bot):
         permissoes,
         hierarquia,
         limite_emojis=capacidade(guild),
+        limite_sons={0: 8, 1: 24, 2: 36, 3: 48}.get(nivel),
+        limite_bitrate=384000 if "VIP_REGIONS" in guild.get("features", ()) else bitrate,
     )
 
 
@@ -215,6 +224,7 @@ async def ler(bot, guild):
     servidor = montar(guild, canais, emojis, sons["items"], membro_bot)
     if servidor.limite_emojis is None:
         servidor.limite_emojis = getattr(bot.get_guild(gid), "emoji_limit", None)
+    await foruns.ler(http, servidor)
     return servidor
 
 
