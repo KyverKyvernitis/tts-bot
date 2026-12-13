@@ -11,7 +11,7 @@ from dataclasses import dataclass
 import aiohttp
 import discord
 
-from . import emojis, foruns
+from . import emojis, foruns, onboarding
 from .comparacao import (
     ORDEM,
     Mudanca,
@@ -30,7 +30,7 @@ from .lote import Lote, fila
 
 logger = logging.getLogger(__name__)
 DESATUALIZADO = "Algo mudou desde a prévia. Abra `_cmd push` de novo para revisar."
-FALHAS_REDE = (aiohttp.ClientError, OSError, discord.HTTPException, discord.RateLimited)
+FALHAS_REDE = (aiohttp.ClientError, OSError, asyncio.TimeoutError, discord.HTTPException, discord.RateLimited)
 
 
 _CAMPOS = {
@@ -256,9 +256,12 @@ class Pedido:
     adiar: bool = False
     estado: tuple[str, ...] = ()
     cargos: OrdemCargos | None = None
+    perguntas: tuple[int, ...] = ()
 
 
 def _prioridade(m):
+    if onboarding.pertence(m):
+        return 2, len(ORDEM)
     if m.acao == "excluir":
         return 3, -ORDEM[m.item.tipo]
     if m.acao == "ordenar":
@@ -463,10 +466,112 @@ class Aplicacao:
                     p.destino.itens[alvo].posicao = p.outra_base[alvo]["_posicao"]
         return tipo, antes, depois
 
+    async def _enviar_onboarding(self, pedido):
+        p = self.plano
+        grupo = [self.pendentes[i] for i in pedido.perguntas]
+        if self.lote.falhas and any(m.acao == "excluir" or m.remocoes for m in grupo):
+            raise Aviso("Há exclusões no onboarding. Revise as falhas antes de aplicar.")
+        # Confere novamente os dois administradores, a configuração e as referências
+        # depois da criação de cargos/canais/emojis, inclusive após uma pausa.
+        origem, destino = await ler_par(self.bot, p.origem.id, p.destino.id, self.autor, so_onboarding=True)
+        if origem.onboarding != p.origem.onboarding or destino.onboarding != p.destino.onboarding:
+            raise Aviso(onboarding.MUDOU)
+        for m in grupo:
+            for k in onboarding.requisitos(m):
+                item = destino.itens.get(p.mapa.get(k))
+                if not item or not origem.itens.get(k) or item.tipo != origem.itens[k].tipo or item.gerido:
+                    raise Aviso("Confira os canais, cargos e emojis vinculados à pergunta.")
+        nova, campos = onboarding.preparar_envio(p, grupo)
+        onboarding.validar(destino, nova, campos)
+        if self.parar.is_set():
+            return None
+        # Guardar a configuração anterior e a intenção no mesmo commit do lote.
+        onboarding.iniciar_envio(p, self.lote.lote, grupo, nova)
+        await self._salvar(
+            (self.lote.lote, self.autor, self.destino, "backup", "onboarding", destino.onboarding, None)
+        )
+        if self.parar.is_set():
+            return None
+        pedido.enviado = True
+        try:
+            await self.http.edit_guild_onboarding(
+                self.destino, reason=self.razao, **onboarding.envio(nova, campos)
+            )
+        except FALHAS_REDE as erro:
+            if prazo(erro) or isinstance(erro, discord.HTTPException) and erro.status < 500:
+                raise
+            # Se a resposta se perdeu, verificar antes de considerar outro envio.
+            logger.warning("Push %s | fila=onboarding resposta incerta, conferindo", self.lote.lote)
+        try:
+            resultado = await onboarding.consultar(self.bot.http, destino.id)
+        except (Aviso, *FALHAS_REDE):
+            # Um 429 na verificação não deve repetir um PUT já aceito.
+            raise Aviso(onboarding.INCOMPLETO) from None
+        onboarding.conferir(nova, resultado)
+        return resultado
+
+    async def _receber_onboarding(self, pedido, tarefa):
+        p = self.plano
+        grupo = [self.pendentes[i] for i in pedido.perguntas]
+        registro = None
+        try:
+            retorno = tarefa.result()
+        except (Aviso, *FALHAS_REDE) as erro:
+            ate = prazo(erro)
+            if p.vinculo.pendentes.get("onboarding") == self.lote.lote and (
+                not pedido.enviado
+                or ate
+                or (isinstance(erro, discord.HTTPException) and 400 <= erro.status < 500)
+            ):
+                onboarding.encerrar_envio(p)
+            if ate:
+                self.lote.esperas["onboarding"] = ate
+                self.reler.add("onboarding")
+                logger.info("Push %s | fila=onboarding retomada=%.3f", self.lote.lote, ate)
+            else:
+                msg = motivo(erro)
+                if isinstance(erro, discord.HTTPException):
+                    if erro.code == 50013 or erro.status == 403:
+                        msg = onboarding.PERMISSAO
+                    elif erro.status == 400:
+                        msg = f"Confira as perguntas e os canais exigidos pelo Discord ({erro.code or 400})."
+                for i in pedido.perguntas:
+                    self._falhar(i, msg)
+                logger.warning(
+                    "Push %s | fila=onboarding falha=%s codigo=%s",
+                    self.lote.lote,
+                    type(erro).__name__,
+                    getattr(erro, "code", None),
+                )
+        else:
+            if retorno is None:
+                if p.vinculo.pendentes.get("onboarding") == self.lote.lote:
+                    onboarding.encerrar_envio(p)
+            else:
+                registro = (
+                    self.lote.lote,
+                    self.autor,
+                    self.destino,
+                    "editar",
+                    "onboarding",
+                    p.destino.onboarding,
+                    retorno,
+                )
+                onboarding.registrar(p, retorno)
+                for i in pedido.perguntas:
+                    self.lote.itens[i].estado = "feito"
+                    self.pendentes.pop(i)
+                logger.info("Push %s | fila=onboarding conferido itens=%d", self.lote.lote, len(grupo))
+        if self.lote.falhas:
+            self._propagar_falhas()
+        await self._salvar(registro)
+
     async def _requisitar(self, pedido):
         p, m = self.plano, pedido.m
         if self.parar.is_set():
             return None
+        if pedido.perguntas:
+            return await self._enviar_onboarding(pedido)
         if m.acao == "ordenar":
             return await self._ordenar(pedido)
         if m.acao == "excluir":
@@ -573,6 +678,9 @@ class Aplicacao:
 
     async def _receber(self, tarefa):
         pedido = self.ativos.pop(tarefa)
+        if pedido.perguntas:
+            await self._receber_onboarding(pedido, tarefa)
+            return
         i, m = pedido.indice, pedido.m
         grupo = fila(m)
         registro = None
@@ -659,6 +767,18 @@ class Aplicacao:
         p = self.plano
         ocupadas = {fila(pedido.m) for pedido in self.ativos.values()} | set(self.lote.esperas)
         escolhidas = []
+        perguntas = tuple(i for i, m in self.pendentes.items() if onboarding.pertence(m))
+        if perguntas and not self.ativos and "onboarding" not in ocupadas:
+            # Nunca disputar o PUT com uma criação ou remoção de dependência.
+            # Uma fila sem relação com a pergunta pode estar aguardando o Discord.
+            prontas = all(
+                p.mapa.get(k) in p.destino.itens for i in perguntas for k in p.obrigatorios(self.pendentes[i])
+            )
+            if prontas and all(
+                onboarding.pertence(m) or m.acao == "excluir" or fila(m) in self.lote.esperas
+                for m in self.pendentes.values()
+            ):
+                return [Pedido(perguntas[0], self.pendentes[perguntas[0]], perguntas=perguntas)]
         # Um assunto que espera por um emoji não impede organizar os canais.
         antes_da_ordem = {
             fila(m) for m in self.pendentes.values() if m.acao == "criar" or "parent_id" in m.campos
@@ -671,12 +791,15 @@ class Aplicacao:
             and {"permission_overwrites", "nsfw", "available_tags"}.intersection(m.campos)
         }
         for i, m in sorted(self.pendentes.items(), key=lambda x: _prioridade(x[1])):
+            if onboarding.pertence(m):
+                continue
             grupo = fila(m)
             if m.acao == "excluir":
                 # Última fase, em ordem inversa das dependências. Nunca ultrapassar
                 # uma exclusão limitada ou enviar várias remoções simultâneas.
                 if (
-                    grupo not in ocupadas
+                    not perguntas
+                    and grupo not in ocupadas
                     and not self.ativos
                     and all(x.acao == "excluir" for x in self.pendentes.values())
                 ):
@@ -694,6 +817,11 @@ class Aplicacao:
         return escolhidas
 
     async def _iniciar(self, prontos):
+        if prontos[0].perguntas:
+            pedido = prontos[0]
+            tarefa = asyncio.create_task(self._requisitar(pedido))
+            self.ativos[tarefa] = pedido
+            return
         if prontos[0].m.acao == "excluir" and self.lote.falhas:
             for i in list(self.pendentes):
                 self._falhar(i, "Exclusão suspensa. Revise as falhas primeiro.")

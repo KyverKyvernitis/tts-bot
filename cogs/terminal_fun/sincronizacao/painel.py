@@ -8,7 +8,7 @@ from collections import Counter
 import discord
 from discord import ui
 
-from . import emojis
+from . import emojis, onboarding
 from . import visual as v
 from .aplicacao import motivo
 from .estado import Aviso
@@ -145,6 +145,7 @@ class Painel(Vista):
         super().__init__(servico, autor, plano, modo)
         self.selecao = plano.selecionadas() if modo == "push" else set()
         self.retiradas = set()
+        self.antes_de_limpar = set()
         self.filtro = "todas"
         self.pagina = 0
         self.pagina_detalhe = 0
@@ -203,6 +204,7 @@ class Painel(Vista):
             ("topicos", "Tópicos de fórum", len(p.topicos)),
             ("sons", "Novos sons", sum(emojis.novo_som(m) for m in p.mudancas)),
             ("cargos", "Cargos", sum(m.item.tipo == "cargo" for m in p.mudancas)),
+            ("onboarding", "Onboarding", len(p.onboarding)),
         ):
             if total:
                 opcoes.append(
@@ -219,9 +221,11 @@ class Painel(Vista):
             itens.append(ui.ActionRow(Menu("filtrar", "Filtrar alterações", opcoes)))
         if not p.mudancas and not (p.origem.foruns_incompletos or p.destino.foruns_incompletos):
             itens.append(ui.TextDisplay("**Tudo em dia**\nOs itens vinculados já coincidem."))
-        if estrutura := v.previa_estrutura(p, self.selecao if push else None):
+        if self.filtro != "onboarding" and (
+            estrutura := v.previa_estrutura(p, self.selecao if push else None)
+        ):
             itens.append(estrutura)
-        if previa and self.filtro not in ("canais", "topicos", "cargos", "sons"):
+        if previa and self.filtro not in ("canais", "topicos", "cargos", "sons", "onboarding"):
             itens.append(previa)
         linhas = [
             (i, m)
@@ -237,6 +241,8 @@ class Painel(Vista):
             and emojis.novo_som(m)
             or self.filtro == "cargos"
             and m.item.tipo == "cargo"
+            or self.filtro == "onboarding"
+            and i in p.onboarding
         ]
         if self.filtro == "cargos":
             linhas.sort(key=lambda par: par[0] != p.ordem_cargos)
@@ -252,7 +258,7 @@ class Painel(Vista):
                 marca = " · indisponível"
             elif m.aviso and i not in self.selecao:
                 marca = " · revisar"
-            elif push and (i in p.estrutura or i in p.topicos and m.acao == "criar"):
+            elif push and (i in p.onboarding or i in p.estrutura or i in p.topicos and m.acao == "criar"):
                 dep = p.requisito_pendente(m, self.selecao)
                 if dep is not None:
                     marca = " · " + v.motivo_dependencia(p.mudancas[dep])
@@ -267,31 +273,44 @@ class Painel(Vista):
         acoes = [Botao("cancelar", "Cancelar" if push else "Fechar")]
         if push:
             atalhos = []
-            if p.ordem_cargos is not None and p.ordem_cargos not in self.selecao:
+            if (
+                self.filtro != "onboarding"
+                and p.ordem_cargos is not None
+                and p.ordem_cargos not in self.selecao
+            ):
                 atalhos.append(Botao(str(p.ordem_cargos), "Ver ordem dos cargos"))
-            if v.mudancas_de_ordem(p):
+            if self.filtro != "onboarding" and v.mudancas_de_ordem(p):
                 atalhos.append(Botao("so_ordem", "Só ordenar cargos"))
             if self.filtro == "topicos":
                 if p.topicos & self.selecao:
                     atalhos.append(Botao("sem_topicos", "Retirar tópicos"))
                 elif self._topicos_disponiveis():
                     atalhos.append(Botao("incluir_topicos", "Incluir tópicos disponíveis"))
-            if atalhos:
-                itens.append(ui.ActionRow(*atalhos))
-            exclusoes = sum(p.mudancas[i].acao == "excluir" for i in self.selecao)
+            exclusoes = sum(
+                (p.mudancas[i].acao == "excluir") + len(p.mudancas[i].remocoes) for i in self.selecao
+            )
             if exclusoes:
                 cor = v.VERMELHO
                 itens.append(ui.TextDisplay(f"**Exclusões na seleção · {exclusoes}**"))
             elif self.filtro in ("revisar", "pendente", "excluir"):
                 cor = v.AMBAR
-            if contagem["excluir"] and self.filtro != "excluir":
-                acoes.append(Botao("exclusoes", "Exclusões"))
-            if canais := p.canais_disponiveis(self.selecao):
-                acoes.append(Botao("incluir_canais", f"Incluir canais · {len(canais)}"))
+            if contagem["excluir"] and self.filtro not in ("excluir", "onboarding"):
+                atalhos.append(Botao("exclusoes", "Exclusões"))
+            if self.filtro != "onboarding" and (canais := p.canais_disponiveis(self.selecao)):
+                atalhos.append(Botao("incluir_canais", f"Incluir canais · {len(canais)}"))
             if self.retiradas:
-                acoes.append(Botao("restaurar", "Restaurar seleção"))
-            elif any(emojis.novo(p.mudancas[i]) for i in self.selecao):
-                acoes.append(Botao("sem_emojis", "Sem novos emojis"))
+                atalhos.append(Botao("restaurar", "Restaurar seleção"))
+            elif self.filtro != "onboarding" and any(emojis.novo(p.mudancas[i]) for i in self.selecao):
+                atalhos.append(Botao("sem_emojis", "Sem novos emojis"))
+            if len(atalhos) > 5:
+                # No filtro de tópicos o atalho de cargos continua em seu próprio filtro.
+                atalhos = [b for b in atalhos if b.acao != str(p.ordem_cargos)]
+            if atalhos:
+                itens.append(ui.ActionRow(*atalhos))
+            if self.selecao:
+                acoes.append(Botao("limpar", "Desmarcar tudo"))
+            elif self.antes_de_limpar:
+                acoes.append(Botao("desfazer_limpeza", "Restaurar seleção"))
             acoes.append(
                 Botao("revisar", f"Revisar {len(self.selecao)}", estilo=PRIMARIO, desativado=not self.selecao)
             )
@@ -311,14 +330,15 @@ class Painel(Vista):
         cor = v.AMBAR if m.aviso or m.bloqueio else v.AZUL
         if m.dados.get("colors") and not m.bloqueio:
             cor = m.dados["colors"]["primary_color"] or cor
-        if m.acao == "excluir":
+        if m.acao == "excluir" or m.remocoes:
             cor = v.VERMELHO
         candidatos = p.candidatos(m.item) if m.acao == "criar" and not m.alvo else []
         if self.pagina_pares is not None and candidatos:
             inicio = self.pagina_pares * 25
             opcoes = []
+            livres = onboarding.perguntas_livres(p) if m.item.tipo == "pergunta" else p.destino.itens
             for chave in candidatos[inicio : inicio + 25]:
-                item = p.destino.itens[chave]
+                item = livres[chave]
                 pai = p.destino.itens.get(item.dados.get("parent_id"))
                 local = pai.nome if pai else v.rotulo(item)
                 opcoes.append(
@@ -343,7 +363,10 @@ class Painel(Vista):
         acoes = [Botao("voltar", "Voltar")]
         dep = None
         if self.modo == "push" and (
-            self.indice in p.estrutura or self.indice in p.topicos and m.acao == "criar"
+            self.indice in p.onboarding
+            or self.indice in p.estrutura
+            or self.indice in p.topicos
+            and m.acao == "criar"
         ):
             dep = p.requisito_pendente(m, self.selecao)
             if dep is not None:
@@ -368,6 +391,8 @@ class Painel(Vista):
                 acoes.append(Botao("alternar", "Retirar da seleção"))
             elif m.acao == "excluir":
                 acoes.append(Botao("alternar", "Incluir exclusão", estilo=PERIGO))
+            elif m.remocoes and dep is None:
+                acoes.append(Botao("alternar", "Incluir com remoções", estilo=PERIGO))
             elif m.acao == "ordenar":
                 acoes.append(Botao("alternar", "Usar ordem da origem", estilo=PRIMARIO))
             elif dep is None:
@@ -414,8 +439,13 @@ class Painel(Vista):
         faltam = p.dependencias(self.selecao)
         contagem = Counter(m.acao for m in escolhidas)
         itens.append(ui.TextDisplay("  ·  ".join(f"{v.ACOES[k]} **{n}**" for k, n in contagem.items())))
-        if estrutura := v.previa_estrutura(p, self.selecao):
+        so_onboarding = bool(self.selecao) and self.selecao <= p.onboarding
+        if not so_onboarding and (estrutura := v.previa_estrutura(p, self.selecao)):
             itens.append(estrutura)
+        if self.selecao & p.onboarding:
+            nomes = [v.codigo(p.mudancas[i].item.nome, 40) for i in sorted(p.onboarding & self.selecao)]
+            extra = f" e mais {len(nomes) - 5}" if len(nomes) > 5 else ""
+            itens.append(ui.TextDisplay("**Onboarding**  ·  " + ", ".join(nomes[:5]) + extra))
         cor, estilo = v.AZUL, PRIMARIO
         excedentes = p.excedentes(self.selecao)
         if excedentes:
@@ -427,13 +457,15 @@ class Painel(Vista):
                     f"-# Fora da seleção · Novos emojis **{qtd}**  ·  Itens que dependem deles **{len(self.retiradas) - qtd}**"
                 )
             )
-        elif previa := v.previa_emojis(p, self.selecao):
+        elif not so_onboarding and (previa := v.previa_emojis(p, self.selecao)):
             itens.append(previa)
-        if excluir:
+        removidas = [nome for m in escolhidas for nome in m.remocoes]
+        if excluir or removidas:
             cor, estilo = v.VERMELHO, PERIGO
-            nomes = ", ".join(v.codigo(v.nome(m.item), 28) for m in excluir[:8])
-            if len(excluir) > 8:
-                nomes += f" e mais {len(excluir) - 8}"
+            alvos = [v.nome(m.item) for m in excluir] + [f"Opção · {nome}" for nome in removidas]
+            nomes = ", ".join(v.codigo(nome, 28) for nome in alvos[:8])
+            if len(alvos) > 8:
+                nomes += f" e mais {len(alvos) - 8}"
             itens.append(ui.TextDisplay(f"**Exclusão permanente**\n{nomes}"))
         if faltam:
             cor = v.AMBAR
@@ -465,6 +497,7 @@ class Painel(Vista):
                 return
             if acao == "associar":
                 self.retiradas.clear()
+                self.antes_de_limpar.clear()
                 selecionadas = {self.plano.mudancas[i].identidade for i in self.selecao}
                 self.plano = await self.servico.associar(self.plano, self.autor, self.indice, self.par)
                 self.selecao = {
@@ -504,7 +537,14 @@ class Painel(Vista):
             self.par = valor
         elif acao == "pares":
             self.pagina_pares = 0
+        elif acao == "limpar" and self.modo == "push" and self.selecao:
+            self.antes_de_limpar = self.selecao.copy()
+            self.selecao.clear()
+            self.retiradas.clear()
+        elif acao == "desfazer_limpeza" and self.modo == "push" and not self.selecao:
+            self.selecao, self.antes_de_limpar = self.antes_de_limpar, set()
         elif acao == "alternar":
+            self.antes_de_limpar.clear()
             self.retiradas.clear()
             self.selecao.symmetric_difference_update({self.indice})
             self.indice = None
@@ -514,12 +554,14 @@ class Painel(Vista):
             self.retiradas = self.selecao - manter
             self.selecao = manter
         elif acao == "incluir_canais":
+            self.antes_de_limpar.clear()
             self.selecao.update(self.plano.canais_disponiveis(self.selecao))
             self.pagina = 0
         elif acao == "sem_topicos":
             self.selecao.difference_update(self.plano.topicos)
             self.retiradas.clear()
         elif acao == "incluir_topicos":
+            self.antes_de_limpar.clear()
             self.selecao.update(self._topicos_disponiveis())
         elif acao == "restaurar":
             self.selecao.update(self.retiradas)
@@ -534,7 +576,7 @@ class Painel(Vista):
             self.selecao = {self.plano.ordem_cargos}
             self.pagina_detalhe = 0
             self.confirmando = True
-        elif acao == "revisar":
+        elif acao == "revisar" and self.selecao:
             self.confirmando = True
         elif acao == "voltar":
             if self.selecao_anterior is not None:

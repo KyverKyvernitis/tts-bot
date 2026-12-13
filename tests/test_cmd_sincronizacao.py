@@ -137,6 +137,19 @@ class Transporte(HTTPClient):
                         guild[campo] = "novo_hash"
             return copy.deepcopy(guild)
         recurso = partes[2]
+        if recurso == "onboarding" and route.method == "GET":
+            return copy.deepcopy(
+                guild.get(
+                    "onboarding",
+                    {
+                        "guild_id": guild["id"],
+                        "enabled": False,
+                        "mode": 0,
+                        "prompts": [],
+                        "default_channel_ids": [],
+                    },
+                )
+            )
         if recurso == "threads":
             assert partes[3] == "active" and route.method == "GET"
             return {

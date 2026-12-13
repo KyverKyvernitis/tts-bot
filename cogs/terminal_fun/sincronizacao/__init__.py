@@ -8,7 +8,7 @@ import sqlite3
 from contextlib import asynccontextmanager
 from pathlib import Path
 
-from . import emojis, visual
+from . import emojis, onboarding, visual
 from .acompanhamento import Acompanhamento
 from .aplicacao import DESATUALIZADO, FALHAS_REDE, Aplicacao, motivo
 from .comparacao import Plano, fotografia, vincular
@@ -193,9 +193,12 @@ class Sincronizacao:
             a, b = await ler_par(self.bot, plano.origem.id, plano.destino.id, autor, vinculo)
             if a != plano.origem or b != plano.destino:
                 raise Aviso(DESATUALIZADO)
-            vinculo.associar(a.id, m.chave, alvo)
-            vinculo.bases[a.id][m.chave] = fotografia(a.itens[m.chave])
-            vinculo.bases[b.id][alvo] = fotografia(b.itens[alvo])
+            if m.item.tipo == "pergunta":
+                onboarding.associar(plano, m.item, alvo)
+            else:
+                vinculo.associar(a.id, m.chave, alvo)
+                vinculo.bases[a.id][m.chave] = fotografia(a.itens[m.chave])
+                vinculo.bases[b.id][alvo] = fotografia(b.itens[alvo])
             await asyncio.to_thread(self.banco.salvar, vinculo)
             atualizado = Plano(vinculo, a, b)
             atualizado.espera_emojis = plano.espera_emojis
@@ -219,6 +222,19 @@ class Sincronizacao:
         if criado:
             vinculo = vincular(a, b)
             await asyncio.to_thread(self.banco.criar, vinculo)
+        elif a.onboarding is not None and b.onboarding is not None:
+            if not vinculo.onboarding:
+                # Completa vínculos antigos na primeira leitura válida.
+                async with self._reservar(Plano(vinculo, a, b)):
+                    onboarding.inicializar(vinculo, a, b)
+                    await asyncio.to_thread(self.banco.salvar, vinculo)
+            elif pendente := vinculo.onboarding.get("confirmacao"):
+                # O novo comando pode ter vindo do lado inverso do último envio.
+                x, y = (a, b) if pendente["origem"] == a.id else (b, a)
+                anterior = Plano(vinculo, x, y)
+                async with self._reservar(anterior):
+                    if onboarding.recuperar(anterior):
+                        await asyncio.to_thread(self.banco.salvar, vinculo)
         plano = Plano(vinculo, a, b)
         if any(emojis.novo(m) for m in plano.mudancas):
             limites = await asyncio.to_thread(self.banco.limites, destino)

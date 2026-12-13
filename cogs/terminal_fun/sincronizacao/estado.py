@@ -49,6 +49,8 @@ class Servidor:
     limite_sons: int | None = None
     limite_bitrate: int = 96000
     foruns_incompletos: set[str] = field(default_factory=set)
+    onboarding: dict | None = None
+    erro_onboarding: str = ""
 
     @property
     def nome(self):
@@ -64,6 +66,7 @@ class Vinculo:
     pendentes: dict[str, str] = field(default_factory=dict)
     codigo: str = field(default_factory=lambda: uuid.uuid4().hex)
     versao: int = 0
+    onboarding: dict = field(default_factory=dict)
 
     def outro(self, origem: str) -> str:
         if origem not in (self.a, self.b):
@@ -127,7 +130,12 @@ class Banco:
     @staticmethod
     def _json(vinculo):
         return json.dumps(
-            {"pares": vinculo.pares, "bases": vinculo.bases, "pendentes": vinculo.pendentes},
+            {
+                "pares": vinculo.pares,
+                "bases": vinculo.bases,
+                "pendentes": vinculo.pendentes,
+                "onboarding": vinculo.onboarding,
+            },
             ensure_ascii=False,
             separators=(",", ":"),
         )

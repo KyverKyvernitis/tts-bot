@@ -5,7 +5,7 @@ import re
 
 import discord
 
-from . import foruns
+from . import foruns, onboarding
 from .emojis import capacidade
 from .estado import Aviso, Item, Servidor, Vinculo
 
@@ -215,22 +215,29 @@ def montar(guild, canais, emojis, sons, membro_bot):
     )
 
 
-async def ler(bot, guild):
+async def ler(bot, guild, *, so_onboarding=False):
     gid = int(guild["id"])
     http = bot.http
-    canais, emojis, sons, membro_bot, cargos = await asyncio.gather(
+    leituras = [
         http.get_all_guild_channels(gid),
         http.get_all_custom_emojis(gid),
-        http.get_soundboard_sounds(gid),
         http.get_member(gid, bot.user.id),
         http.get_roles(gid),
-    )
+    ]
+    if not so_onboarding:
+        leituras.append(http.get_soundboard_sounds(gid))
+    canais, emojis, membro_bot, cargos, *sons = await asyncio.gather(*leituras)
     if {str(r["id"]) for r in guild["roles"]} != {str(r["id"]) for r in cargos}:
         raise Aviso("A lista de cargos mudou durante a leitura. Abra a prévia novamente.")
-    servidor = montar(dict(guild, roles=cargos), canais, emojis, sons["items"], membro_bot)
+    servidor = montar(dict(guild, roles=cargos), canais, emojis, sons[0]["items"] if sons else [], membro_bot)
+    if so_onboarding:
+        if not onboarding.suportado(servidor):
+            raise Aviso(onboarding.LEITURA)
+        servidor.onboarding = await onboarding.consultar(http, servidor.id)
+        return servidor
     if servidor.limite_emojis is None:
         servidor.limite_emojis = getattr(bot.get_guild(gid), "emoji_limit", None)
-    await foruns.ler(http, servidor)
+    await asyncio.gather(foruns.ler(http, servidor), onboarding.ler(http, servidor))
     return servidor
 
 
@@ -262,10 +269,12 @@ async def _ausencias(bot, a, b, vinculo: Vinculo):
             a.ausencias.add(chave)
 
 
-async def ler_par(bot, origem, destino, autor, vinculo=None):
+async def ler_par(bot, origem, destino, autor, vinculo=None, *, so_onboarding=False):
     a, b = await asyncio.gather(autorizar(bot, origem, autor), autorizar(bot, destino, autor))
-    esquerda, direita = await asyncio.gather(ler(bot, a), ler(bot, b))
-    if vinculo:
+    esquerda, direita = await asyncio.gather(
+        ler(bot, a, so_onboarding=so_onboarding), ler(bot, b, so_onboarding=so_onboarding)
+    )
+    if vinculo and not so_onboarding:
         await asyncio.gather(
             _ausencias(bot, esquerda, direita, vinculo), _ausencias(bot, direita, esquerda, vinculo)
         )
@@ -276,6 +285,8 @@ async def validar_exclusao(bot, origem, destino, m):
     """Consulta só o recurso prestes a ser apagado, sem reler os demais pares."""
     http = bot.http
     gid = int(destino.id)
+    if m.item.tipo in ("canal", "emoji", "cargo") and onboarding.suportado(destino):
+        await onboarding.validar_remocao(http, destino, m.alvo)
     if m.item.tipo in ("categoria", "canal"):
         if not await _canal_excluido(bot, origem.id, m.chave):
             raise Aviso("Confira o acesso ao canal na origem.")

@@ -9,7 +9,7 @@ import discord
 from discord import ui
 
 from .. import _progress_bar
-from . import emojis, foruns
+from . import emojis, foruns, onboarding
 from .comparacao import grupo_ordem, ordenados
 from .hierarquia import EMPATE_MANTIDO, EMPATE_RECUSADO, faixa_cargos, pares_ordenaveis
 from .inventario import CANAIS, url_midia
@@ -37,8 +37,25 @@ ACOES = {
     "excluir": "Excluir",
     "local": "Só no destino",
 }
-TIPOS = {"cargo": "Cargo", "emoji": "Emoji", "som": "Som", "servidor": "Servidor", "topico": "Tópico"}
+TIPOS = {
+    "cargo": "Cargo",
+    "emoji": "Emoji",
+    "som": "Som",
+    "servidor": "Servidor",
+    "topico": "Tópico",
+    "pergunta": "Pergunta",
+    "onboarding": "Onboarding",
+}
 CAMPOS = {
+    "title": "Título",
+    "type": "Formato",
+    "single_select": "Respostas",
+    "required": "Obrigatória",
+    "in_onboarding": "Exibição",
+    "options": "Opções",
+    "default_channel_ids": "Canais padrão",
+    "mode": "Modo",
+    "enabled": "Ativado",
     "name": "Nome",
     "icon": "Ícone",
     "banner": "Banner",
@@ -399,6 +416,8 @@ def _blocos(campo, texto):
 
 
 def detalhes(plano, m, pagina):
+    if onboarding.pertence(m):
+        return _detalhes_onboarding(plano, m, pagina)
     lado = plano.destino if m.acao in ("local", "excluir") else plano.origem
     chave = m.alvo if lado is plano.destino else m.chave
     titulo = f"## {ACOES[m.acao]} · {rotulo(m.item)}"
@@ -566,6 +585,8 @@ def resultado(lote, destino=None):
     ordens = {m.chave for m in lote.feitos if m.acao == "ordenar"}
     if "canal" in ordens:
         linhas.append("✓ Ordem dos canais e categorias")
+    if "perguntas" in ordens:
+        linhas.append("✓ Ordem das perguntas conferida")
     ordem = lote.ordem_cargos
     if "cargo" in ordens and ordem and len(ordem.pares) < 2:
         linhas.append("Menos de dois cargos vinculados ao alcance do bot. Nenhuma posição alterada.")
@@ -642,3 +663,109 @@ def resultado(lote, destino=None):
     vista = ui.LayoutView(timeout=None)
     vista.add_item(ui.Container(*itens, accent_color=cor))
     return vista
+
+
+def _campo_entrada(campo, valor, servidor):
+    if campo in ("default_channel_ids", "channel_ids", "role_ids"):
+        return ", ".join(nome(servidor.itens[k]) if k in servidor.itens else k for k in valor) or "Nenhum"
+    if campo == "mode":
+        return "Avançado" if valor else "Padrão"
+    if campo == "type":
+        return "Lista suspensa" if valor else "Botões"
+    if campo == "single_select":
+        return "Uma" if valor else "Várias"
+    if campo == "in_onboarding":
+        return "Na entrada" if valor else "Só em Canais e cargos"
+    return _valor(campo, valor, servidor)
+
+
+def _alteracao(linhas, rotulo, novo, anterior=None):
+    if anterior is None:
+        linhas.extend(_blocos(rotulo, novo))
+    elif len(novo) + len(anterior) > 100:
+        linhas.extend(_blocos(rotulo + " · antes", anterior))
+        linhas.extend(_blocos(rotulo + " · depois", novo))
+    else:
+        linhas.append(f"**{rotulo}**  {codigo(anterior, 100)} → {codigo(novo, 100)}")
+
+
+def _respostas(p, pergunta, anterior, linhas):
+    pares = onboarding.mapas(p)[1].get(pergunta["id"], {})
+    antigas = onboarding.por_id(anterior["options"]) if anterior else {}
+    for op in pergunta["options"]:
+        alvo = pares.get(op["id"])
+        antes = antigas.get(alvo)
+        depois = onboarding.traduzir_opcao(op, p.mapa, p.destino)
+        dif = []
+        for campo, rotulo in (
+            ("title", "Nome"),
+            ("description", "Descrição"),
+            ("channel_ids", "Canais"),
+            ("role_ids", "Cargos"),
+        ):
+            if not antes and (campo == "title" or not op[campo]):
+                continue
+            if antes and antes[campo] == depois[campo]:
+                continue
+            novo = _campo_entrada(campo, op[campo], p.origem)
+            velho = _campo_entrada(campo, antes[campo], p.destino) if antes else None
+            _alteracao(dif, rotulo, novo, velho)
+        velho_emoji = (antes["emoji_id"] or antes["emoji_name"]) if antes else None
+        if velho_emoji != (depois["emoji_id"] or depois["emoji_name"]):
+            _alteracao(
+                dif,
+                "Emoji",
+                op["emoji_name"] or op["emoji_id"] or "Nenhum",
+                (antes["emoji_name"] or velho_emoji or "Nenhum") if antes else None,
+            )
+        if dif or not antes:
+            linhas.append(("✏️ " if antes else "➕ ") + codigo(op["title"], 110))
+            linhas.extend(dif)
+    if anterior:
+        existentes, meta = onboarding.ordem_comum(onboarding.por_id(pergunta["options"]), antigas, pares)
+        if meta != existentes:
+            _alteracao(
+                linhas,
+                "Ordem das opções",
+                " → ".join(antigas[k]["title"] for k in meta),
+                " → ".join(antigas[k]["title"] for k in existentes),
+            )
+
+
+def _detalhes_onboarding(p, m, pagina):
+    titulo = f"## {ACOES[m.acao]} · {rotulo(m.item)}\n{codigo(m.item.nome, 110)}"
+    linhas = []
+    if m.bloqueio or m.aviso:
+        linhas.append("**" + (m.bloqueio or m.aviso) + "**")
+    if m.acao == "ordenar":
+        atuais = m.item.dados["atual"]
+        nomes = onboarding.por_id(p.destino.onboarding["prompts"])
+        for pos, chave in enumerate(m.item.dados["desejada"], 1):
+            antes = atuais.index(chave) + 1
+            if antes != pos:
+                linhas.append(f"**{antes} → {pos}**  ·  {codigo(nomes[chave]['title'], 100)}")
+    elif m.acao == "excluir":
+        linhas.append(f"A pergunta e suas {len(m.item.dados['options'])} opções serão removidas.")
+    elif m.acao in ("criar", "editar"):
+        anterior = None
+        if m.acao == "editar":
+            anterior = p.destino.onboarding
+            if m.item.tipo == "pergunta":
+                anterior = onboarding.por_id(anterior["prompts"])[m.alvo]
+        for k in m.campos:
+            if k == "options":
+                _respostas(p, m.item.dados, anterior, linhas)
+                linhas.extend("➖ " + codigo(t, 110) for t in m.remocoes)
+            elif not (k == "title" and not anterior):
+                _alteracao(
+                    linhas,
+                    CAMPOS[k],
+                    _campo_entrada(k, m.item.dados[k], p.origem),
+                    _campo_entrada(k, anterior[k], p.destino) if anterior else None,
+                )
+    paginas = [titulo]
+    for linha_detalhe in linhas:
+        if len(paginas[-1]) + len(linha_detalhe) > 950:
+            paginas.append(titulo)
+        paginas[-1] += "\n" + linha_detalhe
+    return [ui.TextDisplay(paginas[pagina])], len(paginas)

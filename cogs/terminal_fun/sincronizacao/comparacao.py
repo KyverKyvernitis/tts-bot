@@ -6,7 +6,7 @@ from dataclasses import dataclass, field, replace
 
 import discord
 
-from . import emojis, foruns
+from . import emojis, foruns, onboarding
 from .estado import Item, Servidor, Vinculo
 
 REFERENCIA = re.compile(r"<(?:#|@&|a?:[A-Za-z0-9_]+:)([0-9]{15,20})>")
@@ -74,7 +74,9 @@ def vincular(a: Servidor, b: Servidor) -> Vinculo:
             if len(ids) == len(candidatos) == 1:
                 pares[ids[0]] = candidatos[0]
     bases = {s.id: {k: fotografia(item) for k, item in s.itens.items()} for s in (a, b)}
-    return Vinculo(a.id, b.id, pares, bases)
+    vinculo = Vinculo(a.id, b.id, pares, bases)
+    onboarding.inicializar(vinculo, a, b)
+    return vinculo
 
 
 def referencias(dados: dict) -> set[str]:
@@ -118,6 +120,7 @@ class Mudanca:
     campos: tuple[str, ...] = ()
     aviso: str = ""
     bloqueio: str = ""
+    remocoes: tuple[str, ...] = ()
 
     @property
     def grupo(self):
@@ -135,7 +138,7 @@ class Mudanca:
 
     @property
     def automatica(self):
-        return self.aplicavel and not self.aviso and self.acao != "excluir"
+        return self.aplicavel and not self.aviso and not self.remocoes and self.acao != "excluir"
 
     @property
     def identidade(self):
@@ -245,12 +248,13 @@ class Plano:
             i for i in self.criacoes.values() if self.mudancas[i].item.tipo in ("canal", "categoria")
         }
         self.topicos = {i for i, m in enumerate(self.mudancas) if m.item.tipo == "topico"}
+        self.onboarding = {i for i, m in enumerate(self.mudancas) if onboarding.pertence(m)}
         self.ordem_cargos = next(
             (i for i, m in enumerate(self.mudancas) if m.acao == "ordenar" and m.chave == "cargo"), None
         )
 
     def adaptacoes(self, m):
-        if m.acao not in ("criar", "editar"):
+        if m.acao not in ("criar", "editar") or onboarding.pertence(m):
             return set()
         bruto = self.origem.itens[m.chave].dados
         return {
@@ -260,6 +264,8 @@ class Plano:
         }
 
     def candidatos(self, item: Item):
+        if item.tipo == "pergunta":
+            return list(onboarding.perguntas_livres(self))
         candidatos = self.livres.get(assinatura(item), [])
         if item.tipo == "topico":
             pai = self.mapa.get(item.dados["parent_id"])
@@ -336,6 +342,7 @@ class Plano:
 
         self._ordem("cargo")
         self._ordem("canal")
+        self.mudancas.extend(onboarding.comparar(self, Mudanca))
         # Priorizar emojis que liberam sons e assuntos de canais. A ordem
         # original desempata e continua valendo para os demais itens.
         usos = Counter(
@@ -523,11 +530,15 @@ class Plano:
         return selecao
 
     def obrigatorios(self, m):
+        if onboarding.pertence(m):
+            return onboarding.requisitos(m)
         # O canal pode nascer sem o assunto. Categoria e regras de acesso
         # precisam existir desde o POST inicial, inclusive no push inverso.
         return referencias(m.dados) if m.acao == "criar" else self.requisitos(m)
 
     def requisitos(self, m):
+        if onboarding.pertence(m):
+            return onboarding.requisitos(m)
         ids = referencias(m.dados)
         for chave in REFERENCIA.findall(m.dados.get("topic") or ""):
             if chave in self.origem.itens and not self.origem.itens[chave].gerido:

@@ -8,6 +8,7 @@ import time
 import uuid
 from dataclasses import asdict, dataclass, field
 
+from . import onboarding
 from .comparacao import Mudanca, Plano, grupo_ordem, ordenados
 from .estado import Aviso
 from .hierarquia import OrdemCargos
@@ -19,11 +20,14 @@ FILAS = {
     "emoji": "Emojis",
     "som": "Sons",
     "servidor": "Perfil",
+    "onboarding": "Onboarding",
 }
 REVISAO = "A prévia mudou. As alterações concluídas foram mantidas. Revise o restante com `_cmd push`."
 
 
 def fila(m):
+    if onboarding.pertence(m):
+        return "onboarding"
     return "canal" if m.item.tipo == "categoria" else m.item.tipo
 
 
@@ -42,7 +46,11 @@ def _ordem(lado, tipo, ids=None):
 def _selo(p: Plano, m: Mudanca, anteriores):
     # IDs estáveis e conteúdo dos campos aprovados. Índices mudam ao refazer o diff.
     # Na ordenação as criações do próprio lote podem deslocar as posições numéricas.
-    if m.acao == "ordenar":
+    if onboarding.pertence(m):
+        # A escrita pode reenviar a lista inteira. Verificar também os itens
+        # não selecionados antes de retomar uma execução suspensa.
+        dados = (p.origem.onboarding, p.destino.onboarding, m.alvo, m.campos, m.remocoes)
+    elif m.acao == "ordenar":
         dados = (_ordem(p.origem, m.chave), _ordem(p.destino, m.chave, anteriores))
     elif m.acao == "excluir":
         dados = (m.alvo, m.item.dados, m.item.locais, m.item.canal, m.item.animado)
@@ -171,12 +179,16 @@ class Lote:
         for n, etapa in enumerate(self.itens):
             if etapa.estado != "pendente":
                 continue
+            if etapa.fila == "onboarding" and p.vinculo.pendentes.get("onboarding") == self.lote:
+                raise Aviso("O envio do onboarding ficou sem confirmação. Confira com `_cmd link`.")
             if etapa.acao == "criar" and p.vinculo.pendentes.get(etapa.chave) == self.lote:
                 raise Aviso(
                     "Uma criação ficou sem confirmação. Confira o item em `_cmd push` antes de repetir."
                 )
             if etapa.selo not in possiveis:
-                if etapa.acao == "ordenar" and etapa.chave == "cargo" and self.ordem_cargos is not None:
+                if etapa.fila == "onboarding" or (
+                    etapa.acao == "ordenar" and etapa.chave == "cargo" and self.ordem_cargos is not None
+                ):
                     # Perder acesso a um cargo não transforma uma etapa parcial em sucesso.
                     raise Aviso(REVISAO)
                 if etapa.acao == "ordenar" and not any(
