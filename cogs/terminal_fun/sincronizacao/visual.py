@@ -11,6 +11,7 @@ from discord import ui
 from .. import _progress_bar
 from . import emojis, foruns
 from .comparacao import grupo_ordem, ordenados
+from .hierarquia import pares_ordenaveis
 from .inventario import CANAIS, url_midia
 from .lote import FILAS, fila
 
@@ -339,6 +340,19 @@ def _valor(campo, valor, lado):
     return str(valor)
 
 
+def mudancas_de_ordem(plano):
+    if plano.ordem_cargos is None or not plano.mudancas[plano.ordem_cargos].aplicavel:
+        return []
+    servidor = plano.destino
+    desejada = pares_ordenaveis(plano, servidor)
+    atual = ordenados(servidor, desejada)
+    return [
+        f"{codigo(nome(servidor.itens[a]), 31)} → {codigo(nome(servidor.itens[b]), 31)}"
+        for a, b in zip(reversed(atual), reversed(desejada))
+        if a != b
+    ]
+
+
 def _ordem(plano, tipo):
     lado = plano.origem
     chaves = [
@@ -483,6 +497,9 @@ def progresso(app, privado=False):
         feitos = sum(item.estado == "feito" for item in grupo_itens)
         falhas = sum(item.estado == "falha" for item in grupo_itens)
         status = f"**{nome_fila}**  ·  {feitos}/{total}"
+        if grupo == "cargo" and lote.ordem_cargos and feitos < total:
+            ordem = lote.ordem_cargos
+            status += f"\n-# Na posição certa · {ordem.certos}/{len(ordem.pares)}"
         if falhas:
             status += f"  ·  {falhas} com falha"
         if grupo in lote.esperas and not lote.cancelado:
@@ -534,9 +551,30 @@ def resultado(lote, destino=None):
         cor, titulo = AMBAR, "Push com pendências"
     else:
         cor, titulo = VERDE, "Push concluído"
-    contagem = Counter(m.acao for m in lote.feitos)
+    contagem = Counter(m.acao for m in lote.feitos if m.acao != "ordenar")
     resumo_acoes = "  ·  ".join(f"{GRUPOS[k][1]} {GRUPOS[k][0]} **{n}**" for k, n in contagem.items())
-    linhas = [f"## {titulo}", resumo_acoes or "Nenhuma alteração concluída."]
+    linhas = [f"## {titulo}"]
+    if resumo_acoes:
+        linhas.append(resumo_acoes)
+    ordens = {m.chave for m in lote.feitos if m.acao == "ordenar"}
+    if "canal" in ordens:
+        linhas.append("✓ Ordem dos canais e categorias")
+    ordem = lote.ordem_cargos
+    if "cargo" in ordens and ordem and len(ordem.pares) < 2:
+        linhas.append("Menos de dois cargos vinculados ao alcance do bot. Nenhuma posição alterada.")
+    elif "cargo" in ordens:
+        total = f"  ·  {ordem.certos}/{len(ordem.pares)}" if ordem else ""
+        linhas.append("✓ Ordem dos cargos conferida" + total)
+    elif ordem:
+        linhas.append(f"**Ordem dos cargos pendente**  ·  {ordem.certos}/{len(ordem.pares)} na posição certa")
+        if privado and ordem.isolados:
+            nomes = [
+                codigo(nome(destino.itens[k]), 32) if k in destino.itens else codigo(k)
+                for k in ordem.isolados
+            ]
+            linhas.append("Movimentos recusados · " + ", ".join(nomes[:3]))
+    if not lote.feitos and not ordem:
+        linhas.append("Nenhuma alteração concluída.")
     if incompletos := sum(t.falta_estado_topico for t in lote.itens):
         linhas.append(f"Tópicos criados com arquivamento ou trava pendente · **{incompletos}**")
     assuntos = sum(t.falta_assunto for t in lote.itens)

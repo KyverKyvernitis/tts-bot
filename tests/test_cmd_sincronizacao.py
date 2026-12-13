@@ -1888,3 +1888,280 @@ class SincronizacaoTests(unittest.IsolatedAsyncioTestCase):
             self.http.escritas[-1][2], [{"id": "201", "position": 2}, {"id": "202", "position": 8}]
         )
         self.assertFalse((await self.plano()).mudancas)
+
+    def _inverter_cargos(self, total=8, *, empate=False):
+        self.b["roles"][1]["position"] = 2 if empate else total + 1
+        for i in range(1, total + 1):
+            self._cargo(self.a, 1000 + i, f"cargo_{i}", i)
+            self._cargo(self.b, 2000 + i, f"cargo_{i}", 1 if empate else total + 1 - i)
+
+    def _simular_hierarquia(self, recusar=None):
+        """Simula o limite numérico e recalcula a hierarquia após mover um só cargo."""
+        original = self.http.request
+        envios = []
+
+        async def enviar(route, **kwargs):
+            if route.method != "PATCH" or not route.url.endswith("/roles"):
+                return await original(route, **kwargs)
+            dados = kwargs["json"]
+            cargos = self.b["roles"]
+            topo = cargos[1]["position"]
+            ordem = sorted(cargos[2:], key=lambda r: (r["position"], -int(r["id"])))
+            por_id = {r["id"]: r for r in ordem}
+            self.assertEqual(len(dados), len({r["id"] for r in dados}))
+            for d in dados:
+                self.assertIn(d["id"], por_id)
+                self.assertFalse(por_id[d["id"]].get("managed"))
+                self.assertGreater(d["position"], 0)
+                self.assertLess(d["position"], topo)
+            envios.append(copy.deepcopy(dados))
+            if recusar:
+                recusar(dados, len(envios))
+            if len(dados) == 1:
+                alterado = por_id[dados[0]["id"]]
+                ordem.remove(alterado)
+                ordem.insert(dados[0]["position"] - 1, alterado)
+                for i, cargo in enumerate(ordem, 1):
+                    cargo["position"] = i
+                cargos[1]["position"] = len(ordem) + 1
+                return copy.deepcopy(cargos)
+            return await original(route, **kwargs)
+
+        self.http.request = enviar
+        return envios
+
+    @staticmethod
+    def _negar_cargo(status=400):
+        erro = discord.Forbidden if status == 403 else discord.HTTPException
+        raise erro(SimpleNamespace(status=status, reason=""), {"code": 50013})
+
+    async def test_topo_2_e_115_cargos_empatados_sem_ultrapassar_bot(self):
+        self._inverter_cargos(115, empate=True)
+        envios = self._simular_hierarquia()
+        p = await self.plano(A, B)
+        lote = await self.aplicar(p)
+        self.assertFalse(lote.falhas or lote.aviso)
+        self.assertEqual(envios[0], [{"id": "2001", "position": 1}])
+        self.assertEqual(len(envios), 2)
+        self.assertEqual(lote.ordem_cargos.certos, 115)
+        self.assertIn("115/115", str(visual.resultado(lote).to_components()))
+        self.assertFalse((await self.plano()).mudancas)
+        self.assertFalse((await self.plano(B)).mudancas)
+
+    async def test_50013_reduz_pedido_confere_e_preserva_ids_locais(self):
+        self._inverter_cargos(12)
+        self.b["roles"][1]["position"] = 15
+        for r in self.b["roles"][2:]:
+            if r["position"] >= 6:
+                r["position"] += 2
+        self._cargo(self.b, 301, "Local", 6)
+        self._cargo(self.b, 302, "Integração", 7, True)
+
+        def limitar(dados, n):
+            if len(dados) > 4:
+                self._negar_cargo(400 if n == 1 else 403)
+
+        envios = self._simular_hierarquia(limitar)
+        lote = await self.aplicar(await self.plano(A, B))
+        self.assertFalse(lote.falhas or lote.aviso)
+        self.assertEqual(lote.ordem_cargos.certos, 12)
+        self.assertEqual(lote.ordem_cargos.recusas, 2)
+        self.assertEqual([len(d) for d in envios[:2]], [12, 6])
+        self.assertFalse(any(d["id"] in {"301", "302"} for ds in envios for d in ds))
+        self.assertEqual([r["position"] for r in self.b["roles"][-2:]], [6, 7])
+        self.assertIsNone((await self.plano()).ordem_cargos)
+
+    async def test_50013_recusa_individual_tem_nome_so_no_privado_e_poupa_demais(self):
+        self._inverter_cargos()
+
+        def barrar(dados, n):
+            if any(d["id"] == "2001" for d in dados):
+                self._negar_cargo()
+
+        envios = self._simular_hierarquia(barrar)
+        p = await self.plano(A, B)
+        lote = await self.aplicar(p)
+        self.assertEqual(len(lote.falhas), 1)
+        self.assertFalse(lote.feitos)
+        self.assertIn("50013", lote.falhas[0][1])
+        self.assertEqual(lote.ordem_cargos.isolados, ["2001"])
+        self.assertNotIn("cargo_1", str(visual.resultado(lote).to_components()))
+        self.assertIn("cargo_1", str(visual.resultado(lote, p.destino).to_components()))
+        self.assertLess(len(envios), 10)
+        self.assertEqual([r["position"] for r in self.b["roles"][2:]], [8, 1, 2, 3, 4, 5, 6, 7])
+        self.assertIsNotNone((await self.plano()).ordem_cargos)
+
+    async def test_50013_revogacao_entre_pedidos_interrompe_sem_segundo_patch(self):
+        self._inverter_cargos()
+
+        def revogar(dados, n):
+            self.b["roles"][1]["permissions"] = "0"
+            self._negar_cargo(403)
+
+        envios = self._simular_hierarquia(revogar)
+        lote = await self.aplicar(await self.plano(A, B))
+        self.assertEqual(len(envios), 1)
+        self.assertIn("Gerenciar cargos", lote.falhas[0][1])
+        self.assertFalse(lote.feitos)
+
+    async def test_50013_constante_nao_faz_tempestade_de_erros(self):
+        self._inverter_cargos(115)
+        envios = self._simular_hierarquia(lambda ds, n: self._negar_cargo())
+        lote = await self.aplicar(await self.plano(A, B))
+        self.assertLessEqual(len(envios), 5)
+        self.assertEqual(len(envios), len({json.dumps(d) for d in envios}))
+        self.assertEqual(len(lote.falhas), 1)
+        self.assertFalse(lote.feitos)
+        self.assertEqual(self.b["roles"][-1]["position"], 1)
+
+    async def test_429_apos_parte_dos_cargos_reinicia_sem_repetir_blocos(self):
+        self._inverter_cargos(14)
+
+        def limitar(dados, n):
+            if n == 1:
+                self._negar_cargo()
+            if n == 3:
+                raise discord.RateLimited(3100)
+
+        envios = self._simular_hierarquia(limitar)
+        p = await self.plano(A, B)
+        lote = await self.suspender_apos_limite(p)
+        self.assertGreater(lote.ordem_cargos.certos, 0)
+        self.assertLess(lote.ordem_cargos.certos, 14)
+        self.reiniciar()
+        await asyncio.wait_for(self.servico.recuperacao, 3)
+        self.assertFalse(self.servico.banco.execucoes())
+        self.assertEqual(envios[2], envios[3])
+        self.assertEqual(envios.count(envios[1]), 1)
+        self.assertFalse((await self.plano()).mudancas)
+
+    async def test_somente_ordem_exclui_criacoes_canais_cores_e_exclusoes(self):
+        self._inverter_cargos(15)
+        self.a["roles"][-1]["color"] = 42
+        self.a["channels"].append({"id": "777", "type": 0, "name": "outro"})
+        self._cargo(self.a, 500, "Novo", 16)
+        self.a["emojis"].append({"id": "313", "name": "Mais"})
+        p = await self.plano(A, B)
+        painel = Painel(self.servico, AUTOR, p, "push")
+        self.assertIn("Só ordenar cargos", str(painel.to_components()))
+        anterior = set(painel.selecao)
+        painel._navegar("so_ordem", None)
+        painel.montar()
+        self.assertEqual(painel.selecao, {p.ordem_cargos})
+        self.assertTrue(painel.confirmando)
+        self.assertIn("Aplicar ordem", str(painel.to_components()))
+        self.assertNotIn("Novo", str(painel.to_components()))
+        painel._navegar("avancar", None)
+        painel.montar()
+        self.assertLessEqual(painel.total_children_count, 40)
+        painel._navegar("voltar", None)
+        self.assertEqual(painel.selecao, anterior)
+        self.assertFalse(self.http.escritas)
+        painel._navegar("so_ordem", None)
+        lote = await self.aplicar(p, painel.selecao)
+        self.assertFalse(lote.falhas)
+        self.assertEqual([(m, r[-1]) for m, r, _ in self.http.escritas], [("PATCH", "roles")])
+        self.assertEqual(lote.ordem_cargos.certos, 15)
+        self.assertNotIn(
+            "Só ordenar cargos", str(Painel(self.servico, AUTOR, await self.plano(), "push").to_components())
+        )
+
+    async def test_ordem_canais_distinta_de_cargos_recusados(self):
+        self._inverter_cargos(5)
+        self._simular_hierarquia(lambda dados, n: self._negar_cargo())
+        self.a["channels"].append({"id": "33", "type": 0, "name": "chat", "position": 2})
+        self.b["channels"].append({"id": "44", "type": 0, "name": "chat", "position": 0})
+        self.b["channels"][0]["position"] = 1
+        p = await self.plano(A, B)
+        lote = await self.aplicar(p)
+        texto = str(visual.resultado(lote, p.destino).to_components())
+        self.assertIn("Ordem dos canais e categorias", texto)
+        self.assertIn("Ordem dos cargos pendente", texto)
+        self.assertNotIn("Ordem dos cargos conferida", texto)
+
+    async def test_troca_dupla_negada_tenta_um_movimento_abaixo_do_topo(self):
+        self._inverter_cargos(2)
+
+        def limitar(dados, n):
+            if len(dados) > 1:
+                self._negar_cargo(403)
+
+        envios = self._simular_hierarquia(limitar)
+        lote = await self.aplicar(await self.plano(A, B))
+        self.assertFalse(lote.falhas or lote.aviso)
+        self.assertEqual([len(d) for d in envios], [2, 1])
+        self.assertEqual(envios[-1], [{"id": "2001", "position": 1}])
+        self.assertFalse((await self.plano()).mudancas)
+
+    async def test_aplica_so_a_segunda_troca_apos_confirmacao_parcial(self):
+        self._inverter_cargos(4)
+        original = self.http.request
+        lotes = []
+
+        async def aplicar_so_extremos(route, **kwargs):
+            if route.method == "PATCH" and route.url.endswith("/roles"):
+                dados = kwargs["json"]
+                lotes.append(copy.deepcopy(dados))
+                if len(lotes) == 1:
+                    kwargs["json"] = [dados[0], dados[-1]]
+            return await original(route, **kwargs)
+
+        self.http.request = aplicar_so_extremos
+        lote = await self.aplicar(await self.plano(A, B))
+        self.assertFalse(lote.falhas)
+        self.assertEqual([len(d) for d in lotes], [4, 2])
+        self.assertEqual({d["id"] for d in lotes[1]}, {"2002", "2003"})
+        self.assertEqual(lote.ordem_cargos.certos, 4)
+
+    async def test_mudanca_externa_de_ordem_interrompe_retentativa(self):
+        self._inverter_cargos(6)
+
+        def alterar(dados, n):
+            self.b["roles"][2]["position"], self.b["roles"][3]["position"] = 5, 6
+            self._negar_cargo()
+
+        envios = self._simular_hierarquia(alterar)
+        lote = await self.aplicar(await self.plano(A, B))
+        self.assertEqual(len(envios), 1)
+        self.assertFalse(lote.feitos)
+        self.assertIn("hierarquia mudou", lote.falhas[0][1])
+
+    async def test_retry_de_cargos_exige_administrador_tambem_na_origem(self):
+        self._inverter_cargos(8)
+
+        def revogar(dados, n):
+            self.a["owner_id"] = "888"
+            self._negar_cargo(403)
+
+        envios = self._simular_hierarquia(revogar)
+        lote = await self.aplicar(await self.plano(A, B))
+        self.assertEqual(len(envios), 1)
+        self.assertFalse(lote.feitos)
+        self.assertIn("Administrador", lote.falhas[0][1])
+
+    async def test_empate_ate_o_topo_nao_envia_posicao_ilegal(self):
+        self.b["roles"][1]["position"] = 1
+        for n in range(1, 5):
+            self._cargo(self.a, 1000 + n, f"cor{n}", n)
+            self._cargo(self.b, int(B) + 1000 + n, f"cor{n}", 1)
+        p = await self.plano(A, B)
+        lote = await self.aplicar(p)
+        self.assertFalse(lote.feitos or self.http.escritas)
+        self.assertIn("empatadas", lote.falhas[0][1])
+
+    async def test_ordem_usa_rota_de_cargos_mesmo_se_posicao_no_servidor_desatualizada(self):
+        self._inverter_cargos(6)
+        original = self.http.request
+
+        async def posicoes_antigas(route, **kwargs):
+            resposta = await original(route, **kwargs)
+            if route.method == "GET" and route.url.endswith("/guilds/" + B):
+                for i, cargo in enumerate(resposta["roles"][2:], 1):
+                    cargo["position"] = i
+            return resposta
+
+        self.http.request = posicoes_antigas
+        p = await self.plano(A, B)
+        self.assertIsNotNone(p.ordem_cargos)
+        self.assertFalse((await self.aplicar(p)).falhas)
+        self.assertFalse((await self.plano()).mudancas)

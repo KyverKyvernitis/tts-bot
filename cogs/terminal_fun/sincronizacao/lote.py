@@ -6,10 +6,11 @@ import hashlib
 import json
 import time
 import uuid
-from dataclasses import dataclass, field
+from dataclasses import asdict, dataclass, field
 
 from .comparacao import Mudanca, Plano, grupo_ordem, ordenados
 from .estado import Aviso
+from .hierarquia import OrdemCargos
 
 FILAS = {
     "cargo": "Cargos",
@@ -90,6 +91,7 @@ class Lote:
     cancelado: bool = False
     suspenso: bool = False
     aviso: str = ""
+    ordem_cargos: OrdemCargos | None = None
 
     @classmethod
     def criar(cls, p, autor, selecao, mensagem=None):
@@ -125,6 +127,7 @@ class Lote:
                 "restantes": self.restantes,
                 "esperas": self.esperas,
                 "inicio": self.inicio,
+                "ordem_cargos": asdict(self.ordem_cargos) if self.ordem_cargos else None,
             },
             ensure_ascii=False,
             separators=(",", ":"),
@@ -134,7 +137,13 @@ class Lote:
     def ler(cls, dados, cancelado=False):
         campos = json.loads(dados)
         campos["itens"] = [Etapa(**item) for item in campos["itens"]]
+        if campos.get("ordem_cargos"):
+            campos["ordem_cargos"] = OrdemCargos(**campos["ordem_cargos"])
         return cls(**campos, cancelado=bool(cancelado))
+
+    def salvar_ordem(self, indice, plano, mudanca, ordem):
+        self.ordem_cargos = ordem
+        self.itens[indice].selo = _selo(plano, mudanca, set(self.anteriores))
 
     @property
     def feitos(self):
@@ -167,6 +176,9 @@ class Lote:
                     "Uma criação ficou sem confirmação. Confira o item em `_cmd push` antes de repetir."
                 )
             if etapa.selo not in possiveis:
+                if etapa.acao == "ordenar" and etapa.chave == "cargo" and self.ordem_cargos is not None:
+                    # Perder acesso a um cargo não transforma uma etapa parcial em sucesso.
+                    raise Aviso(REVISAO)
                 if etapa.acao == "ordenar" and not any(
                     m.acao == "ordenar" and m.chave == etapa.chave for m in p.mudancas
                 ):

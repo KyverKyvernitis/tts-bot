@@ -215,13 +215,16 @@ def montar(guild, canais, emojis, sons, membro_bot):
 async def ler(bot, guild):
     gid = int(guild["id"])
     http = bot.http
-    canais, emojis, sons, membro_bot = await asyncio.gather(
+    canais, emojis, sons, membro_bot, cargos = await asyncio.gather(
         http.get_all_guild_channels(gid),
         http.get_all_custom_emojis(gid),
         http.get_soundboard_sounds(gid),
         http.get_member(gid, bot.user.id),
+        http.get_roles(gid),
     )
-    servidor = montar(guild, canais, emojis, sons["items"], membro_bot)
+    if {str(r["id"]) for r in guild["roles"]} != {str(r["id"]) for r in cargos}:
+        raise Aviso("A lista de cargos mudou durante a leitura. Abra a prévia novamente.")
+    servidor = montar(dict(guild, roles=cargos), canais, emojis, sons["items"], membro_bot)
     if servidor.limite_emojis is None:
         servidor.limite_emojis = getattr(bot.get_guild(gid), "emoji_limit", None)
     await foruns.ler(http, servidor)

@@ -152,6 +152,7 @@ class Painel(Vista):
         self.pagina_pares = None
         self.par = None
         self.confirmando = False
+        self.selecao_anterior = None
         self.montar()
 
     def montar(self):
@@ -268,6 +269,8 @@ class Painel(Vista):
             atalhos = []
             if p.ordem_cargos is not None and p.ordem_cargos not in self.selecao:
                 atalhos.append(Botao(str(p.ordem_cargos), "Ver ordem dos cargos"))
+            if v.mudancas_de_ordem(p):
+                atalhos.append(Botao("so_ordem", "Só ordenar cargos"))
             if self.filtro == "topicos":
                 if p.topicos & self.selecao:
                     atalhos.append(Botao("sem_topicos", "Retirar tópicos"))
@@ -376,6 +379,33 @@ class Painel(Vista):
 
     def _confirmacao(self):
         p = self.plano
+        if self.selecao_anterior is not None:
+            itens = v.cabecalho(p, "Só ordenar cargos")
+            linhas = v.mudancas_de_ordem(p)
+            por_pagina = 8
+            inicio = self.pagina_detalhe * por_pagina
+            itens.append(
+                ui.TextDisplay(
+                    f"**{len(linhas)} posições mudam**  ·  Atual → Nova\n"
+                    + "\n".join(linhas[inicio : inicio + por_pagina])
+                    + "\n-# Do topo para a base. Nomes, permissões e canais ficam como estão."
+                )
+            )
+            if p.cargos_protegidos:
+                itens.append(ui.TextDisplay(f"-# Fora do alcance do bot · {len(p.cargos_protegidos)}"))
+            aviso = p.mudancas[p.ordem_cargos].aviso
+            if aviso:
+                itens.append(ui.TextDisplay(f"**{aviso}**"))
+            if len(linhas) > por_pagina:
+                itens.append(
+                    navegacao(
+                        self.pagina_detalhe, (len(linhas) + por_pagina - 1) // por_pagina, "recuar", "avancar"
+                    )
+                )
+            itens.append(
+                ui.ActionRow(Botao("voltar", "Voltar"), Botao("aplicar", "Aplicar ordem", estilo=PRIMARIO))
+            )
+            return itens, v.AMBAR if aviso else v.AZUL
         itens = v.cabecalho(p, "Revisão final")
         escolhidas = [p.mudancas[i] for i in sorted(self.selecao)]
         excluir = [m for m in escolhidas if m.acao == "excluir"]
@@ -492,9 +522,22 @@ class Painel(Vista):
         elif acao == "restaurar":
             self.selecao.update(self.retiradas)
             self.retiradas.clear()
+        elif (
+            acao == "so_ordem"
+            and self.modo == "push"
+            and not self.confirmando
+            and v.mudancas_de_ordem(self.plano)
+        ):
+            self.selecao_anterior = self.selecao.copy()
+            self.selecao = {self.plano.ordem_cargos}
+            self.pagina_detalhe = 0
+            self.confirmando = True
         elif acao == "revisar":
             self.confirmando = True
         elif acao == "voltar":
+            if self.selecao_anterior is not None:
+                self.selecao = self.selecao_anterior
+                self.selecao_anterior = None
             if self.pagina_pares is not None:
                 self.pagina_pares = self.par = None
             else:
@@ -515,9 +558,8 @@ class Painel(Vista):
                     "Acompanhe o push", "O progresso e o botão de cancelar ficam na mensagem do comando."
                 )
             )
-            lote = await self.servico.aplicar(
-                self.plano, self.autor, set(self.selecao), mensagem=self.publica
-            )
+            selecao = {self.plano.ordem_cargos} if self.selecao_anterior is not None else set(self.selecao)
+            lote = await self.servico.aplicar(self.plano, self.autor, selecao, mensagem=self.publica)
             # O resultado público já foi publicado. Só complementar a prévia privada
             # quando o token original ainda estiver válido.
             if time.monotonic() - inicio < 840:

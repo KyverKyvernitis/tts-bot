@@ -23,6 +23,7 @@ from .comparacao import (
     traduzir,
 )
 from .estado import Aviso, Banco, Servidor
+from .hierarquia import OrdemCargos, hierarquia
 from .inventario import autorizar, ler_par, montar, url_midia, validar_exclusao
 from .limites import Escritas, prazo
 from .lote import Lote, fila
@@ -216,13 +217,11 @@ def _confirmar_campos(plano, m, alvo, retorno):
         plano.outra_base[alvo][campo] = valor
 
 
-def _hierarquia(servidor):
-    ids = [k for k, item in servidor.itens.items() if item.tipo == "cargo" and k != servidor.id]
-    return ordenados(servidor, ids)
-
-
 def posicoes(plano: Plano, atual: Servidor, tipo: str):
     """Ordena os pares nas vagas que eles já ocupam. Mantém os itens sem par nas suas vagas."""
+    if tipo == "cargo":
+        movimento = OrdemCargos.iniciar(plano, atual).planejar(plano, atual)
+        return movimento.dados if movimento else []
     grupos = defaultdict(list)
     for chave, alvo in plano.mapa.items():
         a = plano.origem.itens.get(chave)
@@ -231,30 +230,15 @@ def posicoes(plano: Plano, atual: Servidor, tipo: str):
             continue
         if a.tipo != tipo and not (tipo == "canal" and a.tipo == "categoria"):
             continue
-        if tipo == "cargo" and (b.posicao, -int(alvo)) >= atual.hierarquia:
-            continue
         grupo = grupo_ordem(a, plano.mapa)
         if grupo == grupo_ordem(b):
             grupos[grupo].append(chave)
 
     mudancas = []
-    vagas = {}
-    if tipo == "cargo":
-        # A posição bruta pode se repetir. Conte também integrações e cargos locais
-        # na hierarquia, mas envie somente os IDs dos pares que o bot pode mover.
-        hierarquia = _hierarquia(atual)
-        vagas = {k: atual.itens[k].posicao for k in hierarquia}
-        if 0 in vagas.values() or len(set(vagas.values())) != len(vagas):
-            vagas = {k: n for n, k in enumerate(hierarquia, 1)}
     for ids in grupos.values():
         desejada = [plano.mapa[k] for k in ordenados(plano.origem, ids)]
         existente = ordenados(atual, desejada)
         if desejada == existente:
-            continue
-        if tipo == "cargo":
-            mudancas.extend(
-                {"id": chave, "position": vagas[vaga]} for chave, vaga in zip(desejada, existente)
-            )
             continue
         ultima = -1
         for chave, vaga in zip(desejada, existente):
@@ -271,6 +255,7 @@ class Pedido:
     enviado: bool = False
     adiar: bool = False
     estado: tuple[str, ...] = ()
+    cargos: OrdemCargos | None = None
 
 
 def _prioridade(m):
@@ -339,15 +324,20 @@ class Aplicacao:
 
     async def _ordenar(self, pedido):
         p = self.plano
-        guild = await autorizar(self.bot, p.destino.id, self.autor)
         tipo = pedido.m.chave
         # Ordenar cargos ou canais não depende da rota de emojis nem da de sons.
         gid = int(p.destino.id)
-        membro = await self.bot.http.get_member(gid, self.bot.user.id)
-        canais = await self.bot.http.get_all_guild_channels(gid) if tipo == "canal" else []
-        atual = montar(guild, canais, [], [], membro)
         if tipo == "cargo":
-            return await self._ordenar_cargos(pedido, guild, membro, atual)
+            _, guild, membro = await asyncio.gather(
+                autorizar(self.bot, p.origem.id, self.autor),
+                autorizar(self.bot, p.destino.id, self.autor),
+                self.bot.http.get_member(gid, self.bot.user.id),
+            )
+            return await self._ordenar_cargos(pedido, guild, membro)
+        guild = await autorizar(self.bot, p.destino.id, self.autor)
+        membro = await self.bot.http.get_member(gid, self.bot.user.id)
+        canais = await self.bot.http.get_all_guild_channels(gid)
+        atual = montar(guild, canais, [], [], membro)
         mudancas = posicoes(p, atual, tipo)
         antes = {d["id"]: atual.itens[d["id"]].posicao for d in mudancas}
         if mudancas and not self.parar.is_set():
@@ -356,37 +346,76 @@ class Aplicacao:
         depois = {d["id"]: d["position"] for d in mudancas}
         return atual, antes, depois
 
-    async def _ordenar_cargos(self, pedido, guild, membro, atual):
-        p = self.plano
-        mudancas = posicoes(p, atual, "cargo")
-        antes = {d["id"]: atual.itens[d["id"]].posicao for d in mudancas}
-        if not mudancas or self.parar.is_set():
-            return atual, antes, {}
-        ordem = iter(d["id"] for d in mudancas)
-        esperada = [next(ordem) if k in antes else k for k in _hierarquia(atual)]
+    async def _ordenar_cargos(self, pedido, guild, membro):
+        # Um passo por vez. O coordenador salva a sequência confirmada entre
+        # passos e a fila normal trata cancelamento, reinício e HTTP 429.
+        async def ler():
+            roles = await self.bot.http.get_roles(self.destino)
+            return montar(dict(guild, roles=roles), [], [], [], membro)
 
-        # O PATCH retorna a hierarquia inteira. Em caso de divergência, conferir
-        # via REST e tentar uma vez na ordem inversa, sem mover cargos extras.
-        for tentativa in range(2):
-            pedido.enviado = True
-            resposta = await self.http.move_role_position(self.destino, mudancas, reason=self.razao)
-            conferido = None
-            for leitura in range(2):
-                if leitura:
-                    resposta = await self.bot.http.get_roles(self.destino)
-                if not resposta or not all("position" in r and "permissions" in r for r in resposta):
-                    conferido = None
-                    continue
-                conferido = montar(dict(guild, roles=resposta), [], [], [], membro)
-                if _hierarquia(conferido) == esperada:
-                    return conferido, antes, {k: conferido.itens[k].posicao for k in antes}
-            if tentativa or self.parar.is_set() or conferido is None:
-                break
-            segunda = posicoes(p, conferido, "cargo")
-            if segunda != mudancas:
-                break
-            mudancas = list(reversed(segunda))
-        raise Aviso("O Discord não confirmou a ordem dos cargos. Confira a hierarquia e revise as posições.")
+        atual = await ler()
+        if self.lote.ordem_cargos is None:
+            anteriores = set(self.lote.anteriores)
+            previa = [k for k in hierarquia(self.plano.destino) if k in anteriores]
+            if [k for k in hierarquia(atual) if k in anteriores] != previa:
+                raise Aviso(DESATUALIZADO)
+        ordem = copy.deepcopy(self.lote.ordem_cargos) or OrdemCargos.iniciar(self.plano, atual)
+        pedido.cargos = ordem
+        movimento = ordem.planejar(self.plano, atual)
+        if movimento is None or self.parar.is_set():
+            return atual, {}, {}
+        dados = movimento.dados
+        logger.info(
+            "Push %s | ordem=cargos pares=%d corretos=%d topo_bot=%d maior_destino=%d enviar=%d tentativa=%d",
+            self.lote.lote,
+            len(ordem.pares),
+            ordem.certos,
+            atual.hierarquia[0],
+            max(d["position"] for d in dados),
+            len(dados),
+            ordem.passos + ordem.recusas + 1,
+        )
+        pedido.enviado = True
+        try:
+            resposta = await self.http.move_role_position(self.destino, dados, reason=self.razao)
+        except discord.HTTPException as erro:
+            if erro.code != 50013 or erro.status not in (400, 403):
+                raise
+            # Não repetir o lote negado. A próxima etapa relê cargos, permissões
+            # e hierarquia e só pode propor uma movimentação menor.
+            ordem.recusar(movimento)
+            logger.warning(
+                "Push %s | ordem=cargos codigo=50013 status=%d recusas=%d tamanho=%d cargo=%s",
+                self.lote.lote,
+                erro.status,
+                ordem.recusas,
+                len(dados),
+                dados[0]["id"] if len(dados) == 1 else "-",
+            )
+            return atual, {}, {}
+
+        conferido = None
+        if resposta and all("position" in r and "permissions" in r for r in resposta):
+            conferido = montar(dict(guild, roles=resposta), [], [], [], membro)
+        if not conferido or hierarquia(conferido) != movimento.esperada or movimento.esperada == ordem.meta:
+            # Confirmar o resultado final por uma leitura independente.
+            conferido = await ler()
+        ordem.conferir(movimento, conferido, atual)
+        alterados = [k for k in ordem.pares if atual.itens[k].posicao != conferido.itens[k].posicao]
+        antes = {k: atual.itens[k].posicao for k in alterados}
+        depois = {k: conferido.itens[k].posicao for k in alterados}
+        return conferido, antes, depois
+
+    async def _salvar_passo_cargos(self, pedido, resultado):
+        atual, antes, depois = resultado
+        p = self.plano
+        for alvo in pedido.cargos.pares:
+            p.destino.itens[alvo].posicao = atual.itens[alvo].posicao
+        self.lote.salvar_ordem(pedido.indice, p, pedido.m, pedido.cargos)
+        registro = None
+        if antes != depois:
+            registro = (self.lote.lote, self.autor, self.destino, "ordenar", "cargo", antes, depois)
+        await self._salvar(registro)
 
     def _confirmar_ordem(self, tipo, resultado):
         atual, antes, depois = resultado
@@ -559,6 +588,17 @@ class Aplicacao:
                 if m.acao == "criar":
                     self.plano.vinculo.pendentes.pop(m.chave, None)
             else:
+                if pedido.cargos is not None:
+                    if pedido.cargos.atual != pedido.cargos.meta:
+                        await self._salvar_passo_cargos(pedido, retorno)
+                        return
+                    self.lote.ordem_cargos = pedido.cargos
+                    logger.info(
+                        "Push %s | ordem=cargos confirmada pares=%d passos=%d",
+                        self.lote.lote,
+                        pedido.cargos.certos,
+                        pedido.cargos.passos,
+                    )
                 chave, antes, depois = self._confirmar(pedido, retorno)
                 registro = (self.lote.lote, self.autor, self.destino, m.acao, chave, antes, depois)
                 etapa = self.lote.itens[i]
