@@ -113,7 +113,11 @@ class Sincronizacao:
                     else:
                         if self.fechando:
                             return
-                        await self._rodar(Plano(vinculo, a, b, so_estrutura=lote.so_estrutura), lote, painel)
+                        await self._rodar(
+                            Plano(vinculo, a, b, so_estrutura=lote.so_estrutura, completo=lote.completo),
+                            lote,
+                            painel,
+                        )
                         return
                 await asyncio.to_thread(self.banco.encerrar, codigo, lote.lote)
                 await painel.finalizar(lote)
@@ -158,8 +162,6 @@ class Sincronizacao:
 
     async def aplicar(self, plano, autor, selecao, progresso=None, *, mensagem=None):
         async with self._reservar(plano):
-            if plano.so_estrutura != (plano.destino.id in plano.vinculo.destinos_estrutura):
-                raise Aviso(DESATUALIZADO)
             lote = Lote.criar(plano, autor, selecao, mensagem)
             return await self._rodar(plano, lote, Acompanhamento(mensagem), selecao, progresso)
 
@@ -214,25 +216,17 @@ class Sincronizacao:
                 vinculo.bases[a.id][m.chave] = fotografia(a.itens[m.chave])
                 vinculo.bases[b.id][alvo] = fotografia(b.itens[alvo])
             await asyncio.to_thread(self.banco.salvar, vinculo)
-            atualizado = Plano(vinculo, a, b, so_estrutura=plano.so_estrutura)
+            atualizado = Plano(vinculo, a, b, so_estrutura=plano.so_estrutura, completo=plano.completo)
             atualizado.espera_emojis = plano.espera_emojis
             return atualizado
 
     async def alternar_estrutura(self, plano, autor):
-        async with self._reservar(plano):
-            await self.validar(plano, autor)
-            vinculo = plano.vinculo
-            destinos = set(vinculo.destinos_estrutura)
-            ativo = not plano.so_estrutura
-            if ativo:
-                destinos.add(plano.destino.id)
-            else:
-                destinos.discard(plano.destino.id)
-            vinculo.destinos_estrutura = sorted(destinos)
-            await asyncio.to_thread(self.banco.salvar, vinculo)
-            novo = Plano(vinculo, plano.origem, plano.destino, so_estrutura=ativo)
-            novo.espera_emojis = plano.espera_emojis
-            return novo
+        await self.validar(plano, autor)
+        novo = Plano(
+            plano.vinculo, plano.origem, plano.destino, so_estrutura=not plano.so_estrutura, completo=True
+        )
+        novo.espera_emojis = plano.espera_emojis
+        return novo
 
     async def preparar(self, origem, autor, argumento, *, push=False):
         vinculo = await asyncio.to_thread(self.banco.carregar, origem)
@@ -265,7 +259,7 @@ class Sincronizacao:
                 async with self._reservar(anterior):
                     if onboarding.recuperar(anterior):
                         await asyncio.to_thread(self.banco.salvar, vinculo)
-        plano = Plano(vinculo, a, b, so_estrutura=push and destino in vinculo.destinos_estrutura)
+        plano = Plano(vinculo, a, b, completo=push)
         if any(emojis.novo(m) for m in plano.mudancas):
             limites = await asyncio.to_thread(self.banco.limites, destino)
             plano.espera_emojis = limites.get("emoji", 0)

@@ -200,6 +200,27 @@ def resumo(plano):
     return "　".join(linhas)
 
 
+def resumo_acessos(plano, selecao, *, final=False):
+    incluidos = plano.acessos & selecao
+    linhas = [f"**Permissões**  ·  {len(incluidos)}/{len(plano.acessos)}"]
+    if plano.acessos_vazios:
+        linhas.append("-# A origem parece estar sem acessos configurados. Confira antes de enviar.")
+    if final:
+        itens = [plano.mudancas[i] for i in incluidos]
+        qtd = Counter(m.item.tipo for m in itens)
+        if qtd:
+            linhas.append(
+                f"Cargos **{qtd['cargo']}**  ·  Categorias **{qtd['categoria']}**  ·  Canais **{qtd['canal']}**"
+            )
+        if any(m.chave == plano.origem.id for m in itens):
+            linhas.append("**Inclui as permissões de @everyone.**")
+        if any(m.alvo in plano.destino.itens and plano.destino.itens[m.alvo].locais for m in itens):
+            linhas.append("-# Exceções de membros e integrações do destino serão mantidas.")
+    if faltam := len(plano.acessos - incluidos):
+        linhas.append(f"-# {faltam} fora da seleção · Veja o filtro Permissões.")
+    return "\n".join(linhas)
+
+
 def previa_emojis(plano, selecao=None):
     novas = {i: emojis.tipo(m.item) for i, m in enumerate(plano.mudancas) if m.aplicavel and emojis.novo(m)}
     if not novas:
@@ -269,7 +290,7 @@ def previa_estrutura(plano, selecao):
         estado = "incluída" if ordem in selecao else "fora da seleção"
         linhas.append(f"**Ordem dos cargos**  ·  {estado}")
     adaptacoes = [plano.adaptacoes(plano.mudancas[i]) for i in selecao]
-    adaptados = sum(bool(a - {"bitrate"}) for a in adaptacoes)
+    adaptados = sum(bool(a & {"colors", "icon", "unicode_emoji"}) for a in adaptacoes)
     if adaptados:
         linhas.append(f"-# Cargos com visual adaptado ao destino · {adaptados}")
     if taxas := sum("bitrate" in a for a in adaptacoes):
@@ -662,6 +683,8 @@ def resultado(lote, destino=None):
         so_ordem = len(lote.itens) == 1 and lote.itens[0].acao == "ordenar" and lote.itens[0].chave == "cargo"
         rotulo = "Outras mudanças fora deste push" if so_ordem else "Fora da seleção"
         linhas.append(f"-# {rotulo} · {lote.restantes}")
+    if privado and lote.backup_acessos and not (lote.aviso and not lote.feitos):
+        linhas.append(f"-# Permissões anteriores · `_cmd perms` no destino · Backup `{lote.lote}`")
     linhas.append(f"-# Início <t:{int(lote.inicio)}:t>  ·  Push {lote.lote}")
     itens = [ui.TextDisplay("\n".join(linhas))]
     if privado:

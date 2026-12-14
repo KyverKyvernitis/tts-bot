@@ -101,6 +101,8 @@ class Lote:
     aviso: str = ""
     ordem_cargos: OrdemCargos | None = None
     so_estrutura: bool = False
+    completo: bool = False
+    backup_acessos: bool = False
 
     @classmethod
     def criar(cls, p, autor, selecao, mensagem=None):
@@ -109,6 +111,8 @@ class Lote:
             raise Aviso("Confira a seleção. Faltam itens necessários para aplicar o push.")
         if p.excedentes(selecao):
             raise Aviso("A seleção excede as vagas de emojis ou sons do destino. Revise as quantidades.")
+        if p.categorias_com_impacto(selecao):
+            raise Aviso("A categoria afetaria canais fora da seleção. Confira as permissões.")
         anteriores = set(p.destino.itens) if any(m.acao == "ordenar" for m in escolhidas) else set()
         itens = [Etapa(m.acao, m.chave, fila(m), _selo(p, m, anteriores), m.item.nome) for m in escolhidas]
         canal = mensagem.channel.id if mensagem else 0
@@ -121,6 +125,8 @@ class Lote:
             sorted(anteriores),
             sum(m.aplicavel for m in p.mudancas) - len(itens),
             so_estrutura=p.so_estrutura,
+            completo=p.completo,
+            backup_acessos=p.completo and any(m.altera_acessos for m in escolhidas),
         )
 
     def serializar(self):
@@ -133,6 +139,8 @@ class Lote:
                 "mensagem": self.mensagem,
                 "lote": self.lote,
                 "so_estrutura": self.so_estrutura,
+                "completo": self.completo,
+                "backup_acessos": self.backup_acessos,
                 "itens": [vars(item) for item in self.itens],
                 "anteriores": self.anteriores,
                 "restantes": self.restantes,
@@ -175,7 +183,7 @@ class Lote:
         self.itens[indice].falta_estado_topico = True
 
     def revalidar(self, p: Plano):
-        if self.so_estrutura != p.so_estrutura:
+        if self.so_estrutura != p.so_estrutura or self.completo != p.completo:
             raise Aviso(REVISAO)
         anteriores = set(self.anteriores)
         possiveis = {_selo(p, m, anteriores): (i, m) for i, m in enumerate(p.mudancas) if m.aplicavel}

@@ -352,7 +352,7 @@ class PermissoesTests(unittest.IsolatedAsyncioTestCase):
         self.assertLessEqual(painel.total_children_count, 40)
         self.assertTrue(painel.plano.so_estrutura)
         self.assertTrue(painel.selecao)
-        for lado, push, esperado in ((A, True, True), (B, True, False), (A, False, False)):
+        for lado, push, esperado in ((A, True, False), (B, True, False), (A, False, False)):
             p, _ = await self.srv.preparar(lado, AUTOR, None, push=push)
             self.assertEqual(p.so_estrutura, esperado)
         lote = await self.c.aplicar(painel.plano, painel.selecao)
@@ -379,7 +379,8 @@ class PermissoesTests(unittest.IsolatedAsyncioTestCase):
             await painel.clicar(toque(), "estrutura")
             self.assertEqual(painel.plano.so_estrutura, esperado)
             self.assertFalse(painel.selecao)
-            self.assertEqual(B in self.db.carregar(A).destinos_estrutura, esperado)
+            self.assertFalse((await self.srv.preparar(A, AUTOR, None, push=True))[0].so_estrutura)
+            self.assertEqual(self.db.carregar(A).versao, self.vinculo.versao)
         self.assertFalse(self.http.escritas)
 
     async def test_estrutura_persistida_apos_429(self):
@@ -492,6 +493,8 @@ class PermissoesTests(unittest.IsolatedAsyncioTestCase):
         self.http.escritas.clear()
         novo = Sincronizacao(self.bot, self.db.caminho)
         p, _ = await novo.preparar(A, AUTOR, None, push=True)
+        self.assertFalse(p.so_estrutura)
+        p = await novo.alternar_estrutura(p, AUTOR)
         self.assertTrue(p.so_estrutura)
         lote = await novo.aplicar(p, AUTOR, p.selecionadas(), AsyncMock())
         self.assertFalse(lote.falhas, lote.falhas)
@@ -537,16 +540,16 @@ class PermissoesTests(unittest.IsolatedAsyncioTestCase):
         with sqlite3.connect(self.db.caminho) as con:
             con.execute("DROP TABLE backups_permissoes")
             dados = json.loads(con.execute("SELECT dados FROM vinculos").fetchone()[0])
-            del dados["destinos_estrutura"]
+            dados.pop("destinos_estrutura", None)
             con.execute("UPDATE vinculos SET dados=?", (json.dumps(dados),))
         anterior = await self.c.plano()
         self.assertFalse(anterior.so_estrutura)
         self.assertEqual(anterior.vinculo.codigo, self.vinculo.codigo)
         self.assertEqual(anterior.mapa["11"], "22")
-        await self.srv.alternar_estrutura(anterior, AUTOR)
+        await self.executar(await self.plano())
         with self.assertRaises(Aviso):
             await self.c.aplicar(anterior)
-        self.assertFalse(self.http.escritas or self.db.execucoes())
-        self.assertTrue((await self.srv.preparar(A, AUTOR, None, push=True))[0].so_estrutura)
-        await self.executar(await self.plano())
+        self.assertFalse(self.db.execucoes())
+        self.assertEqual(self.b, self.outra)
+        self.assertFalse((await self.srv.preparar(A, AUTOR, None, push=True))[0].so_estrutura)
         self.assertEqual(len(self.db.backups(self.vinculo.codigo, A)), 1)

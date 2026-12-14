@@ -122,13 +122,18 @@ class PainelPermissoes(Vista):
             restaurar = self.tela == "restaurar"
             if restaurar:
                 cor = v.AMBAR
-                instante = next(t for k, t, _ in l.backups if k == p.backup)
-                texto = f"## Restaurar permissões?\nBackup <t:{instante}:f>  ·  `{p.backup}`\n"
+                instante, origem = next((t, a) for k, t, a in l.backups if k == p.backup)
+                nome = "Antes do push" if origem == "push" else "Backup"
+                texto = f"## Restaurar permissões?\n{nome} <t:{instante}:f>  ·  `{p.backup}`\n"
                 texto += _resumo(p) + "\n-# Os acessos salvos substituirão os atuais nos itens do backup."
                 if len(l.backups) > 1:
                     opcoes = [
                         discord.SelectOption(
-                            label=("Antes de zerar" if acao == "zerar" else "Antes de restaurar")
+                            label={
+                                "zerar": "Antes de zerar",
+                                "restaurar": "Antes de restaurar",
+                                "push": "Antes do push",
+                            }[acao]
                             + " · "
                             + time.strftime("%d/%m %H:%M UTC", time.gmtime(t)),
                             description=k,

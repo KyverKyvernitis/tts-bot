@@ -14,38 +14,18 @@ import discord
 
 from .aplicacao import FALHAS_REDE, motivo
 from .estado import Aviso, Servidor, Vinculo
-from .inventario import CANAIS, autorizar, montar
+from .inventario import INCOMPLETO, autorizar, capturar_acessos, montar, regras_canal
 from .limites import Escritas, prazo
 
 logger = logging.getLogger(__name__)
 MUDOU = "Os acessos ou a estrutura mudaram. Abra `_cmd perms` de novo."
-INCOMPLETO = "Não foi possível conferir todos os canais e cargos deste servidor."
 BOT = "A Osaka perderia acesso. Confira as permissões do cargo dela antes de continuar."
 ADMIN = discord.Permissions(administrator=True).value
 VER = discord.Permissions(view_channel=True).value
 
 
-def _regras(canal):
-    # A sincronização normal separa as regras locais. Aqui até as exceções
-    # individuais precisam voltar exatamente ao mesmo canal e membro.
-    resultado = []
-    for r in canal["permission_overwrites"]:
-        tipo = int(r["type"])
-        if tipo not in (0, 1):
-            raise Aviso(INCOMPLETO)
-        resultado.append(
-            {
-                "id": str(int(r["id"])),
-                "type": tipo,
-                "allow": str(int(r["allow"])),
-                "deny": str(int(r["deny"])),
-            }
-        )
-    return sorted(resultado, key=lambda x: (x["type"], x["id"]))
-
-
 def _valor(bruto, tipo):
-    return str(int(bruto["permissions"])) if tipo == "cargo" else _regras(bruto)
+    return str(int(bruto["permissions"])) if tipo == "cargo" else regras_canal(bruto)
 
 
 @dataclass
@@ -126,30 +106,9 @@ async def ler(bot, vinculo, servidor, autor):
     cache = bot.get_guild(gid)
     if any(str(ch.id) not in vistos for ch in getattr(cache, "channels", ())):
         raise Aviso(INCOMPLETO)
-    if any(
-        ch.get("type") not in CANAIS or not ch.get("name") or str(ch.get("guild_id", gid)) != servidor
-        for ch in canais
-    ):
-        raise Aviso(INCOMPLETO)
     s = montar(dict(guild, roles=cargos), canais, [], [], osaka)
     protegidos, recuperacao, poderes = _proteger(s, osaka, membro, str(guild["owner_id"]) == str(autor))
-    dados = {}
-    for r in cargos:
-        k = str(r["id"])
-        dados[k] = {"tipo": "cargo", "valor": _valor(r, "cargo")}
-    for ch in canais:
-        k = str(ch["id"])
-        # O Discord pode omitir a lista vazia. Em canais não visíveis, a
-        # ausência de nome já interrompeu a coleta acima.
-        regras = _regras(dict(ch, permission_overwrites=ch.get("permission_overwrites", [])))
-        if any(r["type"] == 0 and r["id"] not in ids for r in regras):
-            raise Aviso(INCOMPLETO)
-        dados[k] = {
-            "tipo": "categoria" if ch["type"] == 4 else "canal",
-            "pai": str(ch["parent_id"]) if ch.get("parent_id") else None,
-            "canal": ch["type"],
-            "valor": regras,
-        }
+    dados = capturar_acessos(s)
     if not poderes & ADMIN:
         # Evita deixar um backup que o bot não tem como reaplicar.
         s.permissoes = poderes

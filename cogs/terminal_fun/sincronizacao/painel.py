@@ -183,6 +183,31 @@ class Painel(Vista):
             itens, cor = self._lista()
         self.add_item(ui.Container(*itens, accent_color=cor))
 
+    def _atalhos(self):
+        p = self.plano
+        acoes = []
+        if p.so_estrutura:
+            acoes.append(("estrutura", "Voltar ao push completo"))
+        elif p.mudancas:
+            acoes.append(("estrutura", "Só estrutura neste push"))
+        if self.filtro != "onboarding":
+            if p.ordem_cargos is not None and p.ordem_cargos not in self.selecao:
+                acoes.append((str(p.ordem_cargos), "Ver ordem dos cargos"))
+            if v.mudancas_de_ordem(p):
+                acoes.append(("so_ordem", "Só ordenar cargos"))
+            if canais := p.canais_disponiveis(self.selecao):
+                acoes.append(("incluir_canais", f"Incluir canais · {len(canais)}"))
+        if self.filtro == "topicos":
+            if p.topicos & self.selecao:
+                acoes.append(("sem_topicos", "Retirar tópicos"))
+            elif self._topicos_disponiveis():
+                acoes.append(("incluir_topicos", "Incluir tópicos disponíveis"))
+        if self.retiradas:
+            acoes.append(("restaurar", "Restaurar seleção"))
+        elif self.filtro != "onboarding" and any(emojis.novo(p.mudancas[i]) for i in self.selecao):
+            acoes.append(("sem_emojis", "Sem novos emojis"))
+        return dict(acoes)
+
     def _lista(self):
         p = self.plano
         push = self.modo == "push"
@@ -190,9 +215,7 @@ class Painel(Vista):
         if push and p.so_estrutura:
             itens[
                 0
-            ].content += (
-                "\n-# Só estrutura · Salvo para este destino. Novos canais privados e cargos sem permissões."
-            )
+            ].content += "\n-# Só estrutura neste push · Novos canais privados e cargos sem permissões."
         contagem = Counter(m.grupo for m in p.mudancas)
         contagem["todas"] = len(p.mudancas)
         opcoes = [
@@ -211,6 +234,7 @@ class Painel(Vista):
                 )
             )
         for chave, rotulo, total in (
+            ("acessos", "Permissões", len(p.acessos) if not p.so_estrutura else 0),
             ("topicos", "Tópicos de fórum", len(p.topicos)),
             ("sons", "Novos sons", sum(emojis.novo_som(m) for m in p.mudancas)),
             ("cargos", "Cargos", sum(m.item.tipo == "cargo" for m in p.mudancas)),
@@ -227,8 +251,15 @@ class Painel(Vista):
             opcoes.append(
                 discord.SelectOption(label="Novos emojis", value="emojis", default=self.filtro == "emojis")
             )
-        if len(opcoes) > 1:
-            itens.append(ui.ActionRow(Menu("filtrar", "Filtrar alterações", opcoes)))
+        if push:
+            opcoes.extend(
+                discord.SelectOption(label=nome, value="acao:" + acao, description="Atalho para este push")
+                for acao, nome in self._atalhos().items()
+            )
+        if len(opcoes) > 1 or p.so_estrutura:
+            itens.append(
+                ui.ActionRow(Menu("filtrar", "Filtros e atalhos" if push else "Filtrar alterações", opcoes))
+            )
         if not p.mudancas and not (p.origem.foruns_incompletos or p.destino.foruns_incompletos):
             itens.append(
                 ui.TextDisplay(
@@ -237,11 +268,18 @@ class Painel(Vista):
                     else "**Tudo em dia**\nOs itens vinculados já coincidem."
                 )
             )
-        if self.filtro != "onboarding" and (
+        if (
+            push
+            and not p.so_estrutura
+            and p.acessos
+            and self.filtro in ("todas", "acessos", "revisar", "cargos", "canais")
+        ):
+            itens.append(ui.TextDisplay(v.resumo_acessos(p, self.selecao)))
+        if self.filtro not in ("onboarding", "acessos") and (
             estrutura := v.previa_estrutura(p, self.selecao if push else None)
         ):
             itens.append(estrutura)
-        if previa and self.filtro not in ("canais", "topicos", "cargos", "sons", "onboarding"):
+        if previa and self.filtro not in ("canais", "topicos", "cargos", "sons", "onboarding", "acessos"):
             if isinstance(itens[-1], ui.TextDisplay):
                 itens[-1].content += "\n" + previa.content
             else:
@@ -250,6 +288,8 @@ class Painel(Vista):
             (i, m)
             for i, m in enumerate(p.mudancas)
             if self.filtro in ("todas", m.grupo)
+            or self.filtro == "acessos"
+            and i in p.acessos
             or self.filtro == "emojis"
             and emojis.novo(m)
             or self.filtro == "canais"
@@ -269,7 +309,8 @@ class Painel(Vista):
             linhas.sort(key=lambda par: par[0] in self.selecao)
         assuntos = p.assuntos_pendentes(self.selecao)
         inicio = self.pagina * PAGINA
-        for i, m in linhas[inicio : inicio + PAGINA]:
+        detalhes = []
+        for numero, (i, m) in enumerate(linhas[inicio : inicio + PAGINA], start=inicio + 1):
             marca = ""
             if push and m.aplicavel:
                 marca = " · incluído" if i in self.selecao else " · fora da seleção"
@@ -277,44 +318,42 @@ class Painel(Vista):
                 marca = " · indisponível"
             elif m.aviso and i not in self.selecao:
                 marca = " · revisar"
-            elif push and (i in p.onboarding or i in p.estrutura or i in p.topicos and m.acao == "criar"):
+            elif push and (i in p.onboarding or i in p.acessos or i in p.topicos and m.acao == "criar"):
                 dep = p.requisito_pendente(m, self.selecao)
                 if dep is not None:
                     marca = " · " + v.motivo_dependencia(p.mudancas[dep])
                 elif i in assuntos:
                     marca = " · incluído sem o assunto"
             icone = v.GRUPOS[m.grupo][1]
-            texto = f"-# {icone} {v.ACOES[m.acao]} · {v.rotulo(m.item)}{marca}\n{v.linha(p, m)}"
-            itens.append(ui.Section(ui.TextDisplay(texto), accessory=Botao(str(i), "Ver")))
-        if len(linhas) > PAGINA:
-            itens.append(navegacao(self.pagina, (len(linhas) + PAGINA - 1) // PAGINA, "anterior", "proxima"))
-        if push:
-            modo = Botao(
-                "estrutura",
-                "✓ Só estrutura" if p.so_estrutura else "Só estrutura",
-                estilo=discord.ButtonStyle.success if p.so_estrutura else discord.ButtonStyle.secondary,
-            )
-            if len(linhas) > PAGINA:
-                itens[-1].add_item(modo)
+            descricao = f"{v.ACOES[m.acao]} · {v.rotulo(m.item)}{marca}"
+            texto = ui.TextDisplay(f"-# {icone} {descricao}\n{v.linha(p, m)}")
+            if len(linhas) == 1:
+                itens.append(ui.Section(texto, accessory=Botao(str(i), "Ver")))
             else:
-                itens.append(ui.ActionRow(modo))
+                itens.append(texto)
+                campo = " · Acesso" if m.acao == "editar" and m.altera_acessos else ""
+                detalhes.append(
+                    discord.SelectOption(
+                        label=v.curto(f"{numero} · {v.nome(m.item)}{campo}", 90),
+                        value=str(i),
+                        description=v.curto(descricao, 95),
+                        emoji=icone,
+                    )
+                )
+        paginas = (len(linhas) + PAGINA - 1) // PAGINA
+        if detalhes:
+            titulo = "Ver detalhes" + (f" · Página {self.pagina + 1} de {paginas}" if paginas > 1 else "")
+            itens.append(ui.ActionRow(Menu("item", titulo, detalhes)))
+        if paginas > 1:
+            itens.append(
+                ui.ActionRow(
+                    Botao("anterior", "‹ Anterior", desativado=self.pagina == 0),
+                    Botao("proxima", "Próxima ›", desativado=self.pagina + 1 == paginas),
+                )
+            )
         cor = v.AZUL
         acoes = [Botao("cancelar", "Cancelar" if push else "Fechar")]
         if push:
-            atalhos = []
-            if (
-                self.filtro != "onboarding"
-                and p.ordem_cargos is not None
-                and p.ordem_cargos not in self.selecao
-            ):
-                atalhos.append(Botao(str(p.ordem_cargos), "Ver ordem dos cargos"))
-            if self.filtro != "onboarding" and v.mudancas_de_ordem(p):
-                atalhos.append(Botao("so_ordem", "Só ordenar cargos"))
-            if self.filtro == "topicos":
-                if p.topicos & self.selecao:
-                    atalhos.append(Botao("sem_topicos", "Retirar tópicos"))
-                elif self._topicos_disponiveis():
-                    atalhos.append(Botao("incluir_topicos", "Incluir tópicos disponíveis"))
             exclusoes = sum(
                 (p.mudancas[i].acao == "excluir") + len(p.mudancas[i].remocoes) for i in self.selecao
             )
@@ -323,19 +362,6 @@ class Painel(Vista):
                 itens.append(ui.TextDisplay(f"**Exclusões na seleção · {exclusoes}**"))
             elif self.filtro in ("revisar", "pendente", "excluir"):
                 cor = v.AMBAR
-            if contagem["excluir"] and self.filtro not in ("excluir", "onboarding"):
-                atalhos.append(Botao("exclusoes", "Exclusões"))
-            if self.filtro != "onboarding" and (canais := p.canais_disponiveis(self.selecao)):
-                atalhos.append(Botao("incluir_canais", f"Incluir canais · {len(canais)}"))
-            if self.retiradas:
-                atalhos.append(Botao("restaurar", "Restaurar seleção"))
-            elif self.filtro != "onboarding" and any(emojis.novo(p.mudancas[i]) for i in self.selecao):
-                atalhos.append(Botao("sem_emojis", "Sem novos emojis"))
-            if len(atalhos) > 5:
-                # No filtro de tópicos o atalho de cargos continua em seu próprio filtro.
-                atalhos = [b for b in atalhos if b.acao != str(p.ordem_cargos)]
-            if atalhos:
-                itens.append(ui.ActionRow(*atalhos))
             if self.selecao:
                 acoes.append(Botao("limpar", "Desmarcar tudo"))
             elif self.antes_de_limpar:
@@ -393,7 +419,7 @@ class Painel(Vista):
         dep = None
         if self.modo == "push" and (
             self.indice in p.onboarding
-            or self.indice in p.estrutura
+            or self.indice in p.acessos
             or self.indice in p.topicos
             and m.acao == "criar"
         ):
@@ -468,8 +494,15 @@ class Painel(Vista):
         escolhidas = [p.mudancas[i] for i in sorted(self.selecao)]
         excluir = [m for m in escolhidas if m.acao == "excluir"]
         faltam = p.dependencias(self.selecao)
+        impactos = p.categorias_com_impacto(self.selecao)
         contagem = Counter(m.acao for m in escolhidas)
         itens.append(ui.TextDisplay("  ·  ".join(f"{v.ACOES[k]} **{n}**" for k, n in contagem.items())))
+        if not p.so_estrutura and p.acessos:
+            itens.append(ui.TextDisplay(v.resumo_acessos(p, self.selecao, final=True)))
+        if p.completo and any(m.altera_acessos for m in escolhidas):
+            itens.append(
+                ui.TextDisplay("-# Antes do envio, a Osaka salva as permissões do destino em `_cmd perms`.")
+            )
         so_onboarding = bool(self.selecao) and self.selecao <= p.onboarding
         if not so_onboarding and (estrutura := v.previa_estrutura(p, self.selecao)):
             itens.append(estrutura)
@@ -505,8 +538,17 @@ class Painel(Vista):
                 for k in sorted(faltam)[:6]
             ]
             itens.append(ui.TextDisplay("**Inclua ou vincule estes itens primeiro**\n" + ", ".join(nomes)))
+        if impactos:
+            cor = v.AMBAR
+            i, filhos = next(iter(impactos.items()))
+            nomes = ", ".join(v.codigo(v.nome(p.destino.itens[k]), 32) for k in filhos[:3])
+            itens.append(
+                ui.TextDisplay(
+                    f"**{v.codigo(p.mudancas[i].item.nome, 40)}** também mudaria {nomes}. Inclua os canais sincronizados ou retire a categoria."
+                )
+            )
         acoes = [Botao("voltar", "Voltar"), Botao("cancelar", "Cancelar")]
-        if not faltam and not excedentes:
+        if not faltam and not excedentes and not impactos:
             acoes.append(Botao("aplicar", f"Aplicar {len(escolhidas)}", estilo=estilo))
         itens.append(ui.ActionRow(*acoes))
         return itens, cor
@@ -515,6 +557,14 @@ class Painel(Vista):
         self.ocupado = True
         await interaction.response.defer()
         try:
+            if acao == "filtrar" and valor and valor.startswith("acao:"):
+                if self.modo != "push" or valor[5:] not in self._atalhos():
+                    raise Aviso("Esse atalho não está disponível nesta seleção.")
+                acao = valor[5:]
+            elif acao == "item":
+                if not valor or not valor.isdecimal() or int(valor) >= len(self.plano.mudancas):
+                    raise Aviso("O item selecionado mudou.")
+                acao = valor
             if acao == "cancelar":
                 self.stop()
                 titulo = "Prévia fechada" if self.modo == "link" else "Operação cancelada"

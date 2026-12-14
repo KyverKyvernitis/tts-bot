@@ -12,6 +12,7 @@ from .estado import Aviso, Item, Servidor, Vinculo
 CANAIS = {0: "Texto", 2: "Voz", 4: "Categoria", 5: "Anúncios", 13: "Palco", 15: "Fórum", 16: "Mídia"}
 ADMIN = "Você precisa da permissão **Administrador** nos dois servidores."
 ACESSO = "Confira se o bot está nos dois servidores e se você administra ambos."
+INCOMPLETO = "Não foi possível conferir todos os canais e cargos deste servidor."
 
 
 async def resolver(bot, argumento: str) -> str:
@@ -212,7 +213,56 @@ def montar(guild, canais, emojis, sons, membro_bot):
         limite_emojis=capacidade(guild),
         limite_sons={0: 8, 1: 24, 2: 36, 3: 48}.get(nivel),
         limite_bitrate=384000 if "VIP_REGIONS" in guild.get("features", ()) else bitrate,
+        cargos_bot=set(map(str, membro_bot["roles"])),
+        canais_incompletos=any(
+            c.get("type") not in CANAIS or not c.get("name") or str(c.get("guild_id", servidor)) != servidor
+            for c in canais
+        ),
     )
+
+
+def regras_canal(canal):
+    # A sincronização normal separa as regras locais. Aqui até as exceções
+    # individuais precisam voltar exatamente ao mesmo canal e membro.
+    resultado = []
+    for r in canal.get("permission_overwrites", []):
+        tipo = int(r["type"])
+        if tipo not in (0, 1):
+            raise Aviso(INCOMPLETO)
+        resultado.append(
+            {
+                "id": str(int(r["id"])),
+                "type": tipo,
+                "allow": str(int(r["allow"])),
+                "deny": str(int(r["deny"])),
+            }
+        )
+    return sorted(resultado, key=lambda x: (x["type"], x["id"]))
+
+
+def capturar_acessos(s: Servidor):
+    """Usa os mesmos dados completos e os mesmos IDs na limpeza e no push."""
+    ids = {k for k, item in s.itens.items() if item.tipo == "cargo"}
+    if s.canais_incompletos or s.id not in ids:
+        raise Aviso(INCOMPLETO)
+    dados = {}
+    for k, item in s.itens.items():
+        if item.tipo == "cargo":
+            dados[k] = {"tipo": "cargo", "valor": str(int(item.dados["permissions"]))}
+        elif item.tipo in ("categoria", "canal"):
+            regras = regras_canal(
+                {"permission_overwrites": item.dados["permission_overwrites"] + item.locais}
+            )
+            if any(r["type"] == 0 and r["id"] not in ids for r in regras):
+                raise Aviso(INCOMPLETO)
+            pai = item.dados.get("parent_id")
+            dados[k] = {
+                "tipo": item.tipo,
+                "pai": str(pai) if pai else None,
+                "canal": item.canal,
+                "valor": regras,
+            }
+    return dados
 
 
 async def ler(bot, guild, *, so_onboarding=False):
@@ -230,6 +280,8 @@ async def ler(bot, guild, *, so_onboarding=False):
     if {str(r["id"]) for r in guild["roles"]} != {str(r["id"]) for r in cargos}:
         raise Aviso("A lista de cargos mudou durante a leitura. Abra a prévia novamente.")
     servidor = montar(dict(guild, roles=cargos), canais, emojis, sons[0]["items"] if sons else [], membro_bot)
+    if any(str(ch.id) not in servidor.itens for ch in getattr(bot.get_guild(gid), "channels", ())):
+        servidor.canais_incompletos = True
     if so_onboarding:
         if not onboarding.suportado(servidor):
             raise Aviso(onboarding.LEITURA)

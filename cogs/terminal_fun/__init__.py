@@ -156,7 +156,7 @@ FUN_SPECS: tuple[SubcommandSpec, ...] = (
 SYNC_SPECS = (
     SubcommandSpec("link", "Vincula sem copiar. Use sem argumento para comparar os dois servidores.",
                    "_cmd link [convite ou ID]", "_cmd link 123456789012345678", "Sincronização"),
-    SubcommandSpec("push", "Escolha o que enviar. Só estrutura preserva os acessos e fica salvo para o destino.",
+    SubcommandSpec("push", "Revise e envie as mudanças, incluindo permissões. Só estrutura vale para um envio.",
                    "_cmd push", "_cmd push", "Sincronização"),
     SubcommandSpec("perms", "Revise, zere ou restaure as permissões deste servidor. Exige administrador nos dois.",
                    "_cmd perms", "_cmd perms", "Sincronização"),

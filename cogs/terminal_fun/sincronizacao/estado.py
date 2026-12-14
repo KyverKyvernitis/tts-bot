@@ -52,6 +52,8 @@ class Servidor:
     foruns_incompletos: set[str] = field(default_factory=set)
     onboarding: dict | None = None
     erro_onboarding: str = ""
+    cargos_bot: set[str] = field(default_factory=set)
+    canais_incompletos: bool = False
 
     @property
     def nome(self):
@@ -68,7 +70,6 @@ class Vinculo:
     codigo: str = field(default_factory=lambda: uuid.uuid4().hex)
     versao: int = 0
     onboarding: dict = field(default_factory=dict)
-    destinos_estrutura: list[str] = field(default_factory=list)
 
     def outro(self, origem: str) -> str:
         if origem not in (self.a, self.b):
@@ -142,7 +143,6 @@ class Banco:
                 "bases": vinculo.bases,
                 "pendentes": vinculo.pendentes,
                 "onboarding": vinculo.onboarding,
-                "destinos_estrutura": vinculo.destinos_estrutura,
             },
             ensure_ascii=False,
             separators=(",", ":"),
@@ -155,7 +155,11 @@ class Banco:
             ).fetchone()
         if linha:
             codigo, a, b, versao, dados = linha
-            return Vinculo(a, b, codigo=codigo, versao=versao, **json.loads(dados))
+            campos = json.loads(dados)
+            # A v10 guardava a escolha da tela por destino. Uma execução já
+            # aprovada tem sua própria cópia em Lote e continua no mesmo modo.
+            campos.pop("destinos_estrutura", None)
+            return Vinculo(a, b, codigo=codigo, versao=versao, **campos)
         return None
 
     def criar(self, vinculo: Vinculo) -> None:
@@ -186,11 +190,13 @@ class Banco:
                     "INSERT INTO backups_permissoes VALUES (?,?,?,?,?,?,?,?)",
                     (
                         vinculo.codigo,
-                        execucao.servidor,
+                        execucao.servidor
+                        if hasattr(execucao, "servidor")
+                        else vinculo.outro(execucao.origem),
                         execucao.lote,
                         str(execucao.autor),
                         int(execucao.inicio),
-                        execucao.acao,
+                        getattr(execucao, "acao", "push"),
                         conteudo,
                         hashlib.sha256(conteudo.encode()).hexdigest(),
                     ),

@@ -24,7 +24,15 @@ from .comparacao import (
 )
 from .estado import Aviso, Banco, Servidor
 from .hierarquia import OrdemCargos, faixa_cargos, hierarquia
-from .inventario import autorizar, ler_par, montar, url_midia, validar_exclusao
+from .inventario import (
+    autorizar,
+    capturar_acessos,
+    ler_par,
+    montar,
+    regras_canal,
+    url_midia,
+    validar_exclusao,
+)
 from .limites import Escritas, prazo
 from .lote import Lote, fila
 
@@ -316,10 +324,29 @@ class Aplicacao:
     async def _salvar(self, registro=None):
         await asyncio.to_thread(self.banco.salvar, self.plano.vinculo, registro, execucao=self.lote)
 
+    async def _iniciar_com_backup(self, novo):
+        p, lote = self.plano, self.lote
+        antes = None
+        if novo:
+            # O servidor foi relido e comparado com a prévia. Salvar uma única
+            # vez mesmo que o push volte a rodar após uma queda ou um 429.
+            antes = capturar_acessos(p.destino)
+            await asyncio.to_thread(self.banco.salvar, p.vinculo, execucao=lote, backup=antes)
+        try:
+            salvo = await asyncio.to_thread(self.banco.backup, p.vinculo.codigo, p.destino.id, lote.lote)
+            if not salvo or (novo and salvo != antes):
+                raise Aviso("O backup do destino não foi confirmado. Push interrompido.")
+        except Exception:
+            if novo:
+                await asyncio.to_thread(self.banco.encerrar, p.vinculo.codigo, lote.lote)
+            raise
+        if not novo:
+            await self._salvar()
+
     async def _revalidar(self):
         p = self.plano
         a, b = await ler_par(self.bot, p.origem.id, p.destino.id, self.autor, p.vinculo)
-        novo = Plano(p.vinculo, a, b, so_estrutura=self.lote.so_estrutura)
+        novo = Plano(p.vinculo, a, b, so_estrutura=self.lote.so_estrutura, completo=self.lote.completo)
         self.pendentes = self.lote.revalidar(novo)
         self.plano = novo
         self._conferir_vagas()
@@ -566,6 +593,23 @@ class Aplicacao:
             self._propagar_falhas()
         await self._salvar(registro)
 
+    async def _conferir_categoria(self, m):
+        # Mesmo depois da prévia, um filho pode ter sido criado ou uma edição
+        # anterior pode ter falhado. Nunca propagar regras para esse canal.
+        canais = await self.bot.http.get_all_guild_channels(self.destino)
+        atual = next((c for c in canais if str(c["id"]) == m.alvo), None)
+        destino = self.plano.destino.itens[m.alvo]
+        esperado = regras_canal(
+            {"permission_overwrites": destino.dados["permission_overwrites"] + destino.locais}
+        )
+        if not atual or atual.get("type") != 4 or regras_canal(atual) != esperado:
+            raise Aviso(DESATUALIZADO)
+        for canal in canais:
+            if str(canal.get("parent_id")) == m.alvo and (
+                not canal.get("name") or regras_canal(canal) == esperado
+            ):
+                raise Aviso("Um canal ainda está sincronizado com esta categoria. Revise os acessos.")
+
     async def _requisitar(self, pedido):
         p, m = self.plano, pedido.m
         if self.parar.is_set():
@@ -583,6 +627,8 @@ class Aplicacao:
             return alvo
         # Fixar o mapa antes de baixar arquivos. Os pares de outras filas podem mudar.
         mapa = dict(p.mapa)
+        if p.completo and m.acao == "editar" and m.item.tipo == "categoria" and m.altera_acessos:
+            await self._conferir_categoria(m)
         dados = await _preparar(self.bot.http, p, m, mapa)
         if (
             p.so_estrutura
@@ -799,6 +845,16 @@ class Aplicacao:
             and m.acao == "editar"
             and {"permission_overwrites", "nsfw", "available_tags"}.intersection(m.campos)
         }
+        # Primeiro editar ou mover os canais. Assim a categoria não altera
+        # antecipadamente os filhos nem invalida o diff após um 429.
+        pais_pendentes = {
+            p.destino.itens[m.alvo].dados.get("parent_id")
+            for m in self.pendentes.values()
+            if p.completo
+            and m.item.tipo == "canal"
+            and m.acao == "editar"
+            and ("parent_id" in m.campos or "permission_overwrites" in m.campos)
+        }
         for i, m in sorted(self.pendentes.items(), key=lambda x: _prioridade(x[1])):
             if onboarding.pertence(m):
                 continue
@@ -815,6 +871,13 @@ class Aplicacao:
                     escolhidas.append(Pedido(i, m))
                 break
             if grupo in ocupadas or m.acao == "ordenar" and grupo in antes_da_ordem:
+                continue
+            if (
+                m.item.tipo == "categoria"
+                and m.acao == "editar"
+                and m.altera_acessos
+                and m.alvo in pais_pendentes
+            ):
                 continue
             if m.item.tipo == "topico" and m.item.dados["parent_id"] in foruns_em_edicao:
                 continue
@@ -915,7 +978,10 @@ class Aplicacao:
             self.lote.esperas = {k: ate for k, ate in limites.items() if k in grupos}
             self.reler.update(self.lote.esperas)
         self.renovar = time.monotonic() + 30
-        await self._salvar()
+        if self.lote.backup_acessos:
+            await self._iniciar_com_backup(selecao is not None)
+        else:
+            await self._salvar()
         self.iniciado = True
         logger.info(
             "Push %s | %s total=%d concluidos=%d",

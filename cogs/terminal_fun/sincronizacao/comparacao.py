@@ -11,6 +11,8 @@ from .estado import Item, Servidor, Vinculo
 
 REFERENCIA = re.compile(r"<(?:#|@&|a?:[A-Za-z0-9_]+:)([0-9]{15,20})>")
 ORDEM = {"cargo": 0, "categoria": 1, "emoji": 2, "canal": 3, "topico": 4, "som": 5, "servidor": 6}
+ACESSOS = {"permissions", "permission_overwrites"}
+ADMIN = discord.Permissions(administrator=True).value
 
 
 def fotografia(item: Item) -> dict:
@@ -141,6 +143,12 @@ class Mudanca:
         return self.aplicavel and not self.aviso and not self.remocoes and self.acao != "excluir"
 
     @property
+    def altera_acessos(self):
+        return self.item.tipo in ("cargo", "canal", "categoria") and (
+            self.acao in ("criar", "excluir") or bool(ACESSOS.intersection(self.campos))
+        )
+
+    @property
     def identidade(self):
         return self.acao, self.chave, self.alvo, self.campos, self.aviso
 
@@ -229,6 +237,7 @@ class Plano:
     origem: Servidor
     destino: Servidor
     so_estrutura: bool = False
+    completo: bool = False
     mudancas: list[Mudanca] = field(default_factory=list, init=False)
     espera_emojis: float = field(default=0, init=False)
 
@@ -243,7 +252,20 @@ class Plano:
                 self.nomes_livres.add((assinatura(item), item.nome.casefold()))
         self.base = self.vinculo.bases[self.origem.id]
         self.outra_base = self.vinculo.bases[self.destino.id]
+        # Entre zerar a cópia e reconstruí-la, não sugerir que se apague
+        # também o acesso de todos os membros do outro servidor.
+        self.acessos_vazios = not any(
+            not item.gerido
+            and (
+                item.tipo == "cargo"
+                and int(item.dados["permissions"])
+                and not int(item.dados["permissions"]) & ADMIN
+                or item.dados.get("permission_overwrites")
+            )
+            for item in self.origem.itens.values()
+        )
         self._comparar()
+        self.acessos = {i for i, m in enumerate(self.mudancas) if m.altera_acessos and m.acao != "excluir"}
         self.criacoes = {m.chave: i for i, m in enumerate(self.mudancas) if m.acao == "criar"}
         self.estrutura = {
             i for i in self.criacoes.values() if self.mudancas[i].item.tipo in ("canal", "categoria")
@@ -391,7 +413,23 @@ class Plano:
             )
         ):
             m.aviso = "Já existe um item com esse nome. Vincule os dois ou crie uma cópia."
+        elif self.completo and item.tipo == "cargo" and int(item.dados["permissions"]) & ADMIN:
+            m.aviso = "Este cargo dá acesso de administrador."
         self._adicionar(m)
+
+    def _aviso_acesso(self, campo, valor, existente, alvo, item):
+        if not self.completo:
+            return "Confira quem ganha ou perde acesso."
+        if self.acessos_vazios or self.origem.canais_incompletos:
+            return "Confira a configuração da origem antes de substituir os acessos."
+        if campo == "permissions":
+            if alvo in self.destino.cargos_bot:
+                return "Este cargo é usado pela Osaka no destino."
+            if (int(valor) ^ int(existente)) & ADMIN:
+                return "A permissão de administrador vai mudar."
+        elif any(int(r["deny"]) for r in item.locais):
+            return "A origem tem restrições individuais ou de integração que ficam neste servidor."
+        return ""
 
     def _edicoes(self, chave, item, alvo, outro):
         original, atual = self.base[chave], self.outra_base[alvo]
@@ -449,13 +487,19 @@ class Plano:
                     if mudou_a
                     else "A versão do destino foi alterada. Confira antes de substituir."
                 )
-            elif campo in ("permissions", "permission_overwrites", "roles"):
+            elif campo in ACESSOS:
+                aviso = self._aviso_acesso(campo, valor, existente, alvo, item)
+            elif campo == "roles":
                 aviso = "Confira quem ganha ou perde acesso."
             elif item.tipo == "topico" and any(dados[k] != outro.dados[k] for k in foruns.ESTADO):
                 aviso = foruns.REVISAO_ESTADO
             elif item.tipo == "servidor":
                 aviso = "Confira como o servidor vai aparecer para os membros."
-            grupos[aviso].append(campo)
+            # O usuário pode retirar só o acesso sem perder uma mudança de nome.
+            if self.completo and campo in ACESSOS:
+                self._adicionar(Mudanca("editar", chave, alvo, item, (campo,), aviso))
+            else:
+                grupos[aviso].append(campo)
 
         # O Discord recebe cada representação de emoji como um par de campos.
         for par in (("emoji_id", "emoji_name"), ("icon", "unicode_emoji")):
@@ -536,7 +580,36 @@ class Plano:
 
     def selecionadas(self):
         automaticas = {n for n, m in enumerate(self.mudancas) if m.automatica}
-        return self.ajustar_selecao(automaticas)
+        selecao = self.ajustar_selecao(automaticas)
+        return selecao - self.categorias_com_impacto(selecao).keys()
+
+    def categorias_com_impacto(self, selecao):
+        """As alterações da categoria alcançam também os filhos sincronizados."""
+        if not self.completo or self.so_estrutura:
+            return {}
+        categorias = {}
+        cobertos = set()
+        for i in selecao:
+            m = self.mudancas[i]
+            if m.acao != "editar":
+                continue
+            if m.item.tipo == "categoria" and "permission_overwrites" in m.campos:
+                categorias[m.alvo] = i
+            elif m.item.tipo == "canal" and ("parent_id" in m.campos or "permission_overwrites" in m.campos):
+                cobertos.add(m.alvo)
+        riscos = defaultdict(list)
+        if categorias:
+            for k, filho in self.destino.itens.items():
+                pai = filho.dados.get("parent_id")
+                if filho.tipo != "canal" or pai not in categorias or k in cobertos:
+                    continue
+                categoria = self.destino.itens[pai]
+                if (
+                    filho.dados["permission_overwrites"] == categoria.dados["permission_overwrites"]
+                    and filho.locais == categoria.locais
+                ):
+                    riscos[categorias[pai]].append(k)
+        return dict(riscos)
 
     def excedentes(self, selecao):
         return emojis.excedentes(self.destino, ((i, self.mudancas[i]) for i in sorted(selecao)))
