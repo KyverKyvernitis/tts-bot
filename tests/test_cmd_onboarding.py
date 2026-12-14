@@ -124,6 +124,249 @@ class OnboardingTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(lote.falhas or lote.aviso, (lote.falhas, lote.aviso))
         return lote
 
+    async def push_completo(self, origem=A):
+        return (await self.srv.preparar(origem, AUTOR, None, push=True))[0]
+
+    def preparar_clone(self, *, criar=False, permissoes="3072"):
+        self.y.clear()
+        for lado, inicio in ((self.a, 300), (self.b, 400)):
+            lado["roles"][0]["permissions"] = permissoes
+            if lado is self.b and criar:
+                continue
+            lado["channels"].extend(
+                {"id": str(inicio + i), "type": 0, "name": f"canal-{i}"} for i in range(6)
+            )
+            self.caso._cargo(lado, inicio + 10, "Participante", 1)
+        self.a["onboarding"].update(enabled=True, default_channel_ids=[c["id"] for c in self.a["channels"]])
+        self.x[0].update(type=1, single_select=False, required=True)
+        self.x[0]["options"][0].update(role_ids=["310"], channel_ids=["300"], description="Detalhes")
+        self.x[1].update(in_onboarding=False)
+        self.x[1]["options"][1].update(channel_ids=["11"], emoji={"id": None, "name": "⭐"})
+
+    async def test_push_completo_do_original_inclui_onboarding_e_rele_ids_criados(self):
+        self.preparar_clone(criar=True)
+        await self.plano(B, A)
+        antes = copy.deepcopy(self.a)
+        p = await self.push_completo()
+        painel = Painel(self.srv, AUTOR, p, "push")
+        self.assertEqual(len(p.onboarding), 3)
+        self.assertTrue(p.onboarding <= painel.selecao)
+        self.assertIn("0 → 7", str(painel.to_components()))
+        painel._navegar("revisar", None)
+        painel.montar()
+        self.assertIn("Canais padrão", str(painel.to_components()))
+        self.assertFalse(self.puts or self.http.escritas)
+        lote = await self.executar(p, painel.selecao)
+        self.assertEqual(self.a, antes)
+        self.assertEqual(len(self.puts), 1)
+        cfg = self.b["onboarding"]
+        self.assertTrue(cfg["enabled"])
+        self.assertEqual(set(cfg["default_channel_ids"]), {c["id"] for c in self.b["channels"]})
+        self.assertEqual([q["title"] for q in cfg["prompts"]], ["Jogos", "Projetos"])
+        x, y = cfg["prompts"]
+        self.assertEqual(
+            (x["type"], x["single_select"], x["required"], y["in_onboarding"]), (1, False, True, False)
+        )
+        self.assertEqual(x["options"][0]["role_ids"], [self.b["roles"][-1]["id"]])
+        self.assertEqual(x["options"][0]["channel_ids"], [p.mapa["300"]])
+        self.assertEqual(y["options"][1]["channel_ids"], ["22"])
+        self.assertEqual(y["options"][1]["emoji"]["name"], "⭐")
+        self.assertIn("Canais padrão **7**", str(visual.resultado(lote, p.destino).to_components()))
+        self.assertNotIn("Jogos", str(visual.resultado(lote).to_components()))
+        self.assertFalse((await self.push_completo()).onboarding)
+        self.assertFalse((await self.push_completo(B)).onboarding)
+
+    async def test_push_inverso_atualiza_respostas_modo_e_ordem_sem_atalho(self):
+        self.preparar_clone()
+        await self.plano(A, B)
+        await self.executar(await self.push_completo())
+        cfg = self.b["onboarding"]
+        cfg["mode"] = 1
+        cfg["prompts"][0]["options"][0].update(channel_ids=["22", "401"], role_ids=[])
+        cfg["prompts"][0]["options"].reverse()
+        cfg["prompts"].reverse()
+        p = await self.push_completo(B)
+        self.assertEqual(p.onboarding, p.selecionadas())
+        await self.executar(p)
+        self.assertEqual(self.a["onboarding"]["mode"], 1)
+        self.assertEqual(self.a["onboarding"]["prompts"][0]["title"], "Projetos")
+        op = self.a["onboarding"]["prompts"][1]["options"][1]
+        self.assertEqual(op["channel_ids"], ["11", "301"])
+        self.assertFalse(op["role_ids"])
+        self.assertFalse((await self.push_completo()).onboarding)
+
+    async def test_sem_permissao_de_conversa_salva_desativado_e_depois_ativa_sem_repetir(self):
+        self.preparar_clone(permissoes="1024")
+        await self.plano(B, A)
+        p = await self.push_completo()
+        lote = await self.executar(p)
+        self.assertNotIn("enabled", self.puts[0][1])
+        self.assertFalse(self.b["onboarding"]["enabled"])
+        self.assertEqual(len(self.b["onboarding"]["default_channel_ids"]), 7)
+        self.assertEqual(len(self.b["onboarding"]["prompts"]), 2)
+        self.assertIn("Ativação pendente", lote.onboarding_pendente)
+        self.assertIn("5 canais", Lote.ler(lote.serializar()).onboarding_pendente)
+        self.assertIn("Push com pendências", str(visual.resultado(lote).to_components()))
+        inverso = await self.push_completo(B)
+        self.assertFalse(inverso.onboarding & inverso.selecionadas())
+        self.a["roles"][0]["permissions"] = "3072"
+        await self.executar(await self.push_completo())
+        self.assertEqual(self.puts[1], (B, {"enabled": True}))
+        self.assertFalse((await self.push_completo()).onboarding)
+
+    async def test_push_completo_sem_vaga_copia_resposta_e_recupera_emoji_depois(self):
+        self.preparar_clone()
+        self.a["emojis"].append({"id": "51", "name": "cubo"})
+        self.x[0]["options"][0]["emoji"] = {"id": "51", "name": "cubo"}
+        self.b.update(premium_tier=0, emojis=[{"id": str(i), "name": f"e{i}"} for i in range(700, 750)])
+        await self.plano(B, A)
+        p = await self.push_completo()
+        self.assertTrue(p.onboarding <= p.selecionadas())
+        lote = await self.executar(p)
+        self.assertIn("Emojis", lote.onboarding_pendente)
+        op = self.b["onboarding"]["prompts"][0]["options"][0]
+        self.assertEqual((op["role_ids"], op["channel_ids"]), (["410"], ["400"]))
+        self.assertFalse({"emoji", "emoji_id", "emoji_name"}.intersection(op))
+        p = await self.push_completo()
+        self.assertTrue(p.onboarding)
+        self.assertFalse(p.selecionadas() & p.onboarding)
+        inverso = await self.push_completo(B)
+        self.assertFalse(inverso.selecionadas() & inverso.onboarding)
+        self.b["emojis"].pop()
+        await self.executar(await self.push_completo())
+        self.assertEqual(len(self.puts), 2)
+        self.assertEqual(self.puts[1][1]["prompts"][0]["options"][0]["emoji_id"], self.b["emojis"][-1]["id"])
+        self.assertFalse((await self.push_completo()).onboarding)
+
+    async def test_push_completo_revisa_desativacao_exclusoes_conflitos_e_cargos_sensiveis(self):
+        self.b["onboarding"].update(enabled=True, default_channel_ids=["22"])
+        for lado, chave in ((self.a, 51), (self.b, 52)):
+            self.caso._cargo(lado, chave, "Moderador", 1)["permissions"] = "8192"
+        await self.plano(B, A)
+        self.x[0]["options"][0]["role_ids"] = ["51"]
+        self.x.pop()
+        p = await self.push_completo()
+        self.assertEqual(len(p.onboarding), 3)
+        self.assertFalse(p.onboarding & p.selecionadas())
+        self.assertTrue(any("moderação" in m.aviso for m in p.mudancas))
+        self.y[0]["options"][0]["title"] = "Outro nome"
+        p = await self.push_completo()
+        self.assertTrue(any("também mudou" in m.aviso for m in p.mudancas))
+        self.assertFalse(p.onboarding & p.selecionadas())
+        self.assertFalse(self.puts or self.http.escritas)
+
+    async def test_push_completo_sem_cargo_nao_remove_o_acesso_da_resposta(self):
+        self.preparar_clone()
+        self.x[0]["options"][0]["role_ids"] = ["987"]
+        await self.plano(A, B)
+        p = await self.push_completo()
+        self.assertEqual(len(p.onboarding & p.selecionadas()), 2)
+        lote = await self.executar(p)
+        self.assertEqual(lote.onboarding_fora, 1)
+        self.assertIn("pergunta obrigatória", lote.onboarding_pendente)
+        self.assertFalse(self.b["onboarding"]["enabled"])
+        self.assertEqual([q["title"] for q in self.b["onboarding"]["prompts"]], ["Projetos"])
+        self.assertEqual(len(self.b["onboarding"]["default_channel_ids"]), 7)
+        self.assertIn("fora deste push", str(visual.resultado(lote, p.destino).to_components()))
+
+    async def test_canal_padrao_ausente_avisa_sem_apagar_defaults_nem_bloquear_perguntas(self):
+        self.preparar_clone()
+        self.b["onboarding"]["default_channel_ids"] = ["22"]
+        self.a["onboarding"]["default_channel_ids"].append("987")
+        await self.plano(B, A)
+        p = await self.push_completo()
+        painel = Painel(self.srv, AUTOR, p, "push")
+        self.assertIn("canal padrão está indisponível", str(painel.to_components()))
+        self.assertEqual(len(p.onboarding & painel.selecao), 2)
+        lote = await self.executar(p, painel.selecao)
+        self.assertEqual(lote.onboarding_fora, 1)
+        self.assertFalse(self.b["onboarding"]["enabled"])
+        self.assertEqual(self.b["onboarding"]["default_channel_ids"], ["22"])
+        self.assertEqual(len(self.b["onboarding"]["prompts"]), 2)
+
+    async def test_retomar_onboarding_apos_criar_emoji_e_receber_429(self):
+        self.preparar_clone()
+        self.a["emojis"].append({"id": "51", "name": "cubo"})
+        self.x[0]["options"][0]["emoji"] = {"id": "51", "name": "cubo"}
+        await self.plano(B, A)
+
+        def limite():
+            if len(self.puts) == 1:
+                raise discord.RateLimited(100)
+
+        self.antes_put = limite
+        lote = await self.caso.suspender_apos_limite(await self.push_completo())
+        self.assertIn("onboarding", lote.esperas)
+        self.caso.reiniciar()
+        await asyncio.wait_for(self.caso.servico.recuperacao, 3)
+        self.assertEqual(len(self.b["emojis"]), 1)
+        self.assertEqual(len(self.puts), 2)
+        self.assertEqual(self.puts[0], self.puts[1])
+        self.assertFalse((await self.push_completo()).onboarding)
+
+    async def test_sem_vaga_mantem_emoji_local_e_nao_substitui_o_original_na_volta(self):
+        self.a["emojis"].append({"id": "51", "name": "cubo"})
+        self.b.update(premium_tier=0, emojis=[{"id": str(i), "name": f"e{i}"} for i in range(700, 750)])
+        self.y[0]["options"][0]["emoji"] = {"id": None, "name": "⭐"}
+        await self.plano(A, B)
+        self.x[0]["options"][0].update(title="Quero", emoji={"id": "51", "name": "cubo"})
+        await self.executar(await self.push_completo())
+        op = self.b["onboarding"]["prompts"][0]["options"][0]
+        self.assertEqual((op["title"], op["emoji"]["name"]), ("Quero", "⭐"))
+        p = await self.push_completo(B)
+        self.assertFalse(p.onboarding & p.selecionadas())
+
+    async def test_push_completo_retirar_onboarding_da_selecao_e_modo_estrutura(self):
+        self.preparar_clone()
+        await self.plano(A, B)
+        self.a["channels"][0]["name"] = "novidades"
+        p = await self.push_completo()
+        estrutura = await self.srv.alternar_estrutura(p, AUTOR)
+        self.assertFalse(estrutura.onboarding)
+        escolhidas = p.selecionadas() - p.onboarding
+        lote = await self.executar(p, escolhidas)
+        self.assertFalse(self.puts)
+        self.assertEqual(lote.onboarding_fora, 3)
+        self.assertEqual(self.b["channels"][0]["name"], "novidades")
+        self.assertFalse(self.b["onboarding"]["default_channel_ids"])
+        self.assertFalse(self.b["onboarding"]["prompts"])
+
+    async def test_clone_com_modo_avancado_usa_resposta_e_confirmacao_persiste(self):
+        self.preparar_clone()
+        self.a["onboarding"]["default_channel_ids"].remove("11")
+        self.a["onboarding"]["mode"] = 1
+        await self.plano(B, A)
+        p = await self.push_completo()
+        lote = await self.executar(p)
+        self.assertFalse(lote.onboarding_pendente)
+        self.assertEqual(
+            Lote.ler(lote.serializar()).onboarding_confirmado, {"ativo": True, "canais": 6, "perguntas": 2}
+        )
+        self.assertEqual(self.b["onboarding"]["mode"], 1)
+        self.assertNotIn("22", self.b["onboarding"]["default_channel_ids"])
+        self.assertFalse((await self.push_completo()).onboarding)
+
+    async def test_nao_desliga_destino_ativo_quando_acesso_impede_ativacao(self):
+        self.preparar_clone(permissoes="1024")
+        self.b["onboarding"]["enabled"] = True
+        await self.plano(A, B)
+        lote = await self.aplicar(await self.push_completo())
+        self.assertTrue(lote.falhas)
+        self.assertTrue(self.b["onboarding"]["enabled"])
+        self.assertFalse(self.puts)
+
+    async def test_push_completo_nao_marca_como_confirmado_quando_discord_ignora(self):
+        self.preparar_clone()
+        await self.plano(A, B)
+        self.ignorar = True
+        p = await self.push_completo()
+        lote = await self.aplicar(p)
+        self.assertFalse(lote.feitos or lote.onboarding_confirmado)
+        self.assertEqual(len(lote.falhas), len(p.onboarding))
+        self.assertFalse((await self.push_completo()).selecionadas())
+        self.assertFalse(self.b["onboarding"]["default_channel_ids"])
+        self.assertEqual(len(self.puts), 1)
+
     async def test_limpar_126_itens_filtrados_restaurar_e_enviar_um(self):
         self.a["emojis"] = [{"id": str(i), "name": f"emoji_{i}"} for i in range(700, 825)]
         self.x[0]["required"] = True

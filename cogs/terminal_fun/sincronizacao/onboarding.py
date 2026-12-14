@@ -15,6 +15,17 @@ from .estado import Aviso, Item
 
 CONFIG = ("enabled", "mode", "default_channel_ids")
 CAMPOS = ("title", "type", "required", "single_select", "in_onboarding", "options")
+PODERES_SENSIVEIS = discord.Permissions(
+    administrator=True,
+    manage_guild=True,
+    manage_roles=True,
+    manage_channels=True,
+    manage_webhooks=True,
+    ban_members=True,
+    kick_members=True,
+    moderate_members=True,
+    manage_messages=True,
+).value
 LEITURA = "Não foi possível conferir o onboarding. Verifique o acesso e tente de novo."
 MUDOU = "O onboarding mudou desde a prévia. Confira as perguntas de novo."
 PERMISSAO = "O bot precisa de Gerenciar servidor e Gerenciar cargos no destino."
@@ -140,6 +151,21 @@ def requisitos(m):
     return refs
 
 
+def emojis_ausentes(grupo, disponiveis):
+    return {k for m in grupo for k in m.emojis_opcionais if k not in disponiveis}
+
+
+def _ausencia(m, chave):
+    if chave in m.dados.get("default_channel_ids", ()):
+        return "Um canal padrão está indisponível na origem."
+    for opcao in m.dados.get("options", ()):
+        if chave in opcao["role_ids"]:
+            return "Um cargo da resposta está indisponível na origem."
+        if chave in opcao["channel_ids"]:
+            return "Um canal da resposta está indisponível na origem."
+    return "Um emoji da resposta está indisponível na origem."
+
+
 async def validar_remocao(http, destino, chave):
     atual = await consultar(http, destino.id)
     if chave in atual["default_channel_ids"] or any(
@@ -256,7 +282,7 @@ def _inserir(resultado, desejados):
             resultado.insert(proximo, item)
 
 
-def opcoes_destino(p, q, outro, pares):
+def opcoes_destino(p, q, outro, pares, adiar=frozenset()):
     atuais = outro["options"] if outro else []
     existentes = por_id(atuais)
     desejadas = []
@@ -264,11 +290,36 @@ def opcoes_destino(p, q, outro, pares):
         alvo = pares.get(o["id"])
         novo = traduzir_opcao(o, p.mapa, p.destino)
         novo["id"] = alvo if alvo in existentes else "+" + o["id"]
+        if o["emoji_id"] in adiar:
+            # Manter o ícone local de uma resposta existente. Uma nova pode ficar sem ícone.
+            anterior = existentes.get(alvo, {})
+            novo.update(
+                emoji_id=anterior.get("emoji_id"),
+                emoji_name=anterior.get("emoji_name"),
+                emoji_animated=anterior.get("emoji_animated", False),
+            )
         desejadas.append(novo)
     vinculados = set(pares.values())
     remover = vinculados - set(por_id(desejadas))
     manter = [o for o in atuais if o["id"] not in remover]
     return _intercalar(manter, desejadas, vinculados), [o for o in atuais if o["id"] in remover]
+
+
+def _opcionais(p, m, pares):
+    if not p.completo or "options" not in m.campos:
+        return frozenset()
+    faltam = frozenset(
+        o["emoji_id"]
+        for o in m.item.dados["options"]
+        if o["emoji_id"] and p.mapa.get(o["emoji_id"]) not in p.destino.itens
+    )
+    if faltam and m.campos == ("options",) and not m.remocoes:
+        antes = por_id(p.destino.onboarding["prompts"])[m.alvo]
+        adaptadas, _ = opcoes_destino(p, m.item.dados, antes, pares, faltam)
+        # Se só faltam os ícones, não repetir um PUT que não mudaria nada.
+        if [_valor(o) for o in adaptadas] == [_valor(o) for o in antes["options"]]:
+            return frozenset()
+    return faltam
 
 
 def _permissao(servidor):
@@ -278,6 +329,25 @@ def _permissao(servidor):
 
 def _traduzir_canais(p, canais):
     return sorted(p.mapa.get(k, k) for k in canais)
+
+
+def _revisar_opcoes(p, opcoes, antigas):
+    """Uma resposta não pode conceder poderes de moderação sem revisão."""
+    inverso = _inverter(p.mapa)
+    for op in opcoes:
+        antes = antigas.get(op["id"], {})
+        anterior = antes.get("emoji_id")
+        if anterior and anterior != op["emoji_id"] and (not op["emoji_id"] or anterior not in inverso):
+            return "Confira a troca do emoji personalizado da resposta."
+        cargos, canais = set(op["role_ids"]), set(op["channel_ids"])
+        anteriores = set(antes.get("role_ids", ()))
+        if not p.completo and (cargos != anteriores or canais != set(antes.get("channel_ids", ()))):
+            return "Confira os cargos e canais das respostas."
+        for chave in cargos - anteriores:
+            lados = (p.destino.itens.get(chave), p.origem.itens.get(inverso.get(chave, chave)))
+            if any(c and int(c.dados.get("permissions", 0)) & PODERES_SENSIVEIS for c in lados):
+                return "Uma resposta concede um cargo com poderes de moderação. Confira o acesso."
+    return ""
 
 
 def ordem_comum(origem, destino, pares):
@@ -307,12 +377,17 @@ def comparar(p, Mudanca):
         )
         return
 
+    pares, opcoes = mapas(p)
+
     def preparar(m):
         if m.aplicavel:
+            m.emojis_opcionais = _opcionais(p, m, opcoes.get(m.item.dados.get("id"), {}))
             if not _permissao(p.destino):
                 m.bloqueio = PERMISSAO
-            elif any(k not in p.origem.itens or p.origem.itens[k].gerido for k in requisitos(m)):
-                m.bloqueio = "Há um canal, cargo ou emoji indisponível na origem."
+            elif ausentes := sorted(
+                k for k in p.obrigatorios(m) if k not in p.origem.itens or p.origem.itens[k].gerido
+            ):
+                m.bloqueio = _ausencia(m, ausentes[0])
             elif "onboarding" in p.vinculo.pendentes:
                 m.aviso = "A tentativa anterior ficou sem confirmação. Confira o destino."
         return m
@@ -323,13 +398,16 @@ def comparar(p, Mudanca):
     )
     if campos:
         geral.dados.update({k: a[k] for k in CONFIG})
-        aviso = "Confira o acesso de novos membros."
+        aviso = "" if p.completo else "Confira o acesso de novos membros."
         if any(b[k] != base["config"][k] for k in campos):
             aviso = "As configurações do destino também mudaram."
+        elif b["enabled"] and not a["enabled"]:
+            aviso = "O onboarding será desativado no destino."
+        elif set(b["default_channel_ids"]) - set(_traduzir_canais(p, a["default_channel_ids"])):
+            aviso = "Alguns canais deixarão de ser padrão no destino."
         yield preparar(Mudanca("editar", "onboarding", None, geral, campos, aviso))
 
     esquerda, direita = por_id(a["prompts"]), por_id(b["prompts"])
-    pares, opcoes = mapas(p)
     livres = set(direita) - set(pares.values())
     for chave, q in esquerda.items():
         alvo = pares.get(chave)
@@ -343,8 +421,8 @@ def comparar(p, Mudanca):
                 aviso = "Já existe uma pergunta com esse título. Confira antes de criar outra."
             elif livres:
                 aviso = "Há perguntas sem vínculo no destino. Confira se alguma corresponde a esta."
-            elif any(o["role_ids"] or o["channel_ids"] for o in q["options"]):
-                aviso = "Confira os cargos e canais das respostas."
+            else:
+                aviso = _revisar_opcoes(p, [traduzir_opcao(o, p.mapa, p.destino) for o in q["options"]], {})
             yield preparar(Mudanca("criar", "pergunta:" + chave, alvo, item, CAMPOS, aviso))
             continue
 
@@ -376,12 +454,8 @@ def comparar(p, Mudanca):
                 for o in novas
             ):
                 aviso = "Há opções com o mesmo nome no destino. Confira antes de incluir."
-            elif any(
-                (antigas.get(o["id"], {}).get(k) or []) != o[k]
-                for o in novas
-                for k in ("role_ids", "channel_ids")
-            ):
-                aviso = "Confira os cargos e canais das respostas."
+            else:
+                aviso = _revisar_opcoes(p, novas, antigas)
         yield preparar(
             Mudanca(
                 "editar",
@@ -412,7 +486,7 @@ def comparar(p, Mudanca):
         yield preparar(Mudanca("ordenar", "perguntas", None, item, aviso=aviso))
 
 
-def preparar_envio(p, escolhidas):
+def preparar_envio(p, escolhidas, adiar=frozenset()):
     """Parte do destino confirmado. Só modifica os itens selecionados."""
     a, b = p.origem.onboarding, p.destino.onboarding
     nova = deepcopy(b)
@@ -423,7 +497,7 @@ def preparar_envio(p, escolhidas):
     for m in escolhidas:
         if not m.aplicavel or not pertence(m):
             raise Aviso(MUDOU)
-        if any(p.mapa.get(k) not in p.destino.itens for k in requisitos(m)):
+        if any(p.mapa.get(k) not in p.destino.itens for k in requisitos(m) - (m.emojis_opcionais & adiar)):
             raise Aviso("Inclua os canais, cargos e emojis da pergunta.")
         if m.chave == "onboarding":
             for k in m.campos:
@@ -445,7 +519,9 @@ def preparar_envio(p, escolhidas):
         editada = dict(atual or {"id": chave})
         for k in m.campos:
             if k == "options":
-                options, removidas = opcoes_destino(p, q, atual, opcoes.get(q["id"], {}))
+                options, removidas = opcoes_destino(
+                    p, q, atual, opcoes.get(q["id"], {}), m.emojis_opcionais & adiar
+                )
                 if tuple(o["title"] for o in removidas) != m.remocoes:
                     raise Aviso(MUDOU)
                 editada[k] = options
@@ -511,13 +587,21 @@ def _selo_origem(p):
     return hashlib.sha256(bruto.encode()).hexdigest()
 
 
-def iniciar_envio(p, lote, grupo, esperada):
+def iniciar_envio(p, lote, grupo, esperada, campos):
     """Permite reconhecer o resultado depois de uma queda sem repetir o PUT."""
     p.vinculo.pendentes["onboarding"] = lote
     p.vinculo.onboarding["confirmacao"] = {
         "origem": p.origem.id,
         "selo": _selo_origem(p),
-        "itens": [(m.acao, m.chave, m.alvo, m.campos) for m in grupo],
+        "itens": [
+            (
+                m.acao,
+                m.chave,
+                m.alvo,
+                tuple(k for k in m.campos if k in campos) if m.chave == "onboarding" else m.campos,
+            )
+            for m in grupo
+        ],
         "esperada": esperada,
     }
 
@@ -613,17 +697,45 @@ def _pode_falar(servidor, chave):
     return flags.administrator or (flags.view_channel and flags.send_messages)
 
 
-def validar(destino, nova, campos):
+def validar(destino, nova, campos, *, plano=None):
     if not _permissao(destino):
         raise Aviso(PERMISSAO)
     if not nova["enabled"] or (not campos.intersection(CONFIG) and nova["mode"] == 0):
-        return
+        return ""
     canais = set(nova["default_channel_ids"])
     if nova["mode"] == 1:
         for q in nova["prompts"]:
             for o in q["options"]:
                 canais.update(o["channel_ids"])
-    if len(canais) < 7:
-        raise Aviso("Para ativar o onboarding, inclua pelo menos 7 canais válidos.")
-    if sum(_pode_falar(destino, k) for k in canais) < 5:
-        raise Aviso("O @everyone precisa poder ver e escrever em pelo menos 5 canais do onboarding.")
+    abertos = sum(_pode_falar(destino, k) for k in canais)
+    faltou_obrigatoria = False
+    if plano and plano.completo and "enabled" in campos:
+        pares, _ = mapas(plano)
+        presentes = {q["id"] for q in nova["prompts"] if q["required"] and q["in_onboarding"]}
+        faltou_obrigatoria = any(
+            q["required"]
+            and q["in_onboarding"]
+            and pares.get(q["id"]) not in presentes
+            and "+" + q["id"] not in presentes
+            for q in plano.origem.onboarding["prompts"]
+        )
+    if faltou_obrigatoria:
+        motivo = "Falta uma pergunta obrigatória da entrada. Confira o filtro Onboarding."
+    elif len(canais) < 7:
+        motivo = f"Para ativar, inclua pelo menos 7 canais válidos. Há {len(canais)}."
+    elif abertos < 5:
+        motivo = f"O @everyone precisa ver e escrever em 5 canais. Há {abertos} com esse acesso."
+    else:
+        return ""
+    # Nunca desativar um onboarding já ativo nem reenviar o que não mudou.
+    if (
+        not plano
+        or not plano.completo
+        or destino.onboarding["enabled"]
+        or "enabled" not in campos
+        or len(campos) == 1
+    ):
+        raise Aviso(motivo)
+    campos.remove("enabled")
+    nova["enabled"] = False
+    return motivo

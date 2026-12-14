@@ -169,7 +169,7 @@ class Acompanhamento:
         async with self.bloqueio:
             if not self.mensagem:
                 return
-            if self.app and (lote.falhas or lote.aviso) and not lote.suspenso:
+            if self.app and (lote.falhas or lote.aviso or lote.onboarding_pendente) and not lote.suspenso:
                 await self.editar(Controle(self, self.app, final=True))
             else:
                 await self.editar(v.resultado(lote))

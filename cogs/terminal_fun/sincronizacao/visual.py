@@ -221,6 +221,39 @@ def resumo_acessos(plano, selecao, *, final=False):
     return "\n".join(linhas)
 
 
+def resumo_onboarding(p, selecao):
+    alteracoes = {i for i in p.onboarding if p.mudancas[i].acao != "local" or p.mudancas[i].bloqueio}
+    if not alteracoes:
+        return ""
+    incluidos = alteracoes & selecao
+    partes = [f"**Onboarding**  ·  {len(incluidos)}/{len(alteracoes)}"]
+    antes = p.destino.onboarding
+    config = next((i for i in alteracoes if p.mudancas[i].chave == "onboarding"), None)
+    if config is not None and "default_channel_ids" in p.mudancas[config].campos:
+        total = len(p.origem.onboarding["default_channel_ids"])
+        status = (
+            f"{len(antes['default_channel_ids'])} → {total}" if config in incluidos else "fora da seleção"
+        )
+        partes.append("Canais padrão **" + status + "**")
+    if config in incluidos and "enabled" in p.mudancas[config].campos:
+        partes.append("Ativar" if p.origem.onboarding["enabled"] else "Desativar")
+    linhas = ["  ·  ".join(partes)]
+    if adiados := onboarding.emojis_ausentes((p.mudancas[i] for i in incluidos), p.disponiveis(selecao)):
+        linhas.append(f"-# Emojis de respostas que ficarão pendentes · {len(adiados)}")
+    if pendentes := alteracoes - incluidos:
+        motivo = ""
+        for i in sorted(pendentes):
+            m = p.mudancas[i]
+            if m.bloqueio:
+                motivo = m.bloqueio
+                break
+            if (dep := p.requisito_pendente(m, selecao)) is not None:
+                motivo = motivo_dependencia(p.mudancas[dep])
+                break
+        linhas.append("-# " + (motivo or "Veja os itens fora da seleção no filtro Onboarding."))
+    return "\n".join(linhas)
+
+
 def previa_emojis(plano, selecao=None):
     novas = {i: emojis.tipo(m.item) for i, m in enumerate(plano.mudancas) if m.aplicavel and emojis.novo(m)}
     if not novas:
@@ -600,7 +633,7 @@ def resultado(lote, destino=None):
         cor, titulo = AMBAR, "Progresso salvo"
     elif lote.aviso:
         cor, titulo = AMBAR, "Revise o push"
-    elif lote.falhas:
+    elif lote.falhas or lote.onboarding_pendente:
         cor, titulo = AMBAR, "Push com pendências"
     else:
         cor, titulo = VERDE, "Push concluído"
@@ -609,6 +642,18 @@ def resultado(lote, destino=None):
     linhas = [f"## {titulo}"]
     if resumo_acoes:
         linhas.append(resumo_acoes)
+    if privado and lote.onboarding_confirmado:
+        cfg = lote.onboarding_confirmado
+        estado = "ativo" if cfg["ativo"] else "desativado"
+        linhas.append(
+            f"**Onboarding** · {estado}  ·  Canais padrão **{cfg['canais']}**  ·  Perguntas **{cfg['perguntas']}**"
+        )
+    if lote.onboarding_pendente:
+        linhas.append(
+            lote.onboarding_pendente if privado else "Onboarding salvo com pendências. Veja os detalhes."
+        )
+    if privado and lote.onboarding_fora:
+        linhas.append(f"-# Onboarding · {lote.onboarding_fora} fora deste push. Confira o filtro Onboarding.")
     ordens = {m.chave for m in lote.feitos if m.acao == "ordenar"}
     if "canal" in ordens:
         linhas.append("✓ Ordem dos canais e categorias")

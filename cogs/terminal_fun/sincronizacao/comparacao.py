@@ -123,6 +123,7 @@ class Mudanca:
     aviso: str = ""
     bloqueio: str = ""
     remocoes: tuple[str, ...] = ()
+    emojis_opcionais: frozenset[str] = frozenset()
 
     @property
     def grupo(self):
@@ -375,12 +376,12 @@ class Plano:
         self._ordem("canal")
         if not self.so_estrutura:
             self.mudancas.extend(onboarding.comparar(self, Mudanca))
-        # Priorizar emojis que liberam sons e assuntos de canais. A ordem
+        # Priorizar emojis usados nas perguntas, nos sons e nos assuntos. A ordem
         # original desempata e continua valendo para os demais itens.
         usos = Counter(
             chave
             for m in self.mudancas
-            if m.automatica and m.item.tipo in ("canal", "som")
+            if m.automatica and m.item.tipo in ("canal", "som", "pergunta")
             for chave in self.requisitos(m)
         )
         grupos = ("criar", "editar", "ordenar", "excluir", "revisar", "pendente", "local")
@@ -627,7 +628,7 @@ class Plano:
 
     def obrigatorios(self, m):
         if onboarding.pertence(m):
-            return onboarding.requisitos(m)
+            return onboarding.requisitos(m) - m.emojis_opcionais
         # O canal pode nascer sem o assunto. Categoria e regras de acesso
         # precisam existir desde o POST inicial, inclusive no push inverso.
         return referencias(m.dados) if m.acao == "criar" else self.requisitos(m)

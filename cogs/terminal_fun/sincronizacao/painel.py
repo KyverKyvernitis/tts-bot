@@ -275,6 +275,12 @@ class Painel(Vista):
             and self.filtro in ("todas", "acessos", "revisar", "cargos", "canais")
         ):
             itens.append(ui.TextDisplay(v.resumo_acessos(p, self.selecao)))
+        if (
+            push
+            and self.filtro in ("todas", "onboarding")
+            and (resumo := v.resumo_onboarding(p, self.selecao))
+        ):
+            itens.append(ui.TextDisplay(resumo))
         if self.filtro not in ("onboarding", "acessos") and (
             estrutura := v.previa_estrutura(p, self.selecao if push else None)
         ):
@@ -506,10 +512,17 @@ class Painel(Vista):
         so_onboarding = bool(self.selecao) and self.selecao <= p.onboarding
         if not so_onboarding and (estrutura := v.previa_estrutura(p, self.selecao)):
             itens.append(estrutura)
-        if self.selecao & p.onboarding:
-            nomes = [v.codigo(p.mudancas[i].item.nome, 40) for i in sorted(p.onboarding & self.selecao)]
-            extra = f" e mais {len(nomes) - 5}" if len(nomes) > 5 else ""
-            itens.append(ui.TextDisplay("**Onboarding**  ·  " + ", ".join(nomes[:5]) + extra))
+        if resumo := v.resumo_onboarding(p, self.selecao):
+            nomes = [
+                v.codigo(p.mudancas[i].item.nome, 40)
+                for i in sorted(p.onboarding & self.selecao)
+                if p.mudancas[i].chave != "onboarding"
+            ]
+            if nomes:
+                resumo += (
+                    "\n-# " + ", ".join(nomes[:5]) + (f" e mais {len(nomes) - 5}" if len(nomes) > 5 else "")
+                )
+            itens.append(ui.TextDisplay(resumo))
         cor, estilo = v.AZUL, PRIMARIO
         excedentes = p.excedentes(self.selecao)
         if excedentes:

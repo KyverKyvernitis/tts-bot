@@ -265,6 +265,7 @@ class Pedido:
     estado: tuple[str, ...] = ()
     cargos: OrdemCargos | None = None
     perguntas: tuple[int, ...] = ()
+    pendencia_onboarding: str = ""
 
 
 def _prioridade(m):
@@ -503,17 +504,32 @@ class Aplicacao:
         origem, destino = await ler_par(self.bot, p.origem.id, p.destino.id, self.autor, so_onboarding=True)
         if origem.onboarding != p.origem.onboarding or destino.onboarding != p.destino.onboarding:
             raise Aviso(onboarding.MUDOU)
+        adiar = set()
         for m in grupo:
             for k in onboarding.requisitos(m):
                 item = destino.itens.get(p.mapa.get(k))
+                if not item and k in m.emojis_opcionais:
+                    adiar.add(k)
+                    continue
                 if not item or not origem.itens.get(k) or item.tipo != origem.itens[k].tipo or item.gerido:
                     raise Aviso("Confira os canais, cargos e emojis vinculados à pergunta.")
-        nova, campos = onboarding.preparar_envio(p, grupo)
-        onboarding.validar(destino, nova, campos)
+                if (
+                    item.tipo == "cargo"
+                    and item.dados["permissions"] != p.destino.itens[p.mapa[k]].dados["permissions"]
+                ):
+                    raise Aviso("As permissões de um cargo da resposta mudaram. Revise o push.")
+        nova, campos = onboarding.preparar_envio(p, grupo, adiar)
+        ativacao = onboarding.validar(destino, nova, campos, plano=p)
+        avisos = []
+        if ativacao:
+            avisos.append("Ativação pendente. " + ativacao)
+        if adiar:
+            avisos.append(f"Emojis de respostas pendentes · {len(adiar)}")
+        pedido.pendencia_onboarding = "\n".join(avisos)
         if self.parar.is_set():
             return None
         # Guardar a configuração anterior e a intenção no mesmo commit do lote.
-        onboarding.iniciar_envio(p, self.lote.lote, grupo, nova)
+        onboarding.iniciar_envio(p, self.lote.lote, grupo, nova, campos)
         await self._salvar(
             (self.lote.lote, self.autor, self.destino, "backup", "onboarding", destino.onboarding, None)
         )
@@ -585,10 +601,24 @@ class Aplicacao:
                     retorno,
                 )
                 onboarding.registrar(p, retorno)
+                self.lote.onboarding_pendente = pedido.pendencia_onboarding
+                self.lote.onboarding_confirmado = {
+                    "ativo": retorno["enabled"],
+                    "canais": len(retorno["default_channel_ids"]),
+                    "perguntas": len(retorno["prompts"]),
+                }
                 for i in pedido.perguntas:
                     self.lote.itens[i].estado = "feito"
                     self.pendentes.pop(i)
-                logger.info("Push %s | fila=onboarding conferido itens=%d", self.lote.lote, len(grupo))
+                logger.info(
+                    "Push %s | fila=onboarding conferido itens=%d canais=%d perguntas=%d ativo=%s parcial=%s",
+                    self.lote.lote,
+                    len(grupo),
+                    len(retorno["default_channel_ids"]),
+                    len(retorno["prompts"]),
+                    retorno["enabled"],
+                    bool(self.lote.onboarding_pendente),
+                )
         if self.lote.falhas:
             self._propagar_falhas()
         await self._salvar(registro)
@@ -826,7 +856,10 @@ class Aplicacao:
         if perguntas and not self.ativos and "onboarding" not in ocupadas:
             # Nunca disputar o PUT com uma criação ou remoção de dependência.
             # Uma fila sem relação com a pergunta pode estar aguardando o Discord.
+            aguardando = {m.chave for m in self.pendentes.values() if emojis.novo(m)}
             prontas = all(
+                aguardando.isdisjoint(self.pendentes[i].emojis_opcionais) for i in perguntas
+            ) and all(
                 p.mapa.get(k) in p.destino.itens for i in perguntas for k in p.obrigatorios(self.pendentes[i])
             )
             if prontas and all(
@@ -983,6 +1016,13 @@ class Aplicacao:
         else:
             await self._salvar()
         self.iniciado = True
+        if p.onboarding:
+            logger.info(
+                "Push %s | fila=onboarding selecionados=%d fora=%d",
+                self.lote.lote,
+                sum(t.fila == "onboarding" for t in self.lote.itens),
+                self.lote.onboarding_fora,
+            )
         logger.info(
             "Push %s | %s total=%d concluidos=%d",
             self.lote.lote,

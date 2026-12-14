@@ -50,6 +50,8 @@ def _selo(p: Plano, m: Mudanca, anteriores):
         # A escrita pode reenviar a lista inteira. Verificar também os itens
         # não selecionados antes de retomar uma execução suspensa.
         dados = (p.origem.onboarding, p.destino.onboarding, m.alvo, m.campos, m.remocoes)
+        if p.completo and m.aviso:
+            dados += (m.aviso,)
     elif m.acao == "ordenar":
         dados = (_ordem(p.origem, m.chave), _ordem(p.destino, m.chave, anteriores))
     elif m.acao == "excluir":
@@ -82,6 +84,7 @@ class Etapa:
     erro: str = ""
     falta_assunto: bool = False
     falta_estado_topico: bool = False
+    emojis_opcionais: list[str] = field(default_factory=list)
 
 
 @dataclass
@@ -103,6 +106,9 @@ class Lote:
     so_estrutura: bool = False
     completo: bool = False
     backup_acessos: bool = False
+    onboarding_fora: int = 0
+    onboarding_pendente: str = ""
+    onboarding_confirmado: dict = field(default_factory=dict)
 
     @classmethod
     def criar(cls, p, autor, selecao, mensagem=None):
@@ -114,7 +120,17 @@ class Lote:
         if p.categorias_com_impacto(selecao):
             raise Aviso("A categoria afetaria canais fora da seleção. Confira as permissões.")
         anteriores = set(p.destino.itens) if any(m.acao == "ordenar" for m in escolhidas) else set()
-        itens = [Etapa(m.acao, m.chave, fila(m), _selo(p, m, anteriores), m.item.nome) for m in escolhidas]
+        itens = [
+            Etapa(
+                m.acao,
+                m.chave,
+                fila(m),
+                _selo(p, m, anteriores),
+                m.item.nome,
+                emojis_opcionais=sorted(m.emojis_opcionais),
+            )
+            for m in escolhidas
+        ]
         canal = mensagem.channel.id if mensagem else 0
         return cls(
             p.origem.id,
@@ -127,6 +143,9 @@ class Lote:
             so_estrutura=p.so_estrutura,
             completo=p.completo,
             backup_acessos=p.completo and any(m.altera_acessos for m in escolhidas),
+            onboarding_fora=sum(
+                p.mudancas[i].acao != "local" or bool(p.mudancas[i].bloqueio) for i in p.onboarding - selecao
+            ),
         )
 
     def serializar(self):
@@ -141,6 +160,9 @@ class Lote:
                 "so_estrutura": self.so_estrutura,
                 "completo": self.completo,
                 "backup_acessos": self.backup_acessos,
+                "onboarding_fora": self.onboarding_fora,
+                "onboarding_pendente": self.onboarding_pendente,
+                "onboarding_confirmado": self.onboarding_confirmado,
                 "itens": [vars(item) for item in self.itens],
                 "anteriores": self.anteriores,
                 "restantes": self.restantes,
@@ -211,6 +233,10 @@ class Lote:
                     continue
                 raise Aviso(REVISAO)
             indice, m = possiveis[etapa.selo]
+            # Um emoji criado pelo próprio lote deixa de ser opcional. Perder
+            # um vínculo que existia na revisão, por outro lado, requer nova prévia.
+            if not m.emojis_opcionais.issubset(etapa.emojis_opcionais):
+                raise Aviso(REVISAO)
             indices.add(indice)
             fila_atual[n] = m
         if len(indices) != len(fila_atual) or p.dependencias(indices):
