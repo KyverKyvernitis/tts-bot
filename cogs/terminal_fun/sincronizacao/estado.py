@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import sqlite3
@@ -67,6 +68,7 @@ class Vinculo:
     codigo: str = field(default_factory=lambda: uuid.uuid4().hex)
     versao: int = 0
     onboarding: dict = field(default_factory=dict)
+    destinos_estrutura: list[str] = field(default_factory=list)
 
     def outro(self, origem: str) -> str:
         if origem not in (self.a, self.b):
@@ -125,6 +127,11 @@ class Banco:
                 lote TEXT NOT NULL, dados TEXT NOT NULL, cancelado INTEGER NOT NULL DEFAULT 0)""")
             db.execute("""CREATE TABLE IF NOT EXISTS limites (
                 destino TEXT, fila TEXT, ate REAL NOT NULL, PRIMARY KEY(destino, fila))""")
+            db.execute("""CREATE TABLE IF NOT EXISTS backups_permissoes (
+                codigo TEXT NOT NULL REFERENCES vinculos(codigo) ON DELETE CASCADE,
+                servidor TEXT NOT NULL, lote TEXT PRIMARY KEY, autor TEXT NOT NULL,
+                instante INTEGER NOT NULL, acao TEXT NOT NULL, dados TEXT NOT NULL,
+                sha256 TEXT NOT NULL)""")
             yield db
 
     @staticmethod
@@ -135,6 +142,7 @@ class Banco:
                 "bases": vinculo.bases,
                 "pendentes": vinculo.pendentes,
                 "onboarding": vinculo.onboarding,
+                "destinos_estrutura": vinculo.destinos_estrutura,
             },
             ensure_ascii=False,
             separators=(",", ":"),
@@ -164,7 +172,7 @@ class Banco:
                 (vinculo.codigo, *ids, vinculo.versao, self._json(vinculo)),
             )
 
-    def salvar(self, vinculo: Vinculo, registro: tuple | None = None, *, execucao=None) -> None:
+    def salvar(self, vinculo: Vinculo, registro: tuple | None = None, *, execucao=None, backup=None) -> None:
         with self._conexao() as db:
             alterada = db.execute(
                 "UPDATE vinculos SET dados=?, versao=versao+1 WHERE codigo=? AND versao=?",
@@ -172,6 +180,21 @@ class Banco:
             )
             if not alterada.rowcount:
                 raise VinculoAlterado("O vínculo mudou. Confira a prévia novamente.")
+            if backup is not None:
+                conteudo = json.dumps(backup, separators=(",", ":"))
+                db.execute(
+                    "INSERT INTO backups_permissoes VALUES (?,?,?,?,?,?,?,?)",
+                    (
+                        vinculo.codigo,
+                        execucao.servidor,
+                        execucao.lote,
+                        str(execucao.autor),
+                        int(execucao.inicio),
+                        execucao.acao,
+                        conteudo,
+                        hashlib.sha256(conteudo.encode()).hexdigest(),
+                    ),
+                )
             if registro:
                 lote, autor, destino, acao, chave, antes, depois = registro
                 db.execute(
@@ -202,13 +225,34 @@ class Banco:
                     raise VinculoAlterado("Já existe outro push entre esses servidores.")
                 if execucao.esperas:
                     # O prazo é do servidor de destino e sobrevive ao cancelamento.
-                    destino = vinculo.outro(execucao.origem)
+                    destino = (
+                        execucao.servidor if hasattr(execucao, "servidor") else vinculo.outro(execucao.origem)
+                    )
                     db.executemany(
                         """INSERT INTO limites(destino,fila,ate) VALUES (?,?,?)
                         ON CONFLICT(destino,fila) DO UPDATE SET ate=max(ate,excluded.ate)""",
                         [(destino, fila, ate) for fila, ate in execucao.esperas.items()],
                     )
         vinculo.versao += 1
+
+    def backups(self, codigo, servidor):
+        with self._conexao() as db:
+            return db.execute(
+                "SELECT lote,instante,acao FROM backups_permissoes WHERE codigo=? AND servidor=? ORDER BY rowid DESC",
+                (codigo, servidor),
+            ).fetchall()
+
+    def backup(self, codigo, servidor, lote):
+        with self._conexao() as db:
+            linha = db.execute(
+                "SELECT dados,sha256 FROM backups_permissoes WHERE codigo=? AND servidor=? AND lote=?",
+                (codigo, servidor, lote),
+            ).fetchone()
+        if not linha:
+            raise Aviso("Esse backup não pertence a este servidor e vínculo.")
+        if hashlib.sha256(linha[0].encode()).hexdigest() != linha[1]:
+            raise Aviso("Backup danificado. Nenhuma alteração será enviada.")
+        return json.loads(linha[0])
 
     def limites(self, destino):
         with self._conexao() as db:

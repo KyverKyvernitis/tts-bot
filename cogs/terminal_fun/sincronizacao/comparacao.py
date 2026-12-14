@@ -228,6 +228,7 @@ class Plano:
     vinculo: Vinculo
     origem: Servidor
     destino: Servidor
+    so_estrutura: bool = False
     mudancas: list[Mudanca] = field(default_factory=list, init=False)
     espera_emojis: float = field(default=0, init=False)
 
@@ -260,7 +261,8 @@ class Plano:
         return {
             k
             for k in m.campos
-            if k in ("icon", "unicode_emoji", "colors", "bitrate") and bruto[k] != m.item.dados[k]
+            if k in ("icon", "unicode_emoji", "colors", "bitrate", "permissions", "permission_overwrites")
+            and bruto[k] != m.item.dados[k]
         }
 
     def candidatos(self, item: Item):
@@ -306,6 +308,8 @@ class Plano:
         for chave, item in self.origem.itens.items():
             if item.gerido:
                 continue
+            if self.so_estrutura and item.tipo not in ("cargo", "canal", "categoria"):
+                continue
             item = _estilo_disponivel(item, self.destino)
             alvo = self.mapa.get(chave)
             outro = self.destino.itens.get(alvo)
@@ -322,6 +326,9 @@ class Plano:
             if chave in self.origem.itens or alvo not in self.destino.itens:
                 continue
             item = self.destino.itens[alvo]
+            # Excluir um cargo também altera os acessos dos membros e canais.
+            if self.so_estrutura and item.tipo not in ("canal", "categoria"):
+                continue
             if item.tipo == "topico":
                 self._adicionar(
                     Mudanca(
@@ -337,12 +344,15 @@ class Plano:
             self._adicionar(m)
 
         for alvo, item in self.destino.itens.items():
+            if self.so_estrutura and item.tipo not in ("cargo", "canal", "categoria"):
+                continue
             if alvo not in self.ocupados and not item.gerido:
                 self._adicionar(Mudanca("local", alvo, alvo, item))
 
         self._ordem("cargo")
         self._ordem("canal")
-        self.mudancas.extend(onboarding.comparar(self, Mudanca))
+        if not self.so_estrutura:
+            self.mudancas.extend(onboarding.comparar(self, Mudanca))
         # Priorizar emojis que liberam sons e assuntos de canais. A ordem
         # original desempata e continua valendo para os demais itens.
         usos = Counter(
@@ -355,6 +365,17 @@ class Plano:
         self.mudancas.sort(key=lambda m: (grupos.index(m.grupo), -usos[m.chave] if emojis.novo(m) else 0))
 
     def _novo(self, chave, item, alvo):
+        if self.so_estrutura:
+            dados = dict(item.dados)
+            if item.tipo == "cargo":
+                dados["permissions"] = "0"
+            else:
+                # O ID local de @everyone é o do servidor. A tradução normal do
+                # push resolve o ID de destino, sem dependências da ACL original.
+                dados["permission_overwrites"] = [
+                    {"type": 0, "id": self.origem.id, "allow": "0", "deny": "1024"}
+                ]
+            item = replace(item, dados=dados, locais=[])
         m = Mudanca("criar", chave, alvo, item, tuple(item.dados))
         if chave in self.vinculo.pendentes:
             m.aviso = "O Discord não confirmou a criação. Confira o destino antes de tentar de novo."
@@ -381,6 +402,8 @@ class Plano:
         dados = traduzir(item.dados, self.mapa)
         grupos = defaultdict(list)
         for campo, valor in dados.items():
+            if self.so_estrutura and campo not in ("name", "parent_id"):
+                continue
             existente = outro.dados.get(campo)
             if valor == existente:
                 continue

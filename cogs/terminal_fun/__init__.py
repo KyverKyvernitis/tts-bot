@@ -156,9 +156,11 @@ FUN_SPECS: tuple[SubcommandSpec, ...] = (
 SYNC_SPECS = (
     SubcommandSpec("link", "Vincula sem copiar. Use sem argumento para comparar os dois servidores.",
                    "_cmd link [convite ou ID]", "_cmd link 123456789012345678", "Sincronização"),
-    SubcommandSpec("push", "Escolha o que enviar daqui para o outro servidor ou acompanhe um push em andamento.",
+    SubcommandSpec("push", "Escolha o que enviar. Só estrutura preserva os acessos e fica salvo para o destino.",
                    "_cmd push", "_cmd push", "Sincronização"),
-    SubcommandSpec("unlink", "Apaga o vínculo e o histórico. Os itens dos dois servidores ficam intactos.",
+    SubcommandSpec("perms", "Revise, zere ou restaure as permissões deste servidor. Exige administrador nos dois.",
+                   "_cmd perms", "_cmd perms", "Sincronização"),
+    SubcommandSpec("unlink", "Apaga o vínculo, o histórico e os backups de permissões. Mantém os itens dos servidores.",
                    "_cmd unlink", "_cmd unlink", "Sincronização"),
 )
 ALL_SPECS: tuple[SubcommandSpec, ...] = TOOL_SPECS + FUN_SPECS + SYNC_SPECS
@@ -826,7 +828,7 @@ class TerminalFunRouter:
         return (
             "## 🧰 Central de comandos\n"
             "**Sincronização · Administrador em ambos**\n"
-            "`link` · `push` · `unlink`\n\n"
+            "`link` · `push` · `perms` · `unlink`\n\n"
             "**Ferramentas do proprietário**\n"
             "`help` · `dm` · `canal` · `nano` · `anunciar`\n\n"
             "**Diversão**\n"

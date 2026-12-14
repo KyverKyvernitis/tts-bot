@@ -100,6 +100,7 @@ class Lote:
     suspenso: bool = False
     aviso: str = ""
     ordem_cargos: OrdemCargos | None = None
+    so_estrutura: bool = False
 
     @classmethod
     def criar(cls, p, autor, selecao, mensagem=None):
@@ -119,6 +120,7 @@ class Lote:
             itens,
             sorted(anteriores),
             sum(m.aplicavel for m in p.mudancas) - len(itens),
+            so_estrutura=p.so_estrutura,
         )
 
     def serializar(self):
@@ -130,6 +132,7 @@ class Lote:
                 "canal": self.canal,
                 "mensagem": self.mensagem,
                 "lote": self.lote,
+                "so_estrutura": self.so_estrutura,
                 "itens": [vars(item) for item in self.itens],
                 "anteriores": self.anteriores,
                 "restantes": self.restantes,
@@ -172,6 +175,8 @@ class Lote:
         self.itens[indice].falta_estado_topico = True
 
     def revalidar(self, p: Plano):
+        if self.so_estrutura != p.so_estrutura:
+            raise Aviso(REVISAO)
         anteriores = set(self.anteriores)
         possiveis = {_selo(p, m, anteriores): (i, m) for i, m in enumerate(p.mudancas) if m.aplicavel}
         fila_atual = {}

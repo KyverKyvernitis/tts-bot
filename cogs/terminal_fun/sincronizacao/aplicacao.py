@@ -319,7 +319,7 @@ class Aplicacao:
     async def _revalidar(self):
         p = self.plano
         a, b = await ler_par(self.bot, p.origem.id, p.destino.id, self.autor, p.vinculo)
-        novo = Plano(p.vinculo, a, b)
+        novo = Plano(p.vinculo, a, b, so_estrutura=self.lote.so_estrutura)
         self.pendentes = self.lote.revalidar(novo)
         self.plano = novo
         self._conferir_vagas()
@@ -584,6 +584,15 @@ class Aplicacao:
         # Fixar o mapa antes de baixar arquivos. Os pares de outras filas podem mudar.
         mapa = dict(p.mapa)
         dados = await _preparar(self.bot.http, p, m, mapa)
+        if (
+            p.so_estrutura
+            and m.acao == "criar"
+            and "permission_overwrites" in dados
+            and not discord.Permissions(p.destino.permissoes).administrator
+        ):
+            dados["permission_overwrites"].append(
+                {"type": 1, "id": str(self.bot.user.id), "allow": "1024", "deny": "0"}
+            )
         if m.acao == "criar" and any(mapa.get(k) not in p.destino.itens for k in p.requisitos(m)):
             pedido.adiar = True
             dados.pop("topic", None)

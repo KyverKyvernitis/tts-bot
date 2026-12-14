@@ -188,6 +188,8 @@ def cabecalho(plano, titulo):
 def resumo(plano):
     contagem = Counter(m.grupo for m in plano.mudancas)
     if not contagem:
+        if plano.so_estrutura:
+            return "A estrutura vinculada já está em dia."
         if plano.origem.foruns_incompletos or plano.destino.foruns_incompletos:
             return "Alguns fóruns ficaram com a leitura incompleta. Confira a prévia."
         return "Os itens vinculados já estão em dia."
@@ -465,7 +467,11 @@ def detalhes(plano, m, pagina):
             else:
                 linhas.append(f"**{CAMPOS[campo]}**  {codigo(de, 80)} → {codigo(para, 80)}")
     if m.acao == "criar":
+        if plano.so_estrutura:
+            linhas.append("Cargo sem permissões." if m.item.tipo == "cargo" else "Privado para @everyone.")
         for campo, valor in m.dados.items():
+            if plano.so_estrutura and campo in ("permissions", "permission_overwrites"):
+                continue
             if campo != "name" and valor:
                 rotulo_campo = "Fórum" if campo == "parent_id" and m.item.tipo == "topico" else CAMPOS[campo]
                 linhas.extend(_blocos(rotulo_campo, _valor(campo, valor, lado)))

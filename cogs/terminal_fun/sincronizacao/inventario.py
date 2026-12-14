@@ -51,7 +51,7 @@ def _poderes(guild, membro):
     return permissoes, topo
 
 
-async def autorizar(bot, servidor: str, autor: int):
+async def autorizar(bot, servidor: str, autor: int, *, com_membro=False):
     guild_id = int(servidor)
     if not bot.get_guild(guild_id):
         raise Aviso(ACESSO)
@@ -65,7 +65,7 @@ async def autorizar(bot, servidor: str, autor: int):
     permissoes, _ = _poderes(guild, membro)
     if not discord.Permissions(permissoes).administrator:
         raise Aviso(ADMIN)
-    return guild
+    return (guild, membro) if com_membro else guild
 
 
 def _cargo(bruto, servidor):

@@ -58,7 +58,7 @@ class Vista(ui.LayoutView):
         ):
             return True
         await interaction.response.send_message(
-            view=v.cartao("Painel privado", "Abra o seu painel com `_cmd link`.", v.NEUTRO),
+            view=v.cartao("Painel privado", f"Abra o seu painel com `_cmd {self.modo}`.", v.NEUTRO),
             ephemeral=True,
             allowed_mentions=SEM_MENCOES,
         )
@@ -76,7 +76,8 @@ class Vista(ui.LayoutView):
         if not isinstance(error, Aviso):
             logger.exception("Erro no painel de sincronização", exc_info=error)
         self.stop()
-        vista = v.cartao("Sincronização interrompida", motivo(error), v.AMBAR)
+        titulo = "Operação interrompida" if self.modo == "perms" else "Sincronização interrompida"
+        vista = v.cartao(titulo, motivo(error), v.AMBAR)
         if interaction.response.is_done():
             await interaction.edit_original_response(view=vista, allowed_mentions=SEM_MENCOES)
         else:
@@ -96,6 +97,8 @@ class Abertura(Vista):
             )
         elif modo == "push":
             titulo, texto, botao = "Enviar mudanças", v.resumo(plano), "Escolher mudanças"
+            if plano.so_estrutura:
+                titulo = "Enviar só a estrutura"
         elif criado:
             qtd = max(0, len(plano.mapa) - 2)
             titulo, texto, botao = (
@@ -146,6 +149,7 @@ class Painel(Vista):
         self.selecao = plano.selecionadas() if modo == "push" else set()
         self.retiradas = set()
         self.antes_de_limpar = set()
+        self.personalizada = False
         self.filtro = "todas"
         self.pagina = 0
         self.pagina_detalhe = 0
@@ -163,7 +167,7 @@ class Painel(Vista):
             itens.extend(
                 [
                     ui.TextDisplay(
-                        "O histórico será apagado. Os canais, cargos e outros itens serão mantidos."
+                        "O histórico e os backups de permissões deste vínculo serão apagados. Os canais e cargos serão mantidos."
                     ),
                     ui.ActionRow(
                         Botao("cancelar", "Cancelar"), Botao("desvincular", "Desvincular", estilo=PERIGO)
@@ -183,6 +187,12 @@ class Painel(Vista):
         p = self.plano
         push = self.modo == "push"
         itens = v.cabecalho(p, "Escolha o que enviar" if push else "Comparar servidores")
+        if push and p.so_estrutura:
+            itens[
+                0
+            ].content += (
+                "\n-# Só estrutura · Salvo para este destino. Novos canais privados e cargos sem permissões."
+            )
         contagem = Counter(m.grupo for m in p.mudancas)
         contagem["todas"] = len(p.mudancas)
         opcoes = [
@@ -220,13 +230,22 @@ class Painel(Vista):
         if len(opcoes) > 1:
             itens.append(ui.ActionRow(Menu("filtrar", "Filtrar alterações", opcoes)))
         if not p.mudancas and not (p.origem.foruns_incompletos or p.destino.foruns_incompletos):
-            itens.append(ui.TextDisplay("**Tudo em dia**\nOs itens vinculados já coincidem."))
+            itens.append(
+                ui.TextDisplay(
+                    "**Estrutura em dia**"
+                    if p.so_estrutura
+                    else "**Tudo em dia**\nOs itens vinculados já coincidem."
+                )
+            )
         if self.filtro != "onboarding" and (
             estrutura := v.previa_estrutura(p, self.selecao if push else None)
         ):
             itens.append(estrutura)
         if previa and self.filtro not in ("canais", "topicos", "cargos", "sons", "onboarding"):
-            itens.append(previa)
+            if isinstance(itens[-1], ui.TextDisplay):
+                itens[-1].content += "\n" + previa.content
+            else:
+                itens.append(previa)
         linhas = [
             (i, m)
             for i, m in enumerate(p.mudancas)
@@ -269,6 +288,16 @@ class Painel(Vista):
             itens.append(ui.Section(ui.TextDisplay(texto), accessory=Botao(str(i), "Ver")))
         if len(linhas) > PAGINA:
             itens.append(navegacao(self.pagina, (len(linhas) + PAGINA - 1) // PAGINA, "anterior", "proxima"))
+        if push:
+            modo = Botao(
+                "estrutura",
+                "✓ Só estrutura" if p.so_estrutura else "Só estrutura",
+                estilo=discord.ButtonStyle.success if p.so_estrutura else discord.ButtonStyle.secondary,
+            )
+            if len(linhas) > PAGINA:
+                itens[-1].add_item(modo)
+            else:
+                itens.append(ui.ActionRow(modo))
         cor = v.AZUL
         acoes = [Botao("cancelar", "Cancelar" if push else "Fechar")]
         if push:
@@ -434,6 +463,8 @@ class Painel(Vista):
             )
             return itens, v.AMBAR if aviso else v.AZUL
         itens = v.cabecalho(p, "Revisão final")
+        if p.so_estrutura:
+            itens[0].content += "\n-# Só estrutura · Permissões atuais preservadas."
         escolhidas = [p.mudancas[i] for i in sorted(self.selecao)]
         excluir = [m for m in escolhidas if m.acao == "excluir"]
         faltam = p.dependencias(self.selecao)
@@ -495,7 +526,21 @@ class Painel(Vista):
                 self.stop()
                 await self._executar(interaction, acao)
                 return
-            if acao == "associar":
+            if acao == "estrutura" and self.modo == "push" and not self.confirmando and self.indice is None:
+                marcadas = {self.plano.mudancas[i].identidade for i in self.selecao}
+                self.plano = await self.servico.alternar_estrutura(self.plano, self.autor)
+                if self.personalizada:
+                    self.selecao = {
+                        i
+                        for i, m in enumerate(self.plano.mudancas)
+                        if m.aplicavel and m.identidade in marcadas
+                    }
+                else:
+                    self.selecao = self.plano.selecionadas()
+                self.antes_de_limpar.clear()
+                self.retiradas.clear()
+                self.filtro, self.pagina = "todas", 0
+            elif acao == "associar":
                 self.retiradas.clear()
                 self.antes_de_limpar.clear()
                 selecionadas = {self.plano.mudancas[i].identidade for i in self.selecao}
@@ -520,6 +565,8 @@ class Painel(Vista):
         return p.ajustar_selecao(self.selecao | elegiveis) & elegiveis
 
     def _navegar(self, acao, valor):
+        if acao in ("limpar", "alternar", "sem_emojis", "sem_topicos", "incluir_topicos", "incluir_canais"):
+            self.personalizada = True
         if acao.isdecimal():
             self.indice = int(acao)
             self.pagina_detalhe = 0

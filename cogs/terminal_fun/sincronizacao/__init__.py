@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 import sqlite3
 from contextlib import asynccontextmanager
@@ -16,9 +17,11 @@ from .estado import Aviso, Banco
 from .inventario import ADMIN, autorizar, ler_par, resolver
 from .lote import Lote
 from .painel import SEM_MENCOES, Abertura
+from .painel_perms import AbrirPermissoes, ControlePermissoes
+from .permissoes import Gestor
 
 logger = logging.getLogger(__name__)
-SUBCOMANDOS = {"link", "push", "unlink"}
+SUBCOMANDOS = {"link", "push", "unlink", "perms"}
 SEM_VINCULO = "Vincule os servidores com `_cmd link <convite ou ID>`."
 
 
@@ -28,6 +31,7 @@ class Sincronizacao:
         self.banco = Banco(caminho)
         self.em_uso = set()
         self.ativos = {}
+        self.perms = Gestor(self)
         self.recuperacao = None
         self.fechando = False
         self.saida = asyncio.Event()
@@ -40,11 +44,13 @@ class Sincronizacao:
         self.saida.set()
         for app, _ in list(self.ativos.values()):
             app.suspender()
-        if self.recuperacao and not self.ativos:
+        for op in list(self.perms.ativos.values()):
+            op.suspender()
+        if self.recuperacao and not (self.ativos or self.perms.ativos):
             self.recuperacao.cancel()
         if self.recuperacao:
             await asyncio.gather(self.recuperacao, return_exceptions=True)
-        while self.ativos:
+        while self.ativos or self.perms.ativos:
             await asyncio.sleep(0.1)
 
     async def _retomar(self):
@@ -86,6 +92,9 @@ class Sincronizacao:
                 if not registros:
                     return
                 _, dados, cancelado = registros[0]
+                if "perms" in json.loads(dados):
+                    await self.perms.retomar(codigo, dados, cancelado)
+                    return
                 lote = Lote.ler(dados, cancelado)
                 msg = None
                 if lote.mensagem:
@@ -104,7 +113,7 @@ class Sincronizacao:
                     else:
                         if self.fechando:
                             return
-                        await self._rodar(Plano(vinculo, a, b), lote, painel)
+                        await self._rodar(Plano(vinculo, a, b, so_estrutura=lote.so_estrutura), lote, painel)
                         return
                 await asyncio.to_thread(self.banco.encerrar, codigo, lote.lote)
                 await painel.finalizar(lote)
@@ -114,13 +123,16 @@ class Sincronizacao:
     @asynccontextmanager
     async def _reservar(self, plano):
         codigo = plano.vinculo.codigo
-        if codigo in self.em_uso or codigo in self.ativos:
+        if codigo in self.em_uso or codigo in self.ativos or codigo in self.perms.ativos:
             raise Aviso("Já existe uma operação entre esses servidores.")
         self.em_uso.add(codigo)
         try:
             with self.banco.reservar(codigo):
                 await self._conferir_versao(plano)
-                if await asyncio.to_thread(self.banco.execucoes, codigo):
+                execucoes = await asyncio.to_thread(self.banco.execucoes, codigo)
+                if execucoes and "perms" in json.loads(execucoes[0][1]):
+                    raise Aviso("Uma alteração de permissões aguarda retomada. Confira `_cmd perms`.")
+                if execucoes:
                     raise Aviso("Um push aguarda retomada. Abra `_cmd push` para acompanhar.")
                 yield
         finally:
@@ -146,6 +158,8 @@ class Sincronizacao:
 
     async def aplicar(self, plano, autor, selecao, progresso=None, *, mensagem=None):
         async with self._reservar(plano):
+            if plano.so_estrutura != (plano.destino.id in plano.vinculo.destinos_estrutura):
+                raise Aviso(DESATUALIZADO)
             lote = Lote.criar(plano, autor, selecao, mensagem)
             return await self._rodar(plano, lote, Acompanhamento(mensagem), selecao, progresso)
 
@@ -200,11 +214,27 @@ class Sincronizacao:
                 vinculo.bases[a.id][m.chave] = fotografia(a.itens[m.chave])
                 vinculo.bases[b.id][alvo] = fotografia(b.itens[alvo])
             await asyncio.to_thread(self.banco.salvar, vinculo)
-            atualizado = Plano(vinculo, a, b)
+            atualizado = Plano(vinculo, a, b, so_estrutura=plano.so_estrutura)
             atualizado.espera_emojis = plano.espera_emojis
             return atualizado
 
-    async def preparar(self, origem, autor, argumento):
+    async def alternar_estrutura(self, plano, autor):
+        async with self._reservar(plano):
+            await self.validar(plano, autor)
+            vinculo = plano.vinculo
+            destinos = set(vinculo.destinos_estrutura)
+            ativo = not plano.so_estrutura
+            if ativo:
+                destinos.add(plano.destino.id)
+            else:
+                destinos.discard(plano.destino.id)
+            vinculo.destinos_estrutura = sorted(destinos)
+            await asyncio.to_thread(self.banco.salvar, vinculo)
+            novo = Plano(vinculo, plano.origem, plano.destino, so_estrutura=ativo)
+            novo.espera_emojis = plano.espera_emojis
+            return novo
+
+    async def preparar(self, origem, autor, argumento, *, push=False):
         vinculo = await asyncio.to_thread(self.banco.carregar, origem)
         if argumento:
             destino = await resolver(self.bot, argumento)
@@ -235,7 +265,7 @@ class Sincronizacao:
                 async with self._reservar(anterior):
                     if onboarding.recuperar(anterior):
                         await asyncio.to_thread(self.banco.salvar, vinculo)
-        plano = Plano(vinculo, a, b)
+        plano = Plano(vinculo, a, b, so_estrutura=push and destino in vinculo.destinos_estrutura)
         if any(emojis.novo(m) for m in plano.mudancas):
             limites = await asyncio.to_thread(self.banco.limites, destino)
             plano.espera_emojis = limites.get("emoji", 0)
@@ -261,11 +291,25 @@ class Sincronizacao:
             )
             return
         msg = await ctx.reply(
-            view=visual.cartao("Sincronização", "Comparando os servidores…"),
+            view=visual.cartao("Permissões", "Conferindo os acessos…")
+            if comando == "perms"
+            else visual.cartao("Sincronização", "Comparando os servidores…"),
             mention_author=False,
             allowed_mentions=SEM_MENCOES,
         )
         try:
+            if comando == "perms":
+                leitura = await self.perms.abrir(str(ctx.guild.id), autor.id)
+                op = self.perms.ativos.get(leitura.vinculo.codigo)
+                if op and op.t.servidor == leitura.origem.id:
+                    vista = ControlePermissoes(op, temporario=True)
+                elif op or leitura.vinculo.codigo in self.ativos:
+                    raise Aviso("Aguarde a operação em andamento entre os dois servidores.")
+                else:
+                    vista = AbrirPermissoes(self, autor.id, leitura)
+                    vista.mensagem = msg
+                await msg.edit(view=vista, allowed_mentions=SEM_MENCOES)
+                return
             if comando == "push":
                 for app, painel in list(self.ativos.values()):
                     if str(ctx.guild.id) not in (app.lote.origem, app.plano.destino.id):
@@ -283,7 +327,7 @@ class Sincronizacao:
                     await painel.reabrir(app, msg)
                     return
             plano, criado = await self.preparar(
-                str(ctx.guild.id), autor.id, argumentos[0] if argumentos else None
+                str(ctx.guild.id), autor.id, argumentos[0] if argumentos else None, push=comando == "push"
             )
             vista = Abertura(self, autor.id, plano, comando, criado)
             vista.mensagem = msg
