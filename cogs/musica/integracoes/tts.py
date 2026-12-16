@@ -207,16 +207,13 @@ async def preparar_fallback_local_apos_lavalink(bot: Any, guild: Any, vc: Any, *
     return await metodo(guild, vc, reason=reason)
 
 
-async def cancelar_tts_remoto(owner: Any, item: Any) -> None:
+async def cancelar_tts_remoto(owner: Any, item: Any, *, destino_musica: Any = None) -> None:
     """Cancela um overlay TTS ativo no Music Agent sem expor o protocolo ao TTS."""
     if not getattr(item, "_tts_remote_active", False):
         return
     item._tts_remote_active = False
     strict = getattr(item, "_tts_remote_existing_voice", False)
     item._tts_remote_existing_voice = False
-    requester = getattr(owner, "_request_phone_worker_json", None)
-    if not callable(requester):
-        return
     payload = {
         "action": "cancel_tts",
         "guild_id": int(getattr(item, "guild_id", 0) or 0),
@@ -225,6 +222,16 @@ async def cancelar_tts_remoto(owner: Any, item: Any) -> None:
     }
     if strict:
         payload["require_existing_voice"] = True
+    elif destino_musica is not None:
+        from ..agente_telefone.protocolo import montar_comando
+        from ..agente_telefone.roteamento import post_json_destino
+
+        with contextlib.suppress(Exception):
+            await post_json_destino(destino=destino_musica, payload=montar_comando(**payload), timeout_seconds=2)
+        return
+    requester = getattr(owner, "_request_phone_worker_json", None)
+    if not callable(requester):
+        return
     with contextlib.suppress(Exception):
         await requester(
             task="voice_agent_cancel_tts_existing" if strict else "music_agent_command",
@@ -321,6 +328,8 @@ async def rotear_item_tts_para_musica(
 
     dequeue_started_at = float(getattr(item, "_dequeued_at_monotonic", time.monotonic()))
     use_native = False
+    destino_musica = None
+    item._tts_remote_active = False
     try:
         cached_payload: dict[str, Any] = {}
         compatible_with_native = getattr(owner, "_native_existing_phone_voice_compatible", None)
@@ -380,6 +389,9 @@ async def rotear_item_tts_para_musica(
                 raise RuntimeError("TTS nativo recusado antes do primeiro frame")
         else:
             if supports_cache:
+                # O vínculo da guild pode mudar enquanto a fala está tocando.
+                from ..agente_telefone.roteamento import control_destination
+                destino_musica = control_destination(guild_id, "tts")
                 item._tts_remote_active = True
             playback_result = await tocar_tts_via_agente(
                 bot,
@@ -399,6 +411,7 @@ async def rotear_item_tts_para_musica(
                 ),
                 timeout=owner._estimate_playback_timeout(item),
             )
+        item._tts_remote_active = False
         # Resposta HTTP bem-sucedida não significa que o overlay tocou. Antes
         # esse caso era marcado como consumido mesmo quando o agente respondia
         # ``ok=false`` (por exemplo, espelho stale e sessão já encerrada), fazendo
@@ -406,6 +419,10 @@ async def rotear_item_tts_para_musica(
         # política segura de fallback logo abaixo.
         if isinstance(playback_result, dict) and playback_result.get("ok") is False:
             worker_result = playback_result.get("worker_result")
+            if (not performance and isinstance(worker_result, dict)
+                    and worker_result.get("partial_playback") is True):
+                logger.warning("[tts_voice] fala parcial no agente musical | guild=%s", guild_id)
+                return True, audio_task
             worker_error = (worker_result or {}).get("error") if isinstance(worker_result, dict) else ""
             detail = str(
                 worker_error
@@ -414,7 +431,6 @@ async def rotear_item_tts_para_musica(
                 or "falha na sessão musical TTS"
             )
             raise RuntimeError(detail)
-        item._tts_remote_active = False
         playback_started_at = (
             float(playback_result.get("playback_started_at", time.monotonic()) or time.monotonic())
             if isinstance(playback_result, dict)
@@ -463,10 +479,10 @@ async def rotear_item_tts_para_musica(
         )
         return True, audio_task
     except asyncio.CancelledError:
-        item._tts_remote_active = False
+        # _clear cancela a tarefa local. O mixer remoto tem vida própria.
+        await cancelar_tts_remoto(owner, item, destino_musica=destino_musica)
         raise
     except Exception as exc:
-        item._tts_remote_active = False
         if use_native and getattr(exc, "code", None) in {"remote_playback_unconfirmed", "stream_incomplete"}:
             # Uma fala parcial ou sem recibo nunca entra no fallback.
             raise
@@ -474,7 +490,11 @@ async def rotear_item_tts_para_musica(
                               or "nenhum worker online" in str(exc).lower()
                               or "no worker online" in str(exc).lower())
         if worker_unavailable:
+            item._tts_remote_active = False
             setattr(item, "_tts_music_worker_unavailable", True)
+        else:
+            # Uma perda de conexão também pode deixar o áudio ativo no agente.
+            await cancelar_tts_remoto(owner, item, destino_musica=destino_musica)
         if performance:
             # Singing and text effects cannot use the Music Agent's text-only
             # fallback. Let the caller show a failure instead of consuming the

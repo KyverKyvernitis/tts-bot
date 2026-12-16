@@ -2300,6 +2300,45 @@ def test_command_id_deduplica_retry_de_playback(music):
     run(scenario())
 
 
+def test_tts_interrompido_apos_primeiro_frame_nao_reinicia_com_o_mesmo_comando(music):
+    async def scenario():
+        agent = music.MusicAgent()
+        track = types.SimpleNamespace(read=lambda: b"\x01\x00" * 1920, cleanup=lambda: None)
+        mixer = music.AgentMixedAudioSource(
+            loop=asyncio.get_running_loop(), music_source=track, music_volume=1.0, persistent=True,
+        )
+        agent.states[7] = music.GuildMusicState(
+            guild_id=7, current=music.AgentTrack(title="música", query="música"),
+            player=types.SimpleNamespace(source=mixer), status="playing",
+        )
+        starts = []
+
+        async def prepare(body, target, *, started):
+            starts.append(body["command_id"])
+            speech = types.SimpleNamespace(read=lambda: b"\x02\x00" * 1920, cleanup=lambda: None)
+            return music._TimedTTSSource(speech, started=started), "gtts"
+
+        agent._prepare_tts_source = prepare
+        body = {"action": "tts", "guild_id": 7, "command_id": "long", "tts_request_id": "utterance"}
+        first = asyncio.create_task(agent.dispatch(dict(body)))
+        await asyncio.sleep(0)
+        assert mixer.has_tts()
+        mixer.read()
+        duplicate = asyncio.create_task(agent.dispatch(dict(body)))
+        await asyncio.sleep(0)
+        # Simula o vencimento do prazo com a segunda chamada já aguardando.
+        mixer._overlays[0]["future"].set_exception(asyncio.TimeoutError())
+        result, cached = await asyncio.wait_for(asyncio.gather(first, duplicate), 1)
+        assert result["ok"] is False and result["partial_playback"]
+        assert result["first_frame_observed"] and cached["deduplicated"]
+        assert cached["ok"] is False and starts == ["long"]
+        assert not mixer.has_pending_tts() and mixer.music_source is track
+        assert mixer.read() and mixer.last_read_had_music
+        mixer.cleanup()
+
+    run(scenario())
+
+
 def test_command_id_concorrente_espera_primeira_execucao(music):
     async def scenario():
         agent = music.MusicAgent()

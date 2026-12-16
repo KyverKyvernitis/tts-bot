@@ -598,6 +598,10 @@ async def music_agent_command(
             message = "Sistema de música indisponível no momento: O worker está reconectando; tente novamente em alguns segundos"
         raise MusicWorkerEngineUnavailable(message[:260]) from exc
     if data.get("ok") is False:
+        if action_normalized == "tts" and data.get("partial_playback") is True:
+            # O roteador precisa distinguir fala interrompida de falha de
+            # admissão mesmo se a música terminar antes da resposta.
+            return data
         message = str(data.get("error") or data.get("message") or MUSIC_WORKER_ENGINE_UNAVAILABLE_MESSAGE).strip()
         # O proxy pode serializar uma falha de socket numa resposta HTTP 200.
         # Ela precisa da mesma recuperação idempotente das exceções de rede.

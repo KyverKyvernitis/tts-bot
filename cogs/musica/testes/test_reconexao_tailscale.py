@@ -64,6 +64,23 @@ async def test_transporte_recicla_pool_e_retry_imediato_apos_closing_transport(m
     assert invalidadas == [quebrada]
 
 
+@pytest.mark.asyncio
+async def test_tts_aguarda_o_prazo_da_fala_sem_reenviar_apos_perder_resposta(monkeypatch):
+    from unittest.mock import AsyncMock
+
+    post = AsyncMock(side_effect=asyncio.TimeoutError())
+    monkeypatch.setattr(transporte_http, "obter_sessao_http", AsyncMock())
+    monkeypatch.setattr(transporte_http, "_post_json_once", post)
+    monkeypatch.setattr(transporte_http, "_RECOVERY_DELAYS", (0.0, 0.0))
+    with pytest.raises(asyncio.TimeoutError):
+        await transporte_http.post_json_worker(
+            url="http://worker.test/task", token="test", timeout_seconds=54.8,
+            payload=protocolo.montar_comando("tts", guild_id=7, timeout_seconds=42.8),
+        )
+    post.assert_awaited_once()
+    assert 42.8 < post.await_args.kwargs["timeout_seconds"] <= 54.8
+
+
 def test_comando_recebe_id_idempotente_unico() -> None:
     first = protocolo.montar_comando("play", guild_id=1, query="505")
     second = protocolo.montar_comando("play", guild_id=1, query="505")

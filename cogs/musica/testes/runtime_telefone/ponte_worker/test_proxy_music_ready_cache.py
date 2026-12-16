@@ -52,6 +52,30 @@ def play(hooks, **fields):
     return proxy.proxy_music_agent({"action": "play", "guild_id": 123, "query": "teste", **fields}, max_output_bytes=4096, hooks=hooks)
 
 
+@pytest.mark.parametrize("requested, expected", [(42.8, 42.8), (120, 90)])
+def test_tts_preserves_playback_budget_and_waits_for_receipt(setup, requested, expected):
+    hooks, _, _, _, requests, _ = setup
+    result = proxy.proxy_music_agent(
+        {"action": "tts", "command_id": "speech", "timeout_seconds": requested},
+        max_output_bytes=4096, hooks=hooks,
+    )
+    assert result["ok"] and len(requests) == 1
+    request = requests[0][3]
+    assert json.loads(request["body"])["timeout_seconds"] == expected
+    assert request["timeout"] > expected
+
+
+def test_tts_lost_response_never_replays_the_overlay(setup, monkeypatch):
+    hooks, _, snapshots, services, _, _ = setup
+    from unittest.mock import Mock
+    post = Mock(side_effect=ConnectionResetError())
+    monkeypatch.setattr(proxy, "_pooled_request", post)
+    result = proxy.proxy_music_agent({"action": "tts"}, max_output_bytes=4096, hooks=hooks)
+    assert not result["ok"]
+    post.assert_called_once()
+    assert not snapshots and not services
+
+
 def test_even_first_command_and_expired_ttl_do_not_preflight_health(setup):
     hooks, now, snapshots, services, requests, _health = setup
     assert play(hooks)["ok"]
