@@ -178,8 +178,8 @@ class BuckshotTests(IsolatedAsyncioTestCase):
         self.bot.get_cog = Mock(return_value=tts)
         return voice, tts
 
-    async def open(self):
-        self.assertTrue(await self.cog._handle_buckshot_trigger(self.message()))
+    async def open(self, mid=100):
+        self.assertTrue(await self.cog._handle_buckshot_trigger(self.message(mid=mid)))
         return self.cog._buckshot_sessions[44]
 
     async def finish(self, game, reason="deadline"):
@@ -603,38 +603,109 @@ class BuckshotTests(IsolatedAsyncioTestCase):
         self.assertFalse(self.cog._buckshot_lobby_voice)
         voice.stop.assert_called_once()
 
-    async def test_no_reload_when_the_spin_never_played(self):
-        channel = SimpleNamespace(id=10)
-        voice, _ = self.lobby_voice(channel)
-        self.members[1].voice = SimpleNamespace(channel=channel)
-        voice.play.side_effect = discord.ClientException("audio indisponível")
-        game = await self.open()
-        await game.lobby_sound
-        self.assertFalse(self.cog._buckshot_lobby_voice)
-        await self.finish(game)
-        self.cog._buckshot_last_used.clear()
-        voice.play.reset_mock(side_effect=True)
-
-        self.assertTrue(await self.cog._handle_buckshot_trigger(self.message(mid=101)))
-        game = self.cog._buckshot_sessions[44]
-        await game.lobby_sound
-        voice.play.assert_not_called()
-
-    async def test_opening_is_silent_when_already_in_a_local_or_remote_call(self):
+    async def test_opening_reuses_an_idle_call_for_spin_then_reload(self):
         channel = SimpleNamespace(id=10)
         self.members[1].voice = SimpleNamespace(channel=channel)
         voice, tts = self.lobby_voice(channel)
-        for client, voice_channel, round_id in ((voice, channel, 100), (None, SimpleNamespace(id=11), 101)):
-            self.guild.voice_client = client
-            self.guild.me.voice = SimpleNamespace(channel=voice_channel)
+        self.guild.voice_client = voice
+        self.guild.me.voice = SimpleNamespace(channel=channel)
+
+        for mid, effect in ((100, "spin"), (101, "reload")):
             self.cog._buckshot_last_used.clear()
-            self.assertTrue(await self.cog._handle_buckshot_trigger(self.message(mid=round_id)))
-            game = self.cog._buckshot_sessions[44]
+            game = await self.open(mid)
             await game.lobby_sound
+            voice.play.assert_called_once_with(voice.source)
+            expected = _BuckshotLobbySound(self.cog._sfx_path(f"buckshot-{effect}.ogg"))
+            self.assertEqual(voice.source.read(), expected.read())
+            voice.play.reset_mock()
             await self.finish(game)
+
+        tts._ensure_connected.assert_not_awaited()
+        voice.stop.assert_not_called()
+        voice.move_to.assert_not_called()
+        voice.disconnect.assert_not_awaited()
+
+    async def test_opening_retries_spin_after_playback_failure(self):
+        channel = SimpleNamespace(id=10)
+        voice, tts = self.lobby_voice(channel)
+        self.members[1].voice = SimpleNamespace(channel=channel)
+        with patch.object(voice, "play", side_effect=discord.ClientException("áudio indisponível")) as failed:
+            game = await self.open()
+            await game.lobby_sound
+            failed.assert_called_once()
+        self.assertFalse(self.cog._buckshot_lobby_voice)
+        await self.finish(game)
+
+        # O segundo giro é interrompido antes da leitura do primeiro pacote.
+        self.cog._buckshot_last_used.clear()
+        game = await self.open(101)
+        await game.lobby_sound
+        voice.play.assert_called_once()
+        voice.stop()
+        await self.finish(game)
+
+        self.cog._buckshot_last_used.clear()
+        game = await self.open(102)
+        await game.lobby_sound
+        self.assertEqual(voice.play.call_count, 2)
+        spin = _BuckshotLobbySound(self.cog._sfx_path("buckshot-spin.ogg"))
+        self.assertEqual(voice.source.read(), spin.read())
+        tts._ensure_connected.assert_awaited_once()
+
+    async def test_opening_skips_other_channels_and_remote_or_stale_connections(self):
+        channel = SimpleNamespace(id=10)
+        other = SimpleNamespace(id=11)
+        self.members[1].voice = SimpleNamespace(channel=channel)
+        voice, tts = self.lobby_voice(channel)
+        cases = (
+            (other, other, True),
+            (None, other, False),
+            (None, channel, False),
+            (other, channel, True),
+            (channel, other, True),
+            (channel, channel, False),
+        )
+        for mid, (local, reported, connected) in enumerate(cases, 100):
+            with self.subTest(local=local, reported=reported, connected=connected):
+                voice.channel = local
+                voice.is_connected.return_value = connected
+                self.guild.voice_client = voice if local is not None else None
+                self.guild.me.voice = SimpleNamespace(channel=reported)
+                self.cog._buckshot_last_used.clear()
+                game = await self.open(mid)
+                await game.lobby_sound
+                await self.finish(game)
+                voice.play.assert_not_called()
+                self.assertFalse(self.cog._buckshot_lobby_voice)
+        tts._ensure_connected.assert_not_awaited()
+        voice.move_to.assert_not_called()
+        voice.disconnect.assert_not_awaited()
+
+    async def test_opening_preserves_busy_paused_and_music_owned_voice(self):
+        channel = SimpleNamespace(id=10)
+        self.members[1].voice = SimpleNamespace(channel=channel)
+        voice, tts = self.lobby_voice(channel)
+        self.guild.voice_client = voice
+        self.guild.me.voice = SimpleNamespace(channel=channel)
+        existing = voice.source = Mock()
+        for mid, state in enumerate(("playing", "paused", "music", "remote"), 100):
+            with self.subTest(state=state):
+                voice.is_playing.return_value = state == "playing"
+                voice.is_paused.return_value = state == "paused"
+                self.bot.audio_router = SimpleNamespace(
+                    is_music_active=Mock(return_value=state == "music"),
+                    should_block_tts_local_voice=Mock(return_value=state == "remote"),
+                )
+                self.cog._buckshot_last_used.clear()
+                game = await self.open(mid)
+                await game.lobby_sound
+                await self.finish(game)
+                self.assertIs(voice.source, existing)
+                self.assertFalse(self.cog._buckshot_lobby_voice)
         tts._ensure_connected.assert_not_awaited()
         voice.play.assert_not_called()
-        self.assertFalse(self.cog._buckshot_lobby_voice)
+        voice.stop.assert_not_called()
+        voice.disconnect.assert_not_awaited()
 
     async def test_lobby_can_close_while_voice_connection_is_pending(self):
         channel = SimpleNamespace(id=10)
