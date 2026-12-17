@@ -1,0 +1,100 @@
+{
+  "version": 1,
+  "base": "0776bbb360c08b832d64c822345c3bc12aec6654",
+  "guild_id": "123456789012345678",
+  "control_guild_id": "123456789012345679",
+  "initial": {
+    "dashboard_revision": 7,
+    "tts_enabled": true,
+    "queue_generation": 0,
+    "session": {"bot_id": "123456789012345680", "worker_id": "w1", "generation": 7},
+    "music": {"queue_item_id": "song-1", "state": "playing"},
+    "playing": {"id": "A", "tts_request_id": "f1", "command_id": "c1", "first_frame_observed": true, "duration_ms": 36000},
+    "reserved": {"id": "B", "token": 2, "group": "b", "signature": "same", "admission_revision": 7},
+    "pending": [{"id": "C", "token": 3, "group": "c", "signature": "c", "admission_revision": 7}]
+  },
+  "cases": [
+    {
+      "id": "skip-8",
+      "events": [
+        {"seq": 1, "at_ms": 100, "event": "write", "section": "tts", "enabled": false, "revision": 8},
+        {"seq": 2, "at_ms": 101, "event": "write", "section": "tts", "enabled": true, "revision": 9},
+        {"seq": 3, "at_ms": 102, "event": "observe", "dashboard_revision": 9, "tts_enabled": true, "tts_last_disabled_revision": 8, "dashboard_section_revisions": {"tts": 9}},
+        {"seq": 4, "at_ms": 103, "event": "admit", "id": "D", "token": 4, "group": "d", "signature": "same", "admission_revision": 9},
+        {"seq": 5, "at_ms": 104, "event": "prepared", "token": 2},
+        {"seq": 6, "at_ms": 105, "event": "prepared", "token": 2},
+        {"seq": 7, "at_ms": 106, "event": "observe", "dashboard_revision": 7, "tts_enabled": true},
+        {"seq": 8, "at_ms": 36000, "event": "finished", "id": "A"}
+      ],
+      "expect": {"revision": 9, "cut": 8, "discarded_once": ["B", "C"], "finished_once": ["A"], "next": "D", "music": "playing"}
+    },
+    {
+      "id": "birthday-after-cut",
+      "events": [
+        {"seq": 1, "at_ms": 100, "event": "write", "section": "tts", "enabled": false, "revision": 8},
+        {"seq": 2, "at_ms": 101, "event": "write", "section": "birthday", "revision": 9},
+        {"seq": 3, "at_ms": 102, "event": "observe", "dashboard_revision": 9, "tts_enabled": false, "tts_last_disabled_revision": 8, "dashboard_section_revisions": {"tts": 8, "birthday": 9}},
+        {"seq": 4, "at_ms": 103, "event": "lost_receipt", "section": "tts", "revision": 8},
+        {"seq": 5, "at_ms": 104, "event": "redeliver", "section": "tts", "revision": 8}
+      ],
+      "expect": {"revision": 9, "cut": 8, "section_effects": {"tts": 1, "birthday": 1}, "discarded_once": ["B", "C"], "playing": "A", "music": "playing"}
+    },
+    {
+      "id": "cut-before-frame",
+      "events": [
+        {"seq": 1, "at_ms": 35999, "event": "prepared", "token": 2},
+        {"seq": 2, "at_ms": 36000, "event": "finished", "id": "A"},
+        {"seq": 3, "at_ms": 36000, "event": "write", "section": "tts", "enabled": false, "revision": 8},
+        {"seq": 4, "at_ms": 36000, "event": "try_first_frame", "id": "B"}
+      ],
+      "expect": {"starts_B": 0, "discarded_once": ["B", "C"], "music": "playing"}
+    },
+    {
+      "id": "frame-before-cut",
+      "events": [
+        {"seq": 1, "at_ms": 35999, "event": "prepared", "token": 2},
+        {"seq": 2, "at_ms": 36000, "event": "finished", "id": "A"},
+        {"seq": 3, "at_ms": 36000, "event": "try_first_frame", "id": "B"},
+        {"seq": 4, "at_ms": 36000, "event": "write", "section": "tts", "enabled": false, "revision": 8},
+        {"seq": 5, "at_ms": 38000, "event": "finished", "id": "B"}
+      ],
+      "expect": {"starts_B": 1, "discarded_once": ["C"], "finished_once": ["A", "B"], "music": "playing"}
+    },
+    {
+      "id": "clear-12",
+      "events": [
+        {"seq": 1, "at_ms": 12000, "event": "clear", "command_id": "c2", "tts_request_id": "f1"},
+        {"seq": 2, "at_ms": 12001, "event": "cancel_confirmed", "command_id": "c2"}
+      ],
+      "expect": {"cancel_target": "w1", "queue_generation": 1, "discarded_once": ["B", "C"], "outcome_A": "cancelled", "music": "playing"}
+    },
+    {
+      "id": "clear-34-after-rebind",
+      "events": [
+        {"seq": 1, "at_ms": 33000, "event": "bind_worker", "worker_id": "w2"},
+        {"seq": 2, "at_ms": 34000, "event": "clear", "command_id": "c2", "tts_request_id": "f1"},
+        {"seq": 3, "at_ms": 34001, "event": "cancel_confirmed", "command_id": "c2"}
+      ],
+      "expect": {"cancel_target": "w1", "queue_generation": 1, "discarded_once": ["B", "C"], "outcome_A": "cancelled", "music": "playing"}
+    },
+    {
+      "id": "lost-result",
+      "events": [
+        {"seq": 1, "at_ms": 30000, "event": "lost_response", "command_id": "c1"},
+        {"seq": 2, "at_ms": 30001, "event": "music_finished", "queue_item_id": "song-1"},
+        {"seq": 3, "at_ms": 30002, "event": "receipt_unavailable", "worker_id": "w1"}
+      ],
+      "expect": {"starts_A": 1, "outcome_A": "unknown", "retry": false, "music": "idle"}
+    },
+    {
+      "id": "cancel-before-play",
+      "initial_overrides": {"playing": null, "reserved": null, "pending": []},
+      "events": [
+        {"seq": 1, "at_ms": 0, "event": "cancel_tts", "command_id": "c2", "tts_request_id": "f1"},
+        {"seq": 2, "at_ms": 20000, "event": "restart_executor"},
+        {"seq": 3, "at_ms": 61000, "event": "delayed_play", "id": "A", "command_id": "c1", "tts_request_id": "f1", "deadline_ms": 90000}
+      ],
+      "expect": {"starts_A": 0, "retry": false}
+    }
+  ]
+}

@@ -1,0 +1,35 @@
+name: Contrato Rust do painel
+
+on:
+  pull_request:
+    paths:
+      - "crates/osaka-config/**"
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - "rust-toolchain.toml"
+      - "dashboard/backend/src/config/**"
+      - "dashboard/backend/src/services/dashboardConfigModel.ts"
+      - "dashboard/backend/tests/dashboard-rust-contract.test.ts"
+      - ".github/workflows/rust-dashboard-contract.yml"
+
+permissions:
+  contents: read
+
+jobs:
+  compare:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - name: Verificar a biblioteca candidata
+        run: |
+          cargo test --locked -p osaka-config
+          cargo clippy --locked -p osaka-config --all-targets -- -D warnings
+          cargo fmt -p osaka-config -- --check
+      - name: Comparar os mesmos casos com o painel
+        working-directory: dashboard/backend
+        run: |
+          npm ci --ignore-scripts --no-audit --no-fund
+          node --import tsx --test tests/dashboard-rust-contract.test.ts
