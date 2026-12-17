@@ -11,6 +11,11 @@ from typing import BinaryIO
 import discord
 from discord.oggparse import OggStream
 
+from cogs.musica.integracoes.tts import (
+    cliente_voz_pertence_musica,
+    deve_bloquear_voz_tts_local,
+    musica_ativa,
+)
 from config import GUILD_IDS, MUTE_TOGGLE_WORD, OFF_COLOR, TRIGGER_WORD
 
 from ..constants import (
@@ -247,17 +252,20 @@ class GincanaAudioMixin:
                     self._clear_buckshot_lobby_voice(guild.id)
                     previous = None
 
-                if previous is not None:
-                    if channel != previous.channel or not previous.spin.started:
-                        return
-                    sound = _BuckshotLobbySound(self._sfx_path("buckshot-reload.ogg"))
-                else:
-                    if voice is not None or bot_channel is not None:
-                        return
+                if bot_channel is not None and (voice is None or bot_channel != channel):
+                    return
+                if (cliente_voz_pertence_musica(voice) or musica_ativa(self.bot, guild.id)
+                        or deve_bloquear_voz_tts_local(self.bot, guild.id)):
+                    return
+
+                # A recarga só vale após o player ler o primeiro pacote do giro nesta conexão.
+                is_reload = previous is not None and previous.spin.started
+                filename = "buckshot-reload.ogg" if is_reload else "buckshot-spin.ogg"
+                sound = _BuckshotLobbySound(self._sfx_path(filename))
+                if voice is None:
                     tts = self.bot.get_cog("TTSVoice")
                     if tts is None:
                         return
-                    sound = _BuckshotLobbySound(self._sfx_path("buckshot-spin.ogg"))
                     voice = await tts._ensure_connected(guild, channel, only_if_disconnected=True, defer_post_connect=True)
 
                 if (voice is None or not voice.is_connected() or voice.channel != channel
@@ -265,7 +273,7 @@ class GincanaAudioMixin:
                     or getattr(getattr(host, "voice", None), "channel", None) != channel):
                     return
                 voice.play(sound)
-                if previous is None:
+                if not is_reload:
                     self._buckshot_lobby_voice[guild.id] = _BuckshotLobbyVoice(voice, channel, sound)
             except Exception:
                 log.debug("Buckshot %s: som de abertura indisponível", game.round_id, exc_info=True)
