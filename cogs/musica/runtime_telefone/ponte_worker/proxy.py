@@ -159,12 +159,14 @@ def proxy_music_agent(body: dict[str, Any], *, max_output_bytes: int, hooks: Any
         port = 8780
     action = str(body.get("action") or body.get("command") or "status").strip().lower().replace("-", "_") or "status"
     is_status = action in {"status", "get_state"}
+    overlay = action in {"tts", "tts_play", "speak"} and not strict_voice
+    default_timeout = 30.0 if overlay else 18.0
     try:
-        timeout_seconds = float(body.get("timeout_seconds") or os.getenv("MUSIC_AGENT_COMMAND_TIMEOUT_SECONDS") or 18.0)
+        timeout_seconds = float(body.get("timeout_seconds") or os.getenv("MUSIC_AGENT_COMMAND_TIMEOUT_SECONDS") or default_timeout)
     except Exception:
-        timeout_seconds = 18.0
+        timeout_seconds = default_timeout
     if not math.isfinite(timeout_seconds):
-        timeout_seconds = 18.0
+        timeout_seconds = default_timeout
     timeout_seconds = max(1.0, min(90.0, timeout_seconds))
     base = f"http://{host}:{port}"
     cache_key = (base, token)
@@ -211,8 +213,11 @@ def proxy_music_agent(body: dict[str, Any], *, max_output_bytes: int, hooks: Any
     # for legacy callers that did not yet provide their own ID.
     payload = {k: v for k, v in body.items() if k not in {"task", "timeout_seconds"}}
     payload.setdefault("action", action)
-    if strict_voice:
+    if strict_voice or overlay:
         payload["timeout_seconds"] = timeout_seconds
+    # O agente responde após a reprodução. Reserve parte da margem HTTP
+    # do controlador para o preparo do áudio e a entrega do recibo.
+    request_timeout = timeout_seconds + 2.0 if overlay else timeout_seconds
     if not is_status and not str(payload.get("command_id") or "").strip():
         payload["command_id"] = uuid.uuid4().hex
     encoded = json.dumps(payload, ensure_ascii=False).encode("utf-8")
@@ -244,7 +249,7 @@ def proxy_music_agent(body: dict[str, Any], *, max_output_bytes: int, hooks: Any
         try:
             return _pooled_request(
                 host, port, path, method=method, headers=local_headers,
-                body=request_body, timeout=timeout_seconds,
+                body=request_body, timeout=request_timeout,
                 max_bytes=max(1, min(max_output_bytes, 1024 * 1024)),
             )
         finally:
@@ -282,7 +287,8 @@ def proxy_music_agent(body: dict[str, Any], *, max_output_bytes: int, hooks: Any
             if ready_ttl == 0 or known_stale:
                 _repair(force_stale=known_stale)
         precheck_ms = max(0.0, (time.perf_counter() - started) * 1000 - repair_ms)
-        for attempt in range(1 if strict_voice else 2):
+        single_attempt = strict_voice or overlay
+        for attempt in range(1 if single_attempt else 2):
             try:
                 data, response_headers = _request_agent()
                 runtime_version, discord_ready = _runtime_metadata(data, response_headers)
@@ -307,7 +313,7 @@ def proxy_music_agent(body: dict[str, Any], *, max_output_bytes: int, hooks: Any
                 # 400 means the action did not execute. A stale agent may not
                 # know prepare_voice yet; repair once without replaying success.
                 unsupported = "não suportada" in str(error_payload.get("error") or "") or "unsupported" in str(error_payload.get("error") or "").lower()
-                if exc.code == 400 and stale and unsupported and not is_status and not strict_voice and attempt == 0 and attempted_prepare is None:
+                if exc.code == 400 and stale and unsupported and not is_status and not single_attempt and attempt == 0 and attempted_prepare is None:
                     _repair(force_stale=True)
                     continue
                 if exc.code != 400:
@@ -321,7 +327,8 @@ def proxy_music_agent(body: dict[str, Any], *, max_output_bytes: int, hooks: Any
                 })
             except Exception as exc:
                 _forget_runtime_version(cache_key)
-                if strict_voice:
+                # Uma resposta perdida pode corresponder a uma fala já audível.
+                if single_attempt:
                     return _finish({"ok": False, "available": False, "error": type(exc).__name__})
                 if attempt == 0 and isinstance(exc, (
                     BrokenPipeError, ConnectionResetError, http.client.RemoteDisconnected,

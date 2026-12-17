@@ -103,7 +103,7 @@ from cogs.musica.runtime_telefone.agente.mixer_pcm import AgentMixedAudioSource 
 
 
 
-AGENT_VERSION = "0.3.98"
+AGENT_VERSION = "0.3.99"
 # O arquivo só deve repetir buscas quando o resolvedor ou o yt-dlp muda.
 ARCHIVE_RESOLVER_VERSION = "0.3.97"
 try:

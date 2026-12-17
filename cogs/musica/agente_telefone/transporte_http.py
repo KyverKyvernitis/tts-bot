@@ -179,6 +179,8 @@ async def post_json_worker(
     loop = asyncio.get_running_loop()
     deadline = loop.time() + max(0.1, float(timeout_seconds))
     last_exc: BaseException | None = None
+    action = str(payload.get("action") or "").strip().lower()
+    overlay = action in {"tts", "tts_play", "speak"}
 
     for attempt, delay in enumerate(_RECOVERY_DELAYS, start=1):
         remaining = deadline - loop.time()
@@ -203,10 +205,9 @@ async def post_json_worker(
                 remaining,
                 max(0.75, min(6.0, remaining / attempts_left * 1.5)),
             )
-            if str(payload.get("action") or "").strip().lower() == "enqueue_discord_attachment":
-                # O probe e o primeiro start ocorrem antes do ACK. Cortar o
-                # socket a cada 6 s criaria retries simultâneos e uma falha
-                # aparente mesmo após a faixa entrar corretamente na fila.
+            if overlay or action == "enqueue_discord_attachment":
+                # A resposta aguarda o fim da fala ou o primeiro start do anexo.
+                # O limite de 6 s enfileiraria cópias da mesma operação.
                 per_attempt = remaining
             return await _post_json_once(
                 session=session,
@@ -219,6 +220,10 @@ async def post_json_worker(
         except asyncio.CancelledError:
             raise
         except Exception as exc:
+            # O agente pode continuar falando depois que a conexão caiu.
+            # Só é seguro reenviar se a conexão nem chegou a ser estabelecida.
+            if overlay and not isinstance(exc, aiohttp.ClientConnectorError):
+                raise
             if not _erro_transporte_recuperavel(exc):
                 raise
             last_exc = exc

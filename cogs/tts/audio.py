@@ -5684,7 +5684,7 @@ class TTSAudioMixin(ArrangementAudioMixin, SharedSynthesisMixin):
             if raw:
                 payload['audio_b64'] = base64.b64encode(raw).decode('ascii')
                 payload['audio_format'] = self._path_audio_format(path)
-                payload['cache_key'] = self._cache_key(item)
+                payload['cache_key'] = self._cache_key(getattr(item, '_tts_actual_item', None) or item)
                 payload['prebuilt_audio'] = True
                 payload['prebuilt_audio_source'] = 'vps-prebuilt'
                 payload.update(performance)
@@ -6322,10 +6322,13 @@ class TTSAudioMixin(ArrangementAudioMixin, SharedSynthesisMixin):
                 raise
             except Exception as exc:
                 logger.warning(
-                    "[tts_fallback] Edge fallback falhou; usando gTTS | guild=%s erro=%s",
+                    "[tts_fallback] Edge fallback falhou | guild=%s erro=%s",
                     item.guild_id,
                     _tts_safe_exception_detail(exc),
                 )
+                piper = await self._try_edge_piper_file(item)
+                if piper is not None:
+                    return piper[0]
                 fallback = replace(
                     fallback,
                     engine='gtts',
@@ -6832,7 +6835,7 @@ class TTSAudioMixin(ArrangementAudioMixin, SharedSynthesisMixin):
                 recovered = await recovered_file(self._try_edge_phone_file)
                 if recovered is not None:
                     return recovered
-                return await self._resolve_edge_gtts_fallback(state, item, allow_stream=False)
+                return await self._resolve_edge_fallback(state, item, allow_stream=False)
             try:
                 return await self._shared_job_file(state, item, store_in_cache=store_in_cache)
             except asyncio.CancelledError:
@@ -6847,7 +6850,7 @@ class TTSAudioMixin(ArrangementAudioMixin, SharedSynthesisMixin):
                 recovered = await recovered_file(self._try_edge_phone_file)
                 if recovered is not None:
                     return recovered
-                return await self._resolve_edge_gtts_fallback(state, item, allow_stream=False)
+                return await self._resolve_edge_fallback(state, item, allow_stream=False)
         inflight = self._get_inflight_cache_tasks()
         refs = getattr(self, '_tts_inflight_consumers', None)
         if refs is None:
@@ -6883,6 +6886,8 @@ class TTSAudioMixin(ArrangementAudioMixin, SharedSynthesisMixin):
             path, cleanup = await asyncio.shield(task)
             actual = getattr(task, 'tts_actual_item', item)
             item._tts_actual_engine = actual.engine
+            if actual.engine == 'piper' and item.engine == 'edge':
+                item._tts_actual_item = actual
             item._tts_audio_origin = getattr(task, 'tts_origin', 'generated')
             self._lease_audio_path(item, path)
             return path, cleanup
@@ -7337,72 +7342,35 @@ class TTSAudioMixin(ArrangementAudioMixin, SharedSynthesisMixin):
             logger.warning("[tts_fallback] Android TTS nativo indisponível; usando engine normal do usuário | guild=%s motivo=%s", item.guild_id, agent_decision)
             return await self._generate_piper_fallback_file(item)
 
+        foreground = not bool(getattr(item, "_tts_prefetch", False))
         if item.engine == "edge":
-            foreground = not bool(getattr(item, "_tts_prefetch", False))
             if self._edge_sources_enabled():
                 path = await self._try_edge_vps_file(item)
                 if path is not None:
                     return path
-                recovered = await self._try_edge_phone_file(item)
-                if recovered is not None:
-                    return recovered
-                item._tts_actual_engine = "gtts"
-                path = await self._run_timed_generation("gtts",
-                    lambda: self._generate_gtts_file_with_priority(item.text, item.language, foreground=foreground),
-                    guild_id=item.guild_id, item=item)
-                self._notify_edge_rate_limit(item)
-                return path
-            blocked_by_rate_limit = self._edge_rate_limit_bypass(item)
-            if blocked_by_rate_limit or self._edge_circuit_is_open():
+            elif self._edge_rate_limit_bypass(item) or self._edge_circuit_is_open():
                 self._record_edge_circuit_bypass()
-                recovered = await self._try_edge_phone_file(item)
-                if recovered is not None:
-                    return recovered
-                item._tts_actual_engine = "gtts"
-                logger.info(
-                    "[tts_voice] circuito Edge em cooldown; usando gTTS sem aguardar nova falha | guild=%s",
-                    item.guild_id,
-                )
-                path = await self._run_timed_generation(
-                    "gtts",
-                    lambda: self._generate_gtts_file_with_priority(
-                        item.text,
-                        item.language,
-                        foreground=foreground,
-                    ),
-                    guild_id=item.guild_id,
-                    item=item,
-                )
-                self._notify_edge_rate_limit(item)
-                return path
-            try:
-                return await self._run_timed_generation(
-                    "edge",
-                    lambda: self._generate_edge_file(item.text, item.voice, item.rate, item.pitch, foreground=foreground),
-                    guild_id=item.guild_id,
+            else:
+                try:
+                    return await self._run_timed_generation(
+                        "edge",
+                        lambda: self._generate_edge_file(item.text, item.voice, item.rate, item.pitch, foreground=foreground),
+                        guild_id=item.guild_id,
                         item=item,
-                )
-            except Exception as e:
-                logger.warning("[tts_voice] Edge falhou; tentando recuperação | guild=%s erro=%s", item.guild_id, _tts_safe_exception_detail(e))
-                recovered = await self._try_edge_phone_file(item)
-                if recovered is not None:
-                    return recovered
-                item._tts_actual_engine = "gtts"
-                path = await self._run_timed_generation(
-                    "gtts",
-                    lambda: self._generate_gtts_file_with_priority(
-                        item.text,
-                        item.language,
-                        foreground=foreground,
-                    ),
-                    guild_id=item.guild_id,
-                    item=item,
-                )
-                self._notify_edge_rate_limit(item)
-                return path
+                    )
+                except Exception as e:
+                    logger.warning("[tts_voice] Edge falhou; tentando recuperação | guild=%s erro=%s", item.guild_id, _tts_safe_exception_detail(e))
 
-        foreground = not bool(getattr(item, "_tts_prefetch", False))
-        return await self._run_timed_generation(
+            recovered = await self._try_edge_phone_file(item)
+            if recovered is not None:
+                return recovered
+            piper = await self._try_edge_piper_file(item)
+            if piper is not None:
+                return piper[0]
+            item._tts_actual_engine = "gtts"
+            item._tts_actual_item = self._build_edge_gtts_fallback_item(item)
+
+        path = await self._run_timed_generation(
             "gtts",
             lambda: self._generate_gtts_file_with_priority(
                 item.text,
@@ -7412,6 +7380,65 @@ class TTSAudioMixin(ArrangementAudioMixin, SharedSynthesisMixin):
             guild_id=item.guild_id,
             item=item,
         )
+        if item.engine == "edge":
+            self._notify_edge_rate_limit(item)
+        return path
+
+    async def _try_edge_piper_file(
+        self, item: QueueItem, *, state: GuildTTSState | None = None,
+    ) -> tuple[str, bool] | None:
+        # O Piper tem uma tarefa própria no telefone, independente da lista
+        # available_engines e dos limites da Microsoft no TTS Agent.
+        if (not TTS_PIPER_EXPERIMENT_ENABLED or not self._phone_worker_tts_base_url()
+                or getattr(item, "_tts_music_worker_unavailable", False)
+                or getattr(item, "_edge_piper_failed", False)
+                or len(item.text.strip()) > TTS_PIPER_MAX_TEXT_LENGTH):
+            return None
+        route = self._tts_agent_route_state()
+        if route.get("reason") == "worker_identity_mismatch" or (
+            route.get("reason") == "health_error"
+            and time.monotonic() - float(route.get("last_check_monotonic") or 0) < TTS_WORKER_AGENT_STALE_SECONDS
+        ):
+            return None
+
+        fallback = replace(
+            item, engine="piper", language="pt-BR", voice="", rate="1.0", pitch="1.0",
+            piper_model=TTS_PIPER_MODEL_NAME, _cache_key_value=None, _dedup_signature=None,
+        )
+        self._snapshot_tts_item(fallback)
+        fallback._tts_prefetch = bool(getattr(item, "_tts_prefetch", False))
+        try:
+            # Só entregue um arquivo completo ao player. Um erro antes da
+            # reprodução ainda permite recorrer ao gTTS sem repetir a fala.
+            if state is None:
+                path, cleanup = await self._generate_audio_file(fallback), True
+            else:
+                path, cleanup = await self._resolve_audio_path(state, fallback, allow_edge_stream=False)
+                self._lease_audio_path(item, path)
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            item._edge_piper_failed = True
+            logger.warning("[tts_edge_fallback] Piper indisponível, tentando gTTS | guild=%s erro=%s",
+                           item.guild_id, _tts_safe_exception_detail(exc))
+            return None
+        finally:
+            if state is not None:
+                self._release_item_audio(fallback)
+
+        item._tts_actual_engine, item._tts_actual_item = "piper", fallback
+        item._tts_audio_origin = getattr(fallback, "_tts_audio_origin", "generated")
+        item._tts_audio_route = "local" if item._tts_audio_origin == "cache" else "worker"
+        self._notify_edge_rate_limit(item)
+        return path, cleanup
+
+    async def _resolve_edge_fallback(
+        self, state: GuildTTSState, item: QueueItem, *, allow_stream: bool,
+    ) -> tuple[str, bool]:
+        piper = await self._try_edge_piper_file(item, state=state)
+        if piper is not None:
+            return piper
+        return await self._resolve_edge_gtts_fallback(state, item, allow_stream=allow_stream)
 
     def _build_edge_gtts_fallback_item(self, item: QueueItem) -> QueueItem:
         fallback = QueueItem(
@@ -7568,7 +7595,7 @@ class TTSAudioMixin(ArrangementAudioMixin, SharedSynthesisMixin):
                 recovered = await self._try_edge_phone_stream(state, item, store_in_cache=True)
                 if recovered is not None:
                     return recovered
-                return await self._resolve_edge_gtts_fallback(
+                return await self._resolve_edge_fallback(
                     state,
                     item,
                     allow_stream=allow_edge_stream,
@@ -7609,7 +7636,7 @@ class TTSAudioMixin(ArrangementAudioMixin, SharedSynthesisMixin):
                 recovered = await self._try_edge_phone_stream(state, item, store_in_cache=store_in_cache)
                 if recovered is not None:
                     return recovered
-                return await self._resolve_edge_gtts_fallback(
+                return await self._resolve_edge_fallback(
                     state,
                     item,
                     allow_stream=allow_edge_stream,
@@ -8201,7 +8228,8 @@ class TTSAudioMixin(ArrangementAudioMixin, SharedSynthesisMixin):
 
     async def _tts_local_complete_file_after_stream_failure(self, item: QueueItem) -> str:
         """Recover an inaudible FIFO failure without reusing the consumed FIFO."""
-        if str(item.engine or "").lower() == "piper":
+        engine = str(item.engine or "").lower()
+        if engine == "piper":
             job = getattr(item, "_tts_shared_job", None)
             transport_error = getattr(getattr(job, "buffer", None), "error", None)
             if isinstance(transport_error, aiohttp.ClientConnectorError):
@@ -8209,7 +8237,7 @@ class TTSAudioMixin(ArrangementAudioMixin, SharedSynthesisMixin):
             # Use the usual Piper file route, including its per-server count.
             return await self._generate_audio_file(item)
         foreground = True
-        if str(item.engine or "").lower() == "edge" and bool(getattr(self, "_edge_sources_enabled", lambda: False)()):
+        if engine == "edge" and self._edge_sources_enabled():
             # The abandoned FIFO belongs to its old producer. A different IP
             # always starts a new complete file; no partial buffers are mixed.
             self._edge_source_release(item)
@@ -8230,19 +8258,7 @@ class TTSAudioMixin(ArrangementAudioMixin, SharedSynthesisMixin):
                 path = await self._try_edge_vps_file(item)
                 if path is not None:
                     return path
-            recovered = await self._try_edge_phone_file(item)
-            if recovered is not None:
-                return recovered
-            item._tts_actual_engine = "gtts"
-            path = await self._generate_gtts_file_with_priority(item.text, item.language, foreground=foreground)
-            if os.path.getsize(path) <= 0:
-                with contextlib.suppress(OSError):
-                    os.remove(path)
-                raise RuntimeError("arquivo local gTTS vazio")
-            registrar_uso_tts(getattr(self, "bot", None), item, sintetizado=True)
-            self._notify_edge_rate_limit(item)
-            return path
-        if str(item.engine or "").lower() == "edge":
+        elif engine == "edge":
             if not self._edge_rate_limit_bypass(item) and not self._edge_circuit_is_open():
                 try:
                     path = await self._run_timed_generation(
@@ -8265,9 +8281,13 @@ class TTSAudioMixin(ArrangementAudioMixin, SharedSynthesisMixin):
                         "[tts_voice] retry local Edge indisponível; tentando recuperação | guild=%s erro=%s",
                         item.guild_id, _tts_safe_exception_detail(exc),
                     )
+        if engine == "edge":
             recovered = await self._try_edge_phone_file(item)
             if recovered is not None:
                 return recovered
+            piper = await self._try_edge_piper_file(item)
+            if piper is not None:
+                return piper[0]
             item._tts_actual_engine = "gtts"
         path = await self._generate_gtts_file_with_priority(
             item.text, item.language, foreground=foreground,
@@ -8277,7 +8297,7 @@ class TTSAudioMixin(ArrangementAudioMixin, SharedSynthesisMixin):
                 os.remove(path)
             raise RuntimeError("arquivo local gTTS vazio")
         registrar_uso_tts(getattr(self, "bot", None), item, sintetizado=True)
-        if str(item.engine or "").lower() == "edge":
+        if engine == "edge":
             self._notify_edge_rate_limit(item)
         return path
 

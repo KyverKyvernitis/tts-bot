@@ -29,6 +29,7 @@ def extract_audio(*names):
     namespace = {
         'asyncio': asyncio, 'contextlib': contextlib, 'time': time, 'os': os,
         'logger': logging.getLogger(__name__), '_tts_safe_exception_detail': lambda e: str(e),
+        'registrar_uso_tts': lambda *args, **kwargs: None,
     }
     exec(compile(ast.fix_missing_locations(mod), '<extracted-audio>', 'exec'), namespace)
     return type('AudioMethods', (), {name: namespace[name] for name in names})
@@ -77,10 +78,16 @@ class LocalRecoveryProbe(Methods):
     def _edge_circuit_is_open(self):
         return False
 
+    def _edge_sources_enabled(self):
+        return False
+
     def _edge_rate_limit_bypass(self, item):
         return False
 
     async def _try_edge_phone_file(self, item):
+        return None
+
+    async def _try_edge_piper_file(self, item):
         return None
 
     def _notify_edge_rate_limit(self, item):

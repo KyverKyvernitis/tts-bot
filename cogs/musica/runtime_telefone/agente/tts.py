@@ -944,6 +944,12 @@ class TTSMixin:
                     tts_source, engine=engine, audio_format="mp3", started=started)
                 if partial is not None:
                     return partial
+            elif body.get("command_id") and getattr(tts_source, "first_frame_ms", None) is not None:
+                # dispatch só guarda resultados retornados. Uma exceção aqui
+                # liberaria outra cópia do mesmo comando para tocar do início.
+                return {"ok": False, "partial_playback": True,
+                        "first_frame_observed": True, "first_frame_ms": tts_source.first_frame_ms,
+                        "engine": engine, "error": "TTS interrompido após o início da reprodução"}
             raise
         finally:
             if future is not None:

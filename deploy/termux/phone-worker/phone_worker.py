@@ -173,7 +173,7 @@ _PHONE_WORKER_MUSIC_BRIDGE_LOCK = threading.Lock()
 DEFAULT_MAX_BODY_MB = 32
 DEFAULT_MAX_OUTPUT_MB = 32
 DEFAULT_TIMEOUT_SECONDS = 45
-PHONE_WORKER_VERSION = "1.11.54"
+PHONE_WORKER_VERSION = "1.11.55"
 CORE_WORKER_RUNTIME_MODE = "termux"
 CORE_WORKER_INTERNAL_RUNTIME_STATE = "termux"
 DEFAULT_HEARTBEAT_INTERVAL_SECONDS = 30
@@ -5662,6 +5662,10 @@ class WorkerHandler(BaseHTTPRequestHandler):
         return result
 
     def _tts_agent_engine_order(self, body: dict[str, Any], available: list[str]) -> list[str]:
+        # O controlador pede Edge nas três posições quando gerencia o
+        # fallback. Outra voz seria descartada antes da tentativa do Piper.
+        if body.get("engine") == body.get("preferred_engine") == body.get("fallback_engine") == "edge":
+            return ["edge"] if "edge" in available else []
         return _phone_worker_tts_policy_module().engine_order(body, available, preferred_default=body.get("preferred_engine") or os.getenv("PHONE_WORKER_TTS_AGENT_ENGINE"))
 
     def _tts_agent_standard_cache_enabled(self, roles: list[str], capabilities: list[str]) -> bool:
