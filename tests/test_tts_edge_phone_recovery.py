@@ -1,5 +1,6 @@
-"""Phone Edge recovery must not delay healthy VPS Edge or emit false gTTS notices."""
+"""Try Edge origins before Piper and gTTS, without premature notices."""
 import asyncio
+import base64
 import os
 import tempfile
 import unittest
@@ -31,6 +32,9 @@ class _Probe(tts_audio.TTSAudioMixin):
 
     def _tts_agent_route_available(self):
         return self._online
+
+    def _phone_worker_tts_base_url(self):
+        return ''
 
     def _tts_agent_route_state(self):
         return {'stream_protocol': 2, 'available_engines': ['edge', 'teto']}
@@ -106,7 +110,7 @@ class EdgePhoneRecoveryTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.cog._edge_rate_limit_policy().level, 1)
         self.cog._resolve_edge_gtts_fallback.assert_not_awaited()
 
-    async def test_both_origins_limited_go_directly_to_gtts(self):
+    async def test_both_origins_limited_without_piper_use_gtts(self):
         self.cog._edge_rate_limit_policy().failed_429()
         self.cog._edge_phone_policy().failed_429()
         self.cog._prepare_edge_stream = AsyncMock()
@@ -115,6 +119,153 @@ class EdgePhoneRecoveryTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result[0], '/tmp/gtts.mp3')
         self.cog._prepare_edge_stream.assert_not_awaited()
         self.cog._resolve_edge_gtts_fallback.assert_awaited_once()
+
+    def enable_piper(self, **response):
+        self.cog._phone_worker_tts_base_url = lambda: 'http://worker.test'
+        self.cog._request_phone_worker_tts_audio = AsyncMock(return_value={
+            'raw_audio': b'RIFF-test-audio', 'audio_format': 'wav', **response,
+        })
+        self.cog._schedule_worker_turbo_cache_store = Mock()
+        self.cog._notify_edge_rate_limit = Mock()
+        self.cog._resolve_edge_gtts_fallback = AsyncMock(return_value=('/tmp/gtts.mp3', True))
+        self.cog._generate_gtts_file_with_priority = AsyncMock(return_value='/tmp/gtts.mp3')
+
+    async def test_edge_limits_use_piper_before_gtts_and_keep_separate_cache(self):
+        self.enable_piper()
+        self.cog._edge_rate_limit_policy().failed_429()
+        self.cog._edge_phone_policy().failed_429()
+        self.item.piper_speed, self.item.piper_pitch = '1.15', '-2'
+        self.item.advanced_reverb_level = 2
+        edge_key = self.cog._cache_key(self.item)
+        with stream_runtime():
+            path, cleanup = await self.cog._resolve_audio_path(self.state, self.item, allow_edge_stream=True)
+            self.assertTrue(path.endswith('.wav'))
+            self.assertFalse(cleanup)
+            self.assertTrue(os.path.isfile(path))
+            self.cog._request_phone_worker_tts_audio.assert_awaited_once()
+            request = self.cog._request_phone_worker_tts_audio.await_args.kwargs
+            self.assertEqual(request['task'], 'tts_synthesize_piper')
+            self.assertEqual(request['payload']['speed'], '1.15')
+            self.assertEqual(request['payload']['pitch_semitones'], '-2')
+            actual = self.item._tts_actual_item
+            self.assertEqual((self.item.engine, self.item._tts_actual_engine), ('edge', 'piper'))
+            self.assertEqual(actual.request_id, self.item.request_id)
+            self.assertEqual((actual.advanced_reverb_level, self.item.advanced_reverb_level), (0, 2))
+            self.assertEqual(self.cog._tts_effect_filter(self.item), '')
+            self.assertEqual(self.cog._cache_key(self.item), edge_key)
+            self.assertTrue(os.path.basename(path).startswith('piper_'))
+            self.cog._resolve_edge_gtts_fallback.assert_not_awaited()
+            self.cog._notify_edge_rate_limit.assert_called_once_with(self.item)
+
+    async def test_edge_failure_in_music_prebuild_attaches_piper_wav(self):
+        self.enable_piper()
+        self.cog._shared_job_file = AsyncMock(side_effect=RuntimeError('Edge unavailable'))
+        self.cog._try_edge_phone_file = AsyncMock(return_value=None)
+        self.item.advanced_reverb_level = 2
+        play = AsyncMock(return_value={'ok': True})
+        self.cog.bot.audio_router = SimpleNamespace(
+            _supports_tts_cached_audio=True, should_route_tts_to_music_agent=lambda *_: True,
+            play_tts_via_music_agent=play,
+        )
+        self.cog._schedule_worker_voice_agent_register_session = Mock()
+        self.cog._native_existing_phone_voice_compatible = lambda *_: False
+        with stream_runtime(), patch('cogs.musica.agente_telefone.roteamento.control_destination', return_value=None):
+            consumed, _ = await tts_audio.rotear_item_tts_para_musica(
+                self.cog, SimpleNamespace(id=self.item.guild_id), self.item, None,
+            )
+        self.assertTrue(consumed)
+        play.assert_awaited_once()
+        payload = play.await_args.kwargs
+        self.assertTrue(payload['prebuilt_audio'])
+        self.assertEqual(payload['engine'], 'piper')
+        self.assertNotIn('advanced_reverb_level', payload)
+        self.assertEqual(payload['audio_format'], 'wav')
+        self.assertTrue(payload['cache_key'].startswith('piper_'))
+        self.assertEqual(base64.b64decode(payload['audio_b64']), b'RIFF-test-audio')
+        self.cog._try_edge_phone_file.assert_awaited_once_with(self.item)
+        self.cog._resolve_edge_gtts_fallback.assert_not_awaited()
+
+    async def test_piper_failure_keeps_gtts_stream_and_does_not_retry_on_decoder_error(self):
+        self.enable_piper()
+        self.cog._edge_rate_limit_policy().failed_429()
+        self.cog._edge_phone_policy().failed_429()
+        self.cog._request_phone_worker_tts_audio.side_effect = TimeoutError('Piper unavailable')
+        await self.cog._resolve_audio_path(self.state, self.item, allow_edge_stream=True)
+        self.cog._resolve_edge_gtts_fallback.assert_awaited_once_with(self.state, self.item, allow_stream=True)
+        with tempfile.NamedTemporaryFile() as audio:
+            audio.write(b'gtts')
+            audio.flush()
+            self.cog._generate_gtts_file_with_priority.return_value = audio.name
+            await self.cog._tts_local_complete_file_after_stream_failure(self.item)
+        self.cog._request_phone_worker_tts_audio.assert_awaited_once()
+        self.cog._generate_gtts_file_with_priority.assert_awaited_once()
+
+    async def test_available_piper_does_not_override_healthy_edge_or_explicit_gtts(self):
+        self.enable_piper()
+        self.cog._generate_edge_file = AsyncMock(return_value='/tmp/edge.mp3')
+        self.assertEqual(await self.cog._generate_audio_file(self.item), '/tmp/edge.mp3')
+        self.assertEqual(await self.cog._generate_audio_file(replace(self.item, engine='gtts')), '/tmp/gtts.mp3')
+        self.cog._request_phone_worker_tts_audio.assert_not_awaited()
+        self.cog._notify_edge_rate_limit.assert_not_called()
+
+    async def test_failed_edge_and_empty_piper_file_use_gtts_once(self):
+        self.enable_piper(raw_audio=b'')
+        self.cog._generate_edge_file = AsyncMock(side_effect=TimeoutError('Edge timeout'))
+        self.cog._try_edge_phone_file = AsyncMock(return_value=None)
+        with stream_runtime():
+            self.assertEqual(await self.cog._generate_audio_file(self.item), '/tmp/gtts.mp3')
+        self.cog._request_phone_worker_tts_audio.assert_awaited_once()
+        self.cog._generate_gtts_file_with_priority.assert_awaited_once()
+        self.assertEqual(self.item._tts_actual_item.engine, 'gtts')
+        self.cog._notify_edge_rate_limit.assert_called_once_with(self.item)
+
+    async def test_piper_unavailable_skips_worker_and_preserves_gtts_stream(self):
+        self.enable_piper()
+        self.cog._edge_rate_limit_policy().failed_429()
+        self.cog._edge_phone_policy().failed_429()
+        offline = replace(self.item)
+        offline._tts_music_worker_unavailable = True
+        too_long = replace(self.item, text='x' * (tts_audio.TTS_PIPER_MAX_TEXT_LENGTH + 1))
+        for item, enabled in ((offline, True), (too_long, True), (self.item, False)):
+            with self.subTest(enabled=enabled, size=len(item.text)), patch.object(
+                    tts_audio, 'TTS_PIPER_EXPERIMENT_ENABLED', enabled):
+                self.cog._resolve_edge_gtts_fallback.reset_mock()
+                await self.cog._resolve_audio_path(self.state, item, allow_edge_stream=True)
+                self.cog._resolve_edge_gtts_fallback.assert_awaited_once_with(self.state, item, allow_stream=True)
+        self.cog._request_phone_worker_tts_audio.assert_not_awaited()
+
+    async def test_cancel_pending_piper_does_not_start_gtts(self):
+        self.enable_piper()
+        self.cog._edge_rate_limit_policy().failed_429()
+        self.cog._edge_phone_policy().failed_429()
+        started = asyncio.Event()
+
+        async def pending(**kwargs):
+            started.set()
+            await asyncio.Event().wait()
+
+        self.cog._request_phone_worker_tts_audio.side_effect = pending
+        task = asyncio.create_task(self.cog._resolve_audio_path(self.state, self.item, allow_edge_stream=True))
+        try:
+            await asyncio.wait_for(started.wait(), 1)
+        finally:
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+        self.assertTrue(task.cancelled())
+        self.cog._resolve_edge_gtts_fallback.assert_not_awaited()
+        self.cog._generate_gtts_file_with_priority.assert_not_awaited()
+        self.cog._notify_edge_rate_limit.assert_not_called()
+
+    async def test_decoder_recovery_uses_piper_after_edge_phone(self):
+        self.enable_piper()
+        self.cog._edge_rate_limit_policy().failed_429()
+        self.cog._try_edge_phone_file = AsyncMock(return_value=None)
+        with stream_runtime():
+            path = await self.cog._tts_local_complete_file_after_stream_failure(self.item)
+            self.assertTrue(path.endswith('.wav'))
+            self.assertEqual(self.item._tts_actual_engine, 'piper')
+        self.cog._try_edge_phone_file.assert_awaited_once_with(self.item)
+        self.cog._generate_gtts_file_with_priority.assert_not_awaited()
 
     async def test_worker_429_only_increases_phone_cooldown(self):
         self.cog._edge_rate_limit_policy().failed_429()
@@ -169,7 +320,7 @@ class EdgePhoneRecoveryTests(unittest.IsolatedAsyncioTestCase):
         self.cog._get_phone_worker_http_session = AsyncMock(return_value=SimpleNamespace(post=lambda *args, **kwargs: Response()))
         self.cog._phone_worker_tts_base_url = lambda: 'http://worker.test'
         self.cog._mark_tts_agent_synth_failure = lambda error: None
-        job = SimpleNamespace(item=self.item, deadline=tts_audio.time.monotonic() + 10)
+        job = SimpleNamespace(item=self.item, actual_engine='edge', deadline=tts_audio.time.monotonic() + 10)
         with patch.object(tts_audio.aiohttp, 'ClientTimeout', side_effect=lambda **kwargs: SimpleNamespace(**kwargs)):
             with self.assertRaisesRegex(RuntimeError, 'HTTP 502'):
                 await self.cog._produce_worker_stream_job(job)

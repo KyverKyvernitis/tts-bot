@@ -393,21 +393,24 @@ async def rotear_item_tts_para_musica(
                 from ..agente_telefone.roteamento import control_destination
                 destino_musica = control_destination(guild_id, "tts")
                 item._tts_remote_active = True
+            # No áudio pré-gerado, os efeitos seguem a voz que gerou o arquivo.
+            voz = getattr(item, "_tts_actual_item", None) if cached_payload.get("audio_b64") else None
+            voz = voz or item
             playback_result = await tocar_tts_via_agente(
                 bot,
                 guild_id=guild_id,
                 channel_id=channel_id,
                 text=getattr(item, "text", ""),
                 **cached_payload,
-                engine=getattr(item, "engine", "gtts"),
-                voice=getattr(item, "voice", ""),
-                language=getattr(item, "language", "pt-br"),
-                rate=getattr(item, "rate", "+0%"),
-                pitch=getattr(item, "pitch", "+0Hz"),
+                engine=getattr(voz, "engine", "gtts"),
+                voice=getattr(voz, "voice", ""),
+                language=getattr(voz, "language", "pt-br"),
+                rate=getattr(voz, "rate", "+0%"),
+                pitch=getattr(voz, "pitch", "+0Hz"),
                 **payload_efeitos_tts(
-                    getattr(item, "advanced_nightcore_level", 0),
-                    getattr(item, "advanced_slowed_level", 0),
-                    getattr(item, "advanced_reverb_level", 0),
+                    getattr(voz, "advanced_nightcore_level", 0),
+                    getattr(voz, "advanced_slowed_level", 0),
+                    getattr(voz, "advanced_reverb_level", 0),
                 ),
                 timeout=owner._estimate_playback_timeout(item),
             )

@@ -122,6 +122,22 @@ def test_primary_engine_alias_keeps_inputs_and_provided_cache(tts, monkeypatch, 
     assert delegated[0][1]["engine"] == canonical and body == original
 
 
+def test_controller_edge_request_does_not_synthesize_another_voice_on_failure(tts, monkeypatch):
+    attempts = []
+
+    def fail(payload, **kwargs):
+        attempts.append(kwargs["engine"])
+        raise RuntimeError("Edge unavailable")
+
+    monkeypatch.setattr(tts.handler, "_synthesize_standard_tts_bytes", fail)
+    with pytest.raises(RuntimeError, match="Edge unavailable"):
+        tts.handler._task_tts_agent_synthesize({
+            "engine": "edge", "preferred_engine": "edge", "fallback_engine": "edge", "text": "Teste.",
+        })
+    assert attempts == ["edge"]
+    assert tts.worker._TTS_AGENT_ACTIVE == 0
+
+
 def test_real_fallback_changes_inputs_and_key_once_without_double_counting(tts, monkeypatch):
     body = {"engine": "edge", "fallback_engine": "gtts", "text": "Fallback.", "cache_key": "e" * 64,
             "language": "pt", "fallback_language": "en", "voice": "primary", "fallback_voice": "fallback"}
