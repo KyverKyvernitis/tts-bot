@@ -179,7 +179,7 @@ fn cancel_before_play_survives_restart_and_the_old_sixty_second_window() {
     assert!(state.claim(play.scope, play.origin.clone()));
     assert_eq!(state.submit(&cancel, 0), Ok(Decision::Accepted));
     state.confirm_cancel(&cancel).unwrap();
-    state.restart(); // 20_000 ms, journal retained
+    state.restart().unwrap(); // 20_000 ms, journal retained
 
     // At 61 s the request is still valid for 29 s, but c2 has cancelled f1.
     assert_eq!(play.transport_timeout_ms(61_000), Some(29_000));

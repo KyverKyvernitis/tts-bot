@@ -86,7 +86,7 @@ fn lost_result_at_30s_and_end_of_music_leave_one_uncertain_speech_start() {
     let pending = result(&cmd, Outcome::Unknown, Some(true));
     assert_eq!(state.receipt(&cmd), Some(&pending));
     assert!(!state.can_retry(&cmd, 30_002));
-    state.restart();
+    state.restart().unwrap();
     assert_eq!(state.active(cmd.scope), Some("f1"));
     assert_eq!(
         state.submit(&cmd, 30_003),
@@ -162,7 +162,7 @@ fn partial_playback_survives_repeated_delivery_and_restart() {
     assert!(!state.can_retry(&cmd, 4));
     let partial = result(&cmd, Outcome::Partial, Some(true));
     state.report(&cmd, partial.clone()).unwrap();
-    state.restart();
+    state.restart().unwrap();
     assert_eq!(
         state.submit(&cmd, 30_001),
         Ok(Decision::Replay(Some(partial)))
@@ -177,7 +177,7 @@ fn ids_are_scoped_and_content_conflicts_cannot_reuse_a_receipt() {
     assert_eq!(state.first_frame(&cmd, 0), Ok(true));
     let terminal = result(&cmd, Outcome::Completed, Some(true));
     state.report(&cmd, terminal.clone()).unwrap();
-    state.restart();
+    state.restart().unwrap();
     let mut other = cmd.clone();
     if let Action::Play { text, .. } = &mut other.action {
         *text = "Different content".into();
@@ -351,6 +351,7 @@ fn confirmed_transfer_preserves_playhead_queue_history_and_pause() {
     assert!(music.skip());
     assert!(music.update_playback(music.playback_token(), 12_000, true));
     let before = music.clone();
+    state.restart_worker("w1").unwrap();
     state.lose_owner(cmd.scope);
     assert!(state.music_mut(cmd.scope, &cmd.origin).is_err());
     let next = Origin {

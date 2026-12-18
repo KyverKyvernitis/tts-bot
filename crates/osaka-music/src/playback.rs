@@ -3,6 +3,7 @@
 
 use crate::history::History;
 use crate::protocol::{Action, Command, Origin, Outcome, Receipt, Scope};
+use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 
 #[derive(Debug, PartialEq, Eq)]
@@ -23,7 +24,7 @@ pub enum Reject {
 }
 
 /// Synthesis and network observations are independent of mixer consumption.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Progress {
     pub effective_engine: Option<String>,
     pub first_packet: bool,
@@ -31,6 +32,7 @@ pub struct Progress {
     pub first_frame: bool,
 }
 
+#[derive(Serialize, Deserialize)]
 struct Entry {
     command: Command,
     progress: Progress,
@@ -64,7 +66,7 @@ impl Entry {
     }
 }
 
-#[derive(Default)]
+#[derive(Default, Serialize, Deserialize)]
 struct Session {
     music: History,
     owner: Option<Origin>,
@@ -116,13 +118,18 @@ impl Session {
             })
     }
 
-    fn interrupt(&mut self) {
+    // Round-trip only this simulator's own snapshot. No state file or
+    // external snapshot reader is needed by the production agent.
+    fn restore(&mut self) -> serde_json::Result<()> {
+        let journal = serde_json::to_vec(self)?;
+        *self = serde_json::from_slice(&journal)?;
         if let Some(id) = self.active.as_ref().and_then(|r| self.latest.get(r)) {
             self.journal
                 .get_mut(id)
                 .expect("registered play")
                 .interrupt();
         }
+        Ok(())
     }
 
     fn admit(&mut self, cmd: &Command, now_ms: u64) -> Result<Decision, Reject> {
@@ -416,18 +423,20 @@ impl Playback {
 
     /// Keep the journal, ownership fences and source identity. Any active
     /// request now requires reconciliation even before a first frame.
-    pub fn restart(&mut self) {
+    pub fn restart(&mut self) -> serde_json::Result<()> {
         self.preferences.clear();
         for s in self.sessions.values_mut() {
-            s.interrupt();
+            s.restore()?;
         }
+        Ok(())
     }
 
-    pub fn restart_worker(&mut self, worker: &str) {
+    pub fn restart_worker(&mut self, worker: &str) -> serde_json::Result<()> {
         for s in self.sessions.values_mut() {
             if s.owner.as_ref().is_some_and(|o| o.worker_id == worker) {
-                s.interrupt();
+                s.restore()?;
             }
         }
+        Ok(())
     }
 }

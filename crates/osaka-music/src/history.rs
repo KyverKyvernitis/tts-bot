@@ -34,7 +34,7 @@ impl Track {
     }
 }
 
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct History {
     current: Option<Track>,
     queue: VecDeque<Track>,
