@@ -128,31 +128,137 @@ fn p_has_one_owner_even_with_an_argument_and_a_reply() {
     }
 }
 
-#[test]
-fn staff_panel_requires_a_trusted_match_and_cannot_fall_back_after_denial() {
-    let input = message("_p Ana");
+const ANA: Member = Member {
+    id: 80,
+    names: &["Ana", "Lívia"],
+};
+const OTHER: Member = Member {
+    id: 81,
+    names: &["Ana"],
+};
+const ANABELA: Member = Member {
+    id: 82,
+    names: &["Anabela"],
+};
+
+fn staff<'a>(query: &'a str, members: &'a [Member<'a>]) -> Authorization<'a> {
     let mut auth = access();
     auth.permissions.kick_members = true;
-    let search = Destination::Voice {
-        channel_id: 40,
-        intent: VoiceIntent::Search("Ana"),
+    auth.evidence = Evidence::Members {
+        guild_id: ID.guild_id,
+        query,
+        members,
     };
-    assert_eq!(route(input, auth), Ok(search));
-    auth.evidence = Evidence::Member {
-        query: "Ana",
-        member_id: 80,
+    auth
+}
+
+#[test]
+fn only_a_matching_id_mention_or_unique_exact_name_authorizes_editing() {
+    for query in ["80", "<@80>", "<@!80>", "Ana", "líVIA"] {
+        let text = format!("_p {query}");
+        let auth = staff(query, &[ANA, ANABELA, ANA]);
+        assert_eq!(
+            route(message(&text), auth),
+            Ok(Destination::TtsPanel { member_id: 80 }),
+            "{query}"
+        );
+    }
+    let auth = staff("<@81>", &[ANA, OTHER, ANABELA]);
+    assert_eq!(
+        route(message("_p <@81>"), auth),
+        Ok(Destination::TtsPanel { member_id: 81 })
+    );
+}
+
+#[test]
+fn homonyms_require_a_mention_and_never_choose_the_partial_match() {
+    for members in [[ANA, OTHER, ANABELA], [ANABELA, OTHER, ANA]] {
+        assert_eq!(
+            route(message("_p Ana"), staff("Ana", &members)),
+            Err(Refusal::AmbiguousTarget)
+        );
+    }
+    for query in ["Ana", "bela", "https://example.org/80"] {
+        let text = format!("_p {query}");
+        assert_eq!(
+            route(message(&text), staff(query, &[ANABELA])),
+            Ok(Destination::Voice {
+                channel_id: 40,
+                intent: VoiceIntent::Search(query)
+            })
+        );
+    }
+}
+
+#[test]
+fn an_explicit_target_cannot_fall_back_to_music_with_missing_or_contradictory_proof() {
+    for query in [
+        "<@80>",
+        "<@!80>",
+        "80",
+        "<@>",
+        "<@80",
+        "<@0>",
+        "18446744073709551616",
+    ] {
+        let text = format!("_p {query}");
+        for auth in [access(), staff(query, &[]), staff(query, &[OTHER])] {
+            assert_eq!(
+                route(message(&text), auth),
+                Err(Refusal::InvalidTarget),
+                "{query}"
+            );
+        }
+    }
+    let mut auth = staff("Bia", &[ANA]);
+    assert_eq!(route(message("_p Ana"), auth), Err(Refusal::InvalidTarget));
+    auth.evidence = Evidence::Members {
+        guild_id: ID.guild_id + 1,
+        query: "<@80>",
+        members: &[ANA],
     };
     assert_eq!(
-        route(input, auth),
+        route(message("_p <@80>"), auth),
+        Err(Refusal::InvalidTarget)
+    );
+    auth = staff("<@80>", &[ANA]);
+    auth.prefix = "!";
+    assert_eq!(route(message("_p <@80>"), auth), Err(Refusal::Denied));
+    assert_eq!(
+        route(message("!p <@80>"), auth),
         Ok(Destination::TtsPanel { member_id: 80 })
     );
-    assert_eq!(route(message("_p Bia"), auth), Err(Refusal::InvalidTarget));
-    auth.permissions.panel = false;
-    assert_eq!(route(input, auth), Err(Refusal::Denied));
-    auth.permissions.kick_members = false;
-    assert_eq!(route(input, auth), Ok(search));
-    auth.permissions.music = false;
-    assert_eq!(route(input, auth), Err(Refusal::Denied));
+    auth.evidence = Evidence::None;
+    assert_eq!(
+        route(message("_p <@80>"), auth),
+        Err(Refusal::InvalidTarget)
+    );
+}
+
+#[test]
+fn denied_or_revoked_member_edits_end_the_event_even_when_music_is_allowed() {
+    for query in ["<@80>", "80", "Ana"] {
+        let text = format!("_p {query}");
+        let input = message(&text);
+        let allowed = staff(query, &[ANA]);
+        for (kick_members, panel) in [(false, true), (true, false), (false, false)] {
+            let mut denied = allowed;
+            denied.permissions.kick_members = kick_members;
+            denied.permissions.panel = panel;
+            let mut d = Dispatcher::default();
+            assert_eq!(d.dispatch(ID, input, denied, 1), Err(Refusal::Denied));
+            assert_eq!(d.dispatch(ID, input, allowed, 2), Err(Refusal::Duplicate));
+
+            let mut d = Dispatcher::default();
+            assert!(d.dispatch(ID, input, allowed, 1).is_ok());
+            assert_eq!(d.dispatch(ID, input, denied, 2), Err(Refusal::Duplicate));
+            denied.identity.event_id += 1;
+            assert_eq!(
+                d.dispatch(denied.identity, input, denied, 3),
+                Err(Refusal::Denied)
+            );
+        }
+    }
 }
 
 #[test]

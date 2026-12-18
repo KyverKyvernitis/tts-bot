@@ -4,7 +4,9 @@
 #![forbid(unsafe_code)]
 
 mod buckshot;
-pub use buckshot::{Call, Opening, Spin};
+mod members;
+pub use buckshot::{Call, Opening, Spin, SpinAttempt};
+pub use members::Member;
 
 use std::collections::{HashMap, HashSet};
 
@@ -45,14 +47,15 @@ pub enum Media {
     Inaccessible,
 }
 
-/// Dados obtidos no escopo autorizado. A resolução de membro exige uma
-/// correspondência inequívoca na guild. Um cartão precisa estar vigente.
+/// Dados obtidos no escopo autorizado. Um cartão precisa estar vigente.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Evidence<'a> {
     None,
-    Member {
+    /// Todos os candidatos da consulta na guild, antes do desempate.
+    Members {
+        guild_id: u64,
         query: &'a str,
-        member_id: u64,
+        members: &'a [Member<'a>],
     },
     Reply {
         channel_id: u64,
@@ -68,7 +71,10 @@ pub enum Evidence<'a> {
         message_id: u64,
         request_id: &'a str,
     },
-    Lobby(Call),
+    Lobby {
+        call: Call,
+        attempt_id: u64,
+    },
 }
 
 /// Permissões efetivas para o evento, já considerados autor, antibot,
@@ -98,8 +104,15 @@ pub struct Authorization<'a> {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum VoiceIntent<'a> {
     Search(&'a str),
-    Attachment { message_id: u64, media: Media },
-    Buckshot(Opening),
+    Attachment {
+        message_id: u64,
+        media: Media,
+    },
+    Buckshot {
+        opening_id: u64,
+        attempt_id: u64,
+        opening: Opening,
+    },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -142,6 +155,8 @@ pub enum Refusal {
     Expired,
     Unsupported,
     InvalidTarget,
+    /// Pedir menção ou ID em vez de escolher um dos homônimos.
+    AmbiguousTarget,
     MultipleMedia,
     InaccessibleMedia,
     VoiceUnavailable,
@@ -155,6 +170,7 @@ pub enum Refusal {
 pub struct Dispatcher<'a> {
     events: HashMap<(u64, u64, u64), (Identity, Input<'a>)>,
     decisions: HashSet<(u64, u64, &'a str)>,
+    spins: HashMap<(u64, u64), (SpinAttempt, buckshot::Receipt)>,
 }
 
 impl<'a> Dispatcher<'a> {
@@ -199,7 +215,7 @@ impl<'a> Dispatcher<'a> {
                 message_id,
                 custom_id,
             } => auth.button(message_id, custom_id)?,
-            Input::BuckshotOpening => auth.opening()?,
+            Input::BuckshotOpening => self.opening(auth)?,
         };
         // Duas interações diferentes podem disputar a mesma aprovação.
         if let Destination::DecideAction { request_id, .. } = destination {
@@ -245,12 +261,12 @@ impl<'a> Authorization<'a> {
             return self.utility(name, (!argument.is_empty()).then_some(argument), false);
         }
         if !argument.is_empty() {
-            // O listener de música aceita o prefixo global "_" mesmo em
-            // guilds com outro prefixo. Apenas o prefixo local abre painel.
-            if short && self.permissions.kick_members {
-                if let Evidence::Member { query, member_id } = self.evidence {
-                    if query != argument || member_id == 0 {
-                        return Err(Refusal::InvalidTarget);
+            // Resolver antes de autorizar. Uma recusa de edição nunca
+            // redireciona uma menção para o atalho global de música.
+            if short || alias == "_p" {
+                if let Some(member_id) = self.panel_target(argument)? {
+                    if !short || !self.permissions.kick_members {
+                        return Err(Refusal::Denied);
                     }
                     return self.panel(member_id);
                 }
