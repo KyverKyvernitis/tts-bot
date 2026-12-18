@@ -8,18 +8,28 @@ Na raiz do workspace, com o Rust fixado em `rust-toolchain.toml`, os testes do p
 
 ```sh
 cargo fmt -p osaka-music --check
-cargo test --locked -p osaka-music
+cargo test --locked -p osaka-music --all-targets
 cargo clippy --locked -p osaka-music --all-targets -- -D warnings
 ```
 
-O exemplo lê os [oito casos da coordenação](https://github.com/KyverKyvernitis/tts-bot/blob/33ddc227c4e9f2f616f08a3ac047bc65d1c23569/tests/fixtures/rust-migration/v1/voice.json) pela entrada padrão. Com o objeto da coordenação disponível localmente, rode o comando abaixo. A branch 03C dispensa a cópia do arquivo comum.
+O exemplo lê os [oito casos da coordenação](https://github.com/KyverKyvernitis/tts-bot/blob/5e22c0ae7009d91d100db51779c62fb7b2603ac8/tests/fixtures/rust-migration/v1/voice.json) pela entrada padrão. Com o objeto da coordenação disponível localmente, rode o comando abaixo. A branch 03C dispensa a cópia do arquivo comum.
 
 ```sh
-git show 33ddc227c4e9f2f616f08a3ac047bc65d1c23569:tests/fixtures/rust-migration/v1/voice.json |
+git show 5e22c0ae7009d91d100db51779c62fb7b2603ac8:tests/fixtures/rust-migration/v1/voice.json |
   cargo run --locked -p osaka-music --example compare_music
 ```
 
 Cada caso recomeça do estado inicial, inclusive quando a substituição traz um valor nulo. O exemplo ordena por `(at_ms, seq)`, confere os campos de `expect` e usa os mesmos IDs em outro servidor como controle. A entrada representa escritas confirmadas e reservas sintéticas. Para testar o armazenamento e a fila, use também os comparadores de [03A](https://github.com/KyverKyvernitis/tts-bot/issues/31) e [03B](https://github.com/KyverKyvernitis/tts-bot/issues/32).
+
+O leitor separa as gravações do painel dos efeitos observados por seção. Desligar em 8 e salvar desligado em 9 conserva o corte 8. O corte descarta uma admissão anterior à marca. A geração da fila invalida reservas antigas mesmo quando a revisão não muda. A revisão zero é válida sem corte. Os testes do leitor estão no próprio exemplo e rodam com `--all-targets`.
+
+## Contrato com a fila na rodada 2
+
+1. Antes da reserva, validar a rota, os IDs e o saldo com `Command::validate_route`. Na projeção atual, as chaves de comando e pedido incluem bot, servidor, worker e geração. Após a expansão, os máximos são 96 e 80 caracteres. Na v1, a identidade viaja em campos próprios. `CurrentReply::normalize` depende das chaves do intercâmbio recebido. Preencher os campos ausentes com os do comando que está esperando a resposta eliminaria a proteção.
+2. Passar a configuração por `Playback::observe_queue`. Submeter cada parte com `submit_via` e o carimbo `Admission` da fila. O pedido e o grupo permanecem iguais. Cada parte usa um token e cada tentativa usa um comando distinto. A parte seguinte só entra depois de `Completed` da anterior.
+3. No acesso exclusivo da fila ao primeiro quadro, chamar `consume_reserved` com comando, carimbo e imagem atual. Se a fila recusar o consumo, informar a transição por `observe_queue` ou a expulsão explícita por `revoke_reservation`. O recibo da origem distingue um descarte comprovado antes do quadro de um resultado incerto. O fluxo direto continua usando `first_frame`.
+4. `acknowledge_cancel` confirma o processamento de c2. Apenas `confirm_cancel` com prova de interrupção pode encerrar a fala em curso como cancelada. `receipt(&play)` mantém o terminal de c1 mesmo se o ACK chegar depois. A barreira bloqueia as partes restantes da fala. Um novo vínculo exige saída confirmada do proprietário anterior e posse de uma geração mais nova.
+5. Sem proprietário acessível, `request_track` guarda a ocorrência. `deliver_music` só admite a entrega em uma sessão existente. `stop_music` invalida as pendências, inclusive na reconexão. Capturar `history_cursor` ao consultar e fornecer o mesmo cursor a `receive_history` impede que um zero antigo apague o histórico atual.
 
 ## Decisões observáveis
 
@@ -28,7 +38,7 @@ Cada caso recomeça do estado inicial, inclusive quando a substituição traz um
 - O resultado de tocar e a confirmação de cancelar têm IDs distintos. O estado de primeiro quadro pode ser desconhecido mesmo após parada confirmada. `ok` descreve conclusão da fala. O retorno de `confirm_cancel` confirma a interrupção ou a barreira para o pedido. A consulta individual de recibo é uma extensão do modelo. O status geral do legado não a substitui.
 - `History` representa uma fila direta sem repetição automática, com até 25 ocorrências anteriores. O token muda a cada reprodução. Uma contagem remota zero confirmada invalida o espelho local. Uma contagem positiva não reconstrói dados ausentes.
 - `VoicePath` mantém as operações comuns em caminhos mistos. Para usar a extensão, as três pontas precisam declarar suporte e a rota precisa de verificação de áudio simulada. `Job` verifica o transporte antes da reserva e correlaciona worker, job, tentativa e reserva em todos os retornos.
-- `Lobby` revalida uma intenção autorizada pela frente 03A. Só admite o efeito na chamada local ociosa do mesmo canal. Uma nova conexão fica a cargo do fluxo atual. O primeiro pacote do giro libera a recarga apenas naquela geração.
+- `Lobby` revalida uma intenção autorizada pela frente 03A. Só admite o efeito na chamada local ociosa do mesmo canal. Uma nova conexão fica a cargo do fluxo atual. O primeiro pacote do giro libera a recarga apenas naquela geração. A duplicata de uma abertura é ignorada. Somente uma falha comprovada antes do pacote permite tentar o giro em uma nova abertura.
 
 ## Diferenças e limites
 

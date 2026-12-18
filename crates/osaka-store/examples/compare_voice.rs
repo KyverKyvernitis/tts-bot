@@ -1,5 +1,5 @@
 //! Executa o recorte de dados dos dois cenários da #31 a partir de voice.json.
-//! A contagem mede chamadas ao consumidor simulado, sem manipular a fila.
+//! As contagens medem chamadas e descartes de um consumidor simulado.
 
 use osaka_store::{GuildDocument, GuildId, ReceiptKey, Store};
 use serde::Deserialize;
@@ -37,6 +37,14 @@ fn compare(suite: &Suite, case: &Case) -> Result<(), Box<dyn Error>> {
     let mut initial = suite.initial.clone();
     initial.extend(case.initial_overrides.clone());
     initial.insert("guild_id".into(), json!(id));
+    let waiting: Vec<_> = initial
+        .get("reserved")
+        .filter(|v| !v.is_null())
+        .into_iter()
+        .chain(initial["pending"].as_array().unwrap())
+        .cloned()
+        .collect();
+    let mut discarded = Vec::new();
     let mut writer = GuildDocument::from_records([Value::Object(initial)])?;
     let mut control = writer.clone();
     control.guild_id = suite.control_guild_id;
@@ -65,17 +73,34 @@ fn compare(suite: &Suite, case: &Case) -> Result<(), Box<dyn Error>> {
                 history.insert(writer.dashboard_revision, writer.clone());
             }
             "observe" => {
+                // A projeção do escritor é só a referência. Reconstruir a
+                // leitura com ela esconderia um campo ausente no transporte.
+                let mut fields = event.as_object().unwrap().clone();
+                for meta in ["at_ms", "seq", "event"] {
+                    fields.remove(meta);
+                }
+                fields.entry("guild_id").or_insert(json!(id));
+                let keys = store.observe_records(id, [Value::Object(fields.clone())])?;
                 let doc = &history[&event["dashboard_revision"].as_u64().unwrap()];
                 let projected = serde_json::to_value(doc)?;
-                for (field, value) in event.as_object().unwrap() {
-                    if !matches!(field.as_str(), "at_ms" | "seq" | "event") {
-                        assert_eq!(&projected[field], value, "{} / {field}", case.id);
-                    }
+                for (field, value) in fields {
+                    assert_eq!(projected[&field], value, "{} / {field}", case.id);
                 }
-                for key in store.observe(doc.clone())? {
-                    store.apply(&key, |_| {
+                for key in keys {
+                    store.apply(&key, |observed| {
                         *effects.entry(key.section.clone()).or_default() += 1;
-                        1
+                        if key.section != "tts" {
+                            return 1;
+                        }
+                        let before = discarded.len();
+                        for item in &waiting {
+                            if item["admission_revision"].as_u64().unwrap()
+                                < observed.tts_last_disabled_revision
+                            {
+                                discarded.push(item["id"].clone());
+                            }
+                        }
+                        discarded.len() - before
                     })?;
                     if !losses.contains(&key) {
                         store.confirm(&key)?;
@@ -88,13 +113,18 @@ fn compare(suite: &Suite, case: &Case) -> Result<(), Box<dyn Error>> {
             }
             "redeliver" => {
                 let key = receipt(event, id);
-                assert_eq!(store.apply(&key, |_| panic!("efeito repetido"))?, 1);
+                let count = store.apply(&key, |_| panic!("efeito repetido"))?;
+                assert_eq!(
+                    count,
+                    case.expect["discarded_once"].as_array().unwrap().len()
+                );
                 store.confirm(&key)?;
             }
             _ => {} // Eventos de fila e de reprodução pertencem a 03B e 03C.
         }
     }
-    let doc = store.get(id).unwrap();
+    let doc = store.voice(id)?;
+    assert_eq!(case.expect["discarded_once"], json!(discarded));
     assert_eq!(case.expect["revision"], doc.dashboard_revision);
     assert_eq!(case.expect["cut"], doc.tts_last_disabled_revision);
     assert_eq!(store.get(control.guild_id), Some(&control));
@@ -113,7 +143,7 @@ fn compare(suite: &Suite, case: &Case) -> Result<(), Box<dyn Error>> {
             "dashboard_revision": doc.dashboard_revision,
             "tts_last_disabled_revision": doc.tts_last_disabled_revision,
             "dashboard_section_revisions": doc.dashboard_section_revisions,
-            "section_effects": effects,
+            "discarded_once": discarded, "section_effects": effects,
         })
     );
     Ok(())

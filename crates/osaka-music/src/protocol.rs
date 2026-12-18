@@ -1,7 +1,18 @@
 //! Normalized v1 data for offline comparison. A query looks up a receipt
 //! on the original executor. A legacy agent's status is not proof of playback.
 
+use crate::compatibility::Wire;
 use serde::{Deserialize, Serialize};
+
+const COMMAND_LIMIT: usize = 96;
+const REQUEST_LIMIT: usize = 80;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RouteError {
+    Invalid,
+    Expired,
+    Unsupported,
+}
 
 #[derive(Clone, Copy, Debug, Hash, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Scope {
@@ -51,15 +62,23 @@ pub struct Command {
 
 // Python strips the command ID and slices IDs by Unicode code point.
 // Reject lossy input before two different IDs can share a receipt.
-fn valid_id(id: &str) -> bool {
-    !id.is_empty() && id.trim() == id && !id.chars().any(char::is_control)
+pub(crate) fn valid_id(id: &str) -> bool {
+    !id.is_empty() && !id.chars().any(|c| c.is_whitespace() || c.is_control())
 }
 
-fn validate_ids(command: &str, request: &str, worker: &str) -> Result<(), &'static str> {
-    if !valid_id(command) || command.chars().count() > 96 {
+fn validate_ids(
+    scope: Scope,
+    command: &str,
+    request: &str,
+    worker: &str,
+) -> Result<(), &'static str> {
+    if scope.bot_id == 0 || scope.guild_id == 0 {
+        return Err("invalid bot_id or guild_id");
+    }
+    if !valid_id(command) || command.chars().count() > COMMAND_LIMIT {
         return Err("invalid command_id");
     }
-    if !valid_id(request) || request.chars().count() > 80 {
+    if !valid_id(request) || request.chars().count() > REQUEST_LIMIT {
         return Err("invalid tts_request_id");
     }
     if !valid_id(worker) {
@@ -72,10 +91,8 @@ impl Command {
     /// Check identity and payload before admission. Time and session
     /// ownership are checked separately by the executor.
     pub fn validate(&self) -> Result<(), &'static str> {
-        if self.scope.bot_id == 0 || self.scope.guild_id == 0 {
-            return Err("invalid bot_id or guild_id");
-        }
         validate_ids(
+            self.scope,
             &self.command_id,
             &self.tts_request_id,
             &self.origin.worker_id,
@@ -85,15 +102,20 @@ impl Command {
                 text,
                 engine,
                 format,
+                group,
+                part,
                 ..
             } => {
                 if text.trim().is_empty() || engine.trim().is_empty() || format.trim().is_empty() {
                     return Err("play requires text, engine and format");
                 }
+                if !valid_id(group) || *part == 0 {
+                    return Err("play requires a group and a one-based part");
+                }
             }
             Action::Query { target_command_id } => {
                 if !valid_id(target_command_id)
-                    || target_command_id.chars().count() > 96
+                    || target_command_id.chars().count() > COMMAND_LIMIT
                     || target_command_id == &self.command_id
                 {
                     return Err("invalid target_command_id");
@@ -115,14 +137,69 @@ impl Command {
         (remaining >= 1_000).then_some(remaining.min(90_000))
     }
 
+    // The legacy cache keys only on command_id. Use distinct namespaces for
+    // commands and speech. The worker's UTF-8 byte length separates it from
+    // the final, opaque ID even if either contains the delimiter.
+    fn scoped_id(&self, kind: char, id: &str, limit: usize) -> Result<String, &'static str> {
+        self.validate()?;
+        let worker = &self.origin.worker_id;
+        let key = format!(
+            "{kind}:{:x}:{:x}:{:x}:{}:{worker}:{id}",
+            self.scope.bot_id,
+            self.scope.guild_id,
+            self.origin.generation,
+            worker.len()
+        );
+        if key.chars().count() > limit {
+            return Err("expanded ID exceeds legacy limit");
+        }
+        Ok(key)
+    }
+
+    pub fn transport_id(&self) -> Result<String, &'static str> {
+        self.scoped_id('c', &self.command_id, COMMAND_LIMIT)
+    }
+
+    /// Stable across play and cancellation of the same speech at its origin.
+    pub fn transport_request_id(&self) -> Result<String, &'static str> {
+        self.scoped_id('r', &self.tts_request_id, REQUEST_LIMIT)
+    }
+
+    fn current_projection(&self, now_ms: u64) -> Result<(String, String, u64), RouteError> {
+        if matches!(self.action, Action::Query { .. }) {
+            return Err(RouteError::Unsupported);
+        }
+        Ok((
+            self.transport_id().map_err(|_| RouteError::Invalid)?,
+            self.transport_request_id()
+                .map_err(|_| RouteError::Invalid)?,
+            self.transport_timeout_ms(now_ms)
+                .ok_or(RouteError::Expired)?,
+        ))
+    }
+
+    /// Validate before reserving a source. V1 carries scope and origin in
+    /// separate fields, so its local IDs need no legacy expansion.
+    pub fn validate_route(&self, wire: Wire, now_ms: u64) -> Result<u64, RouteError> {
+        if wire == Wire::Current {
+            return self
+                .current_projection(now_ms)
+                .map(|(_, _, timeout)| timeout);
+        }
+        self.validate().map_err(|_| RouteError::Invalid)?;
+        self.transport_timeout_ms(now_ms).ok_or(RouteError::Expired)
+    }
+
     /// Compare the overlapping fields of protocolo.py::montar_comando.
     /// This projection omits routing and channel details. It is not a request
     /// to send. Keep the original Command to correlate replies and retries.
     pub fn current_fields(&self, now_ms: u64) -> Result<serde_json::Value, &'static str> {
-        self.validate()?;
-        let timeout_ms = self
-            .transport_timeout_ms(now_ms)
-            .ok_or("insufficient transport budget")?;
+        let (command_id, request_id, timeout_ms) =
+            self.current_projection(now_ms).map_err(|e| match e {
+                RouteError::Expired => "insufficient transport budget",
+                RouteError::Invalid => "invalid legacy command",
+                RouteError::Unsupported => "legacy receipt lookup unavailable",
+            })?;
         let mut fields = match &self.action {
             Action::Play {
                 text,
@@ -138,11 +215,55 @@ impl Command {
             Action::Query { .. } => return Err("legacy receipt lookup unavailable"),
         };
         fields["task"] = "music_agent_command".into();
-        fields["command_id"] = self.command_id.as_str().into();
-        fields["tts_request_id"] = self.tts_request_id.as_str().into();
+        fields["command_id"] = command_id.into();
+        fields["tts_request_id"] = request_id.into();
         fields["guild_id"] = self.scope.guild_id.into();
         fields["timeout_seconds"] = (timeout_ms as f64 / 1_000.0).into();
         Ok(fields)
+    }
+}
+
+/// Simulated transport envelope. The IDs must come from the completed
+/// exchange itself. A bare legacy body may omit them and cannot establish
+/// this correlation by itself. Never stamp a response with the waiter's IDs.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CurrentReply {
+    pub command_id: String,
+    pub tts_request_id: String,
+    pub ok: bool,
+    pub first_frame_observed: Option<bool>,
+    #[serde(default)]
+    pub partial_playback: bool,
+}
+
+impl CurrentReply {
+    /// Check both transport keys before recovering any local identity.
+    /// A cancellation acknowledgement cannot serve as a playback receipt.
+    pub fn normalize(&self, play: &Command) -> Result<Receipt, &'static str> {
+        if !matches!(play.action, Action::Play { .. })
+            || self.command_id != play.transport_id()?
+            || self.tts_request_id != play.transport_request_id()?
+        {
+            return Err("uncorrelated playback result");
+        }
+        let outcome = match (self.ok, self.partial_playback, self.first_frame_observed) {
+            (true, false, Some(true)) => Outcome::Completed,
+            (false, true, Some(true)) => Outcome::Partial,
+            (false, false, Some(false)) => Outcome::FailedBeforeStart,
+            (_, false, None) | (false, false, Some(true)) => Outcome::Unknown,
+            _ => return Err("contradictory playback evidence"),
+        };
+        Ok(Receipt {
+            scope: play.scope,
+            command_id: play.command_id.clone(),
+            tts_request_id: play.tts_request_id.clone(),
+            worker_id: play.origin.worker_id.clone(),
+            generation: play.origin.generation,
+            first_frame_observed: self.first_frame_observed,
+            partial_playback: self.partial_playback,
+            outcome,
+            ok: outcome == Outcome::Completed,
+        })
     }
 }
 
@@ -158,6 +279,8 @@ pub enum Outcome {
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Receipt {
+    #[serde(flatten)]
+    pub scope: Scope,
     pub command_id: String,
     pub tts_request_id: String,
     pub worker_id: String,
@@ -170,10 +293,24 @@ pub struct Receipt {
 }
 
 impl Receipt {
+    /// Correlate with the original command, independently of outcome.
+    pub fn matches(&self, cmd: &Command) -> bool {
+        self.scope == cmd.scope
+            && self.worker_id == cmd.origin.worker_id
+            && self.generation == cmd.origin.generation
+            && self.command_id == cmd.command_id
+            && self.tts_request_id == cmd.tts_request_id
+    }
+
     /// Validate a normalized playback result. An acknowledgement of the
     /// cancellation command itself is separate from this playback receipt.
     pub fn validate(&self) -> Result<(), &'static str> {
-        validate_ids(&self.command_id, &self.tts_request_id, &self.worker_id)?;
+        validate_ids(
+            self.scope,
+            &self.command_id,
+            &self.tts_request_id,
+            &self.worker_id,
+        )?;
         let frame_matches = match self.outcome {
             Outcome::Completed | Outcome::Partial => self.first_frame_observed == Some(true),
             // Cancellation confirms that playback stopped. It cannot recover
@@ -288,11 +425,12 @@ mod tests {
     #[test]
     fn current_overlay_fields_use_the_remaining_budget_and_omit_v1_extensions() {
         let mut command = play();
+        let request_id = command.transport_request_id().unwrap();
         assert_eq!(
             command.current_fields(47_200).unwrap(),
             json!({
                 "task": "music_agent_command", "action": "tts", "guild_id": 123456789012345678_u64,
-                "command_id": "c1", "tts_request_id": "f1", "timeout_seconds": 42.8,
+                "command_id": command.transport_id().unwrap(), "tts_request_id": request_id, "timeout_seconds": 42.8,
                 "text": "Olá", "engine": "edge", "voice": "v1", "audio_format": "mp3",
             })
         );
@@ -302,7 +440,7 @@ mod tests {
             command.current_fields(88_000).unwrap(),
             json!({
                 "task": "music_agent_command", "action": "cancel_tts", "guild_id": 123456789012345678_u64,
-                "command_id": "c2", "tts_request_id": "f1", "timeout_seconds": 2.0,
+                "command_id": command.transport_id().unwrap(), "tts_request_id": request_id, "timeout_seconds": 2.0,
             })
         );
         assert!(command.current_fields(90_000).is_err());
@@ -316,6 +454,7 @@ mod tests {
     #[test]
     fn v1_receipt_requires_explicit_evidence_before_failure_can_be_safe() {
         let mut wire = json!({
+            "bot_id": 123456789012345680_u64, "guild_id": 123456789012345678_u64,
             "command_id": "c1", "tts_request_id": "f1", "worker_id": "w1", "generation": 7,
             "first_frame_observed": true, "partial_playback": true, "outcome": "partial", "ok": false
         });

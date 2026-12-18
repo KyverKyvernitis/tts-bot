@@ -26,6 +26,13 @@ impl Track {
         }
     }
 
+    pub(crate) fn valid(&self) -> bool {
+        crate::protocol::valid_id(&self.queue_item_id)
+            && !["queue_item_id", "webpage_url", "requester_id"]
+                .iter()
+                .any(|key| self.metadata.contains_key(*key))
+    }
+
     fn rewind(mut self) -> Self {
         if let Some(offset) = self.metadata.get_mut("start_offset_seconds") {
             *offset = Value::from(0);
@@ -68,10 +75,14 @@ impl History {
 
     /// Apply an already correlated phone report. Missing data leaves the
     /// mirror alone. A positive count cannot reconstruct missing occurrences.
-    pub fn observe_remote_size(&mut self, size: Option<usize>) {
+    pub fn observe_remote_size(&mut self, token: u64, size: Option<usize>) -> bool {
+        if token != self.playback_token {
+            return false;
+        }
         if size == Some(0) {
             self.played.clear();
         }
+        true
     }
 
     pub fn playback_token(&self) -> u64 {
@@ -105,11 +116,7 @@ impl History {
     /// The first admission starts playback. Never merge requests by URL.
     pub fn enqueue(&mut self, track: Track) -> bool {
         // Flattening attached metadata must never replace an identity field.
-        if track.queue_item_id.is_empty()
-            || track.queue_item_id.trim() != track.queue_item_id
-            || ["queue_item_id", "webpage_url", "requester_id"]
-                .iter()
-                .any(|key| track.metadata.contains_key(*key))
+        if !track.valid()
             || self
                 .current
                 .iter()
@@ -146,6 +153,13 @@ impl History {
 
     pub fn skip(&mut self) -> bool {
         self.finish(self.playback_token)
+    }
+
+    pub(crate) fn stop(&mut self) {
+        *self = Self {
+            playback_token: self.playback_token + 1,
+            ..Self::default()
+        };
     }
 
     pub fn previous(&mut self) -> bool {

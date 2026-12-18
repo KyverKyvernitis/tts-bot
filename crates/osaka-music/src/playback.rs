@@ -1,10 +1,16 @@
 //! Replay model. A retained journal stands in for a verified restoration.
 //! No filesystem, transport, timers or audio output.
 
+use crate::admission::{Admission, Gate, QueueState};
+use crate::compatibility::Wire;
 use crate::history::History;
+use crate::protocol::{valid_id, RouteError};
 use crate::protocol::{Action, Command, Origin, Outcome, Receipt, Scope};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
+
+mod music;
+pub use music::HistoryCursor;
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum Decision {
@@ -32,9 +38,19 @@ pub struct Progress {
     pub first_frame: bool,
 }
 
+impl Progress {
+    // Out-of-order telemetry is not a mixer counter. It still precludes
+    // certainty that the executor produced no output.
+    fn output_observed(&self) -> bool {
+        self.first_frame || self.first_packet || self.audio_received
+    }
+}
+
 #[derive(Serialize, Deserialize)]
 struct Entry {
     command: Command,
+    admission: Admission,
+    cancel_ack: bool,
     progress: Progress,
     receipt: Option<Receipt>,
 }
@@ -42,6 +58,7 @@ struct Entry {
 impl Entry {
     fn record(&mut self, outcome: Outcome, observed: Option<bool>) {
         self.receipt = Some(Receipt {
+            scope: self.command.scope,
             command_id: self.command.command_id.clone(),
             tts_request_id: self.command.tts_request_id.clone(),
             worker_id: self.command.origin.worker_id.clone(),
@@ -69,6 +86,9 @@ impl Entry {
 #[derive(Default, Serialize, Deserialize)]
 struct Session {
     music: History,
+    requests: music::Requests,
+    gate: Gate,
+    preferred: Option<String>,
     owner: Option<Origin>,
     uncertain: bool,
     retired: Option<u64>,
@@ -108,9 +128,10 @@ impl Session {
         self.latest.get(&cmd.tts_request_id) == Some(&cmd.command_id)
             && !self.cancelled.contains(&cmd.tts_request_id)
             && !self.uncertain
-            && cmd.remaining_ms(now_ms) > 0
+            && cmd.transport_timeout_ms(now_ms).is_some()
             && self.original(cmd).is_ok_and(|e| {
-                !e.progress.first_frame
+                self.gate.permits(e.admission)
+                    && !e.progress.output_observed()
                     && e.receipt.as_ref().is_some_and(|r| {
                         r.outcome == Outcome::FailedBeforeStart
                             && r.first_frame_observed == Some(false)
@@ -132,20 +153,109 @@ impl Session {
         Ok(())
     }
 
-    fn admit(&mut self, cmd: &Command, now_ms: u64) -> Result<Decision, Reject> {
+    /// Discard a local reservation only while we can still prove that
+    /// no frame was consumed. A lost reply needs an executor receipt.
+    fn revoke(&mut self, command_id: &str) -> bool {
+        let Some(entry) = self.journal.get_mut(command_id) else {
+            return false;
+        };
+        if self.uncertain
+            || entry.progress.first_frame
+            || entry.receipt.is_some()
+            || self.active.as_ref() != Some(&entry.command.tts_request_id)
+            || self
+                .latest
+                .get(&entry.command.tts_request_id)
+                .map(String::as_str)
+                != Some(command_id)
+        {
+            return false;
+        }
+        if entry.progress.output_observed() {
+            entry.interrupt();
+            return false;
+        }
+        self.cancelled.insert(entry.command.tts_request_id.clone());
+        entry.record(Outcome::Cancelled, Some(false));
+        self.active = None;
+        true
+    }
+
+    fn check_part(&self, cmd: &Command, admission: Admission, now_ms: u64) -> Result<(), Reject> {
+        let Action::Play { group, part, .. } = &cmd.action else {
+            return Err(Reject::Invalid);
+        };
+        let previous = self
+            .latest
+            .get(&cmd.tts_request_id)
+            .map(|id| &self.journal[id]);
+        let mut retry = false;
+        if let Some(prev) = previous {
+            let Action::Play {
+                group: old_group,
+                part: old_part,
+                ..
+            } = &prev.command.action
+            else {
+                return Err(Reject::Conflict);
+            };
+            if group != old_group || !self.gate.permits(prev.admission) {
+                return Err(Reject::Conflict);
+            }
+            retry = self.retryable(&prev.command, now_ms)
+                && prev.command.deadline_ms == cmd.deadline_ms
+                && prev.command.action == cmd.action
+                && prev.admission == admission;
+            let next = old_part.checked_add(1) == Some(*part)
+                && prev
+                    .receipt
+                    .as_ref()
+                    .is_some_and(|r| r.outcome == Outcome::Completed);
+            if !retry && !next {
+                return Err(Reject::Conflict);
+            }
+        } else if *part != 1 {
+            return Err(Reject::Conflict);
+        }
+        if !retry
+            && admission.token.is_some()
+            && self.journal.values().any(|e| {
+                e.admission.token == admission.token
+                    && e.admission.generation == admission.generation
+            })
+        {
+            return Err(Reject::Conflict);
+        }
+        Ok(())
+    }
+
+    fn admit(
+        &mut self,
+        cmd: &Command,
+        wire: Wire,
+        reservation: Option<Admission>,
+        now_ms: u64,
+    ) -> Result<Decision, Reject> {
         if self.journal.contains_key(&cmd.command_id) {
-            self.original(cmd)?;
+            let prior = self.original(cmd)?;
+            if reservation.is_some_and(|a| a != prior.admission) {
+                return Err(Reject::Conflict);
+            }
             return Ok(Decision::Replay(self.target(cmd)?.receipt.clone()));
         }
         if self.owner.as_ref() != Some(&cmd.origin) {
             return Err(Reject::WrongOwner);
         }
-        if cmd.remaining_ms(now_ms) == 0 {
-            return Err(Reject::Expired);
-        }
+        cmd.validate_route(wire, now_ms).map_err(|err| match err {
+            RouteError::Expired => Reject::Expired,
+            RouteError::Invalid | RouteError::Unsupported => Reject::Invalid,
+        })?;
         let request = &cmd.tts_request_id;
+        let admission = reservation.unwrap_or_else(|| self.gate.current.admission(None));
         let mut entry = Entry {
             command: cmd.clone(),
+            admission,
+            cancel_ack: false,
             progress: Progress::default(),
             receipt: None,
         };
@@ -157,7 +267,7 @@ impl Session {
                         return Err(Reject::WrongOwner);
                     }
                 }
-                // Install the barrier before acknowledgement. No fixed 60 s TTL.
+                // A request barrier covers all remaining parts, even before c2 returns.
                 self.cancelled.insert(request.clone());
                 Decision::Accepted
             }
@@ -166,18 +276,18 @@ impl Session {
                 Decision::Cancelled
             }
             Action::Play { .. } => {
-                if self.uncertain {
+                if self.uncertain
+                    || self
+                        .preferred
+                        .as_ref()
+                        .is_some_and(|w| w != &cmd.origin.worker_id)
+                {
                     return Err(Reject::WrongOwner);
                 }
-                if let Some(id) = self.latest.get(request) {
-                    let previous = &self.journal[id].command;
-                    if !self.retryable(previous, now_ms)
-                        || previous.deadline_ms != cmd.deadline_ms
-                        || previous.action != cmd.action
-                    {
-                        return Err(Reject::Conflict);
-                    }
+                if !self.gate.permits(admission) {
+                    return Err(Reject::Stale);
                 }
+                self.check_part(cmd, admission, now_ms)?;
                 if self.active.is_some() {
                     return Err(Reject::Busy);
                 }
@@ -194,17 +304,20 @@ impl Session {
 #[derive(Default)]
 pub struct Playback {
     sessions: HashMap<Scope, Session>,
-    preferences: HashMap<Scope, String>,
 }
 
 impl Playback {
     /// Changing a preference cannot transfer a live source.
-    pub fn bind(&mut self, scope: Scope, worker_id: String) {
-        self.preferences.insert(scope, worker_id);
+    pub fn bind(&mut self, scope: Scope, worker_id: String) -> bool {
+        if scope.bot_id == 0 || scope.guild_id == 0 || !valid_id(&worker_id) {
+            return false;
+        }
+        self.sessions.entry(scope).or_default().preferred = Some(worker_id);
+        true
     }
 
     pub fn preferred_worker(&self, scope: Scope) -> Option<&str> {
-        self.preferences.get(&scope).map(String::as_str)
+        self.sessions.get(&scope)?.preferred.as_deref()
     }
 
     pub fn owner(&self, scope: Scope) -> Option<&Origin> {
@@ -212,7 +325,7 @@ impl Playback {
     }
 
     pub fn claim(&mut self, scope: Scope, origin: Origin) -> bool {
-        if scope.guild_id == 0 || scope.bot_id == 0 || origin.worker_id.trim().is_empty() {
+        if scope.guild_id == 0 || scope.bot_id == 0 || !valid_id(&origin.worker_id) {
             return false;
         }
         let session = self.sessions.entry(scope).or_default();
@@ -222,6 +335,13 @@ impl Playback {
         if let Some(owner) = &session.owner {
             return owner == &origin;
         }
+        if session
+            .preferred
+            .as_ref()
+            .is_some_and(|w| w != &origin.worker_id)
+        {
+            return false;
+        }
         session.owner = Some(origin);
         true
     }
@@ -229,6 +349,11 @@ impl Playback {
     pub fn lose_owner(&mut self, scope: Scope) {
         if let Some(session) = self.sessions.get_mut(&scope) {
             session.uncertain = session.owner.is_some();
+            if let Some(id) = session.active.as_ref().and_then(|r| session.latest.get(r)) {
+                if let Some(play) = session.journal.get_mut(id) {
+                    play.interrupt();
+                }
+            }
         }
     }
 
@@ -287,12 +412,68 @@ impl Playback {
             .is_some_and(|s| s.retryable(play, now_ms))
     }
 
+    /// Observe the queue transition before advancing the mixer clock. Returns
+    /// the play revoked before its first frame, at most once.
+    pub fn observe_queue(
+        &mut self,
+        scope: Scope,
+        next: QueueState,
+    ) -> Result<Option<String>, Reject> {
+        if scope.guild_id == 0 || scope.bot_id == 0 {
+            return Err(Reject::Invalid);
+        }
+        let s = self.sessions.entry(scope).or_default();
+        s.gate.observe(next)?;
+        let Some(id) = s.active.as_ref().and_then(|r| s.latest.get(r)).cloned() else {
+            return Ok(None);
+        };
+        if !next.permits(s.journal[&id].admission) && s.revoke(&id) {
+            return Ok(Some(id));
+        }
+        Ok(None)
+    }
+
+    /// Explicit eviction or group preparation failure from 03B.
+    pub fn revoke_reservation(
+        &mut self,
+        play: &Command,
+        admission: Admission,
+    ) -> Result<bool, Reject> {
+        let s = self.sessions.get_mut(&play.scope).ok_or(Reject::Stale)?;
+        if admission.token.is_none() || s.original(play)?.admission != admission {
+            return Err(Reject::Stale);
+        }
+        Ok(s.revoke(&play.command_id))
+    }
+
     pub fn submit(&mut self, cmd: &Command, now_ms: u64) -> Result<Decision, Reject> {
+        let wire = if matches!(cmd.action, Action::Query { .. }) {
+            Wire::V1
+        } else {
+            Wire::Current
+        };
+        self.submit_via(cmd, wire, None, now_ms)
+    }
+
+    /// The caller selects a supported wire with VoicePath. Reserved speech
+    /// must retain the queue's token, original revision and generation.
+    pub fn submit_via(
+        &mut self,
+        cmd: &Command,
+        wire: Wire,
+        admission: Option<Admission>,
+        now_ms: u64,
+    ) -> Result<Decision, Reject> {
         cmd.validate().map_err(|_| Reject::Invalid)?;
+        if admission
+            .is_some_and(|a| a.token.is_none() || !matches!(cmd.action, Action::Play { .. }))
+        {
+            return Err(Reject::Invalid);
+        }
         self.sessions
             .get_mut(&cmd.scope)
             .ok_or(Reject::WrongOwner)?
-            .admit(cmd, now_ms)
+            .admit(cmd, wire, admission, now_ms)
     }
 
     fn pending(&mut self, cmd: &Command, now_ms: u64) -> Result<&mut Progress, Reject> {
@@ -308,10 +489,23 @@ impl Playback {
             || s.active.as_ref() != Some(&cmd.tts_request_id)
             || s.cancelled.contains(&cmd.tts_request_id)
             || entry.receipt.is_some()
+            || (!entry.progress.first_frame && !s.gate.permits(entry.admission))
         {
             return Err(Reject::Stale);
         }
         if cmd.remaining_ms(now_ms) == 0 {
+            if !entry.progress.output_observed() {
+                s.journal
+                    .get_mut(&cmd.command_id)
+                    .ok_or(Reject::Stale)?
+                    .record(Outcome::FailedBeforeStart, Some(false));
+                s.active = None;
+            } else if !entry.progress.first_frame {
+                s.journal
+                    .get_mut(&cmd.command_id)
+                    .ok_or(Reject::Stale)?
+                    .interrupt();
+            }
             return Err(Reject::Expired);
         }
         Ok(&mut s
@@ -348,14 +542,44 @@ impl Playback {
         Ok(!std::mem::replace(&mut progress.first_frame, true))
     }
 
+    /// Run inside the queue's exclusive first-frame callback. Check the
+    /// exact command (one per attempt) and reservation before applying
+    /// the authoritative snapshot, so a stale attempt cannot cut a new one.
+    pub fn consume_reserved(
+        &mut self,
+        play: &Command,
+        admission: Admission,
+        snapshot: QueueState,
+        now_ms: u64,
+    ) -> Result<bool, Reject> {
+        let s = self.sessions.get(&play.scope).ok_or(Reject::Stale)?;
+        if admission.token.is_none()
+            || s.owner.as_ref() != Some(&play.origin)
+            || s.active.as_ref() != Some(&play.tts_request_id)
+            || s.latest.get(&play.tts_request_id) != Some(&play.command_id)
+            || s.original(play)?.admission != admission
+        {
+            return Err(Reject::Stale);
+        }
+        self.observe_queue(play.scope, snapshot)?;
+        self.first_frame(play, now_ms)
+    }
+
     pub fn lose_response(&mut self, cmd: &Command) -> Result<(), Reject> {
         let s = self.sessions.get_mut(&cmd.scope).ok_or(Reject::Stale)?;
         s.original(cmd)?;
-        if !matches!(cmd.action, Action::Query { .. }) {
-            s.journal
+        match cmd.action {
+            Action::Play { .. } => s
+                .journal
                 .get_mut(&cmd.command_id)
                 .ok_or(Reject::Stale)?
-                .interrupt();
+                .interrupt(),
+            Action::Cancel => {
+                if let Some(id) = s.latest.get(&cmd.tts_request_id) {
+                    s.journal.get_mut(id).ok_or(Reject::Stale)?.interrupt();
+                }
+            }
+            Action::Query { .. } => {}
         }
         Ok(())
     }
@@ -363,10 +587,7 @@ impl Playback {
     pub fn report(&mut self, play: &Command, receipt: Receipt) -> Result<(), Reject> {
         let s = self.sessions.get_mut(&play.scope).ok_or(Reject::Stale)?;
         if s.owner.as_ref() != Some(&play.origin)
-            || receipt.worker_id != play.origin.worker_id
-            || receipt.generation != play.origin.generation
-            || receipt.command_id != play.command_id
-            || receipt.tts_request_id != play.tts_request_id
+            || !receipt.matches(play)
             || !matches!(play.action, Action::Play { .. })
             || s.latest.get(&play.tts_request_id) != Some(&play.command_id)
         {
@@ -380,7 +601,9 @@ impl Playback {
             return Err(Reject::Stale);
         }
         receipt.validate().map_err(|_| Reject::Invalid)?;
-        if entry.progress.first_frame && receipt.first_frame_observed != Some(true) {
+        if (entry.progress.first_frame && receipt.first_frame_observed != Some(true))
+            || (entry.progress.output_observed() && receipt.first_frame_observed == Some(false))
+        {
             return Err(Reject::Conflict);
         }
         let entry = s.journal.get_mut(&play.command_id).ok_or(Reject::Stale)?;
@@ -388,43 +611,65 @@ impl Playback {
         if receipt.outcome != Outcome::Unknown {
             s.active = None;
         }
+        if receipt.outcome == Outcome::Cancelled {
+            s.cancelled.insert(play.tts_request_id.clone());
+        }
         entry.receipt = Some(receipt);
         Ok(())
     }
 
-    /// A late cancellation acknowledgement cannot overwrite natural
-    /// completion or interrupt an unrelated source.
+    pub fn cancel_acknowledged(&self, cancel: &Command) -> bool {
+        self.sessions
+            .get(&cancel.scope)
+            .and_then(|s| s.original(cancel).ok())
+            .is_some_and(|e| e.cancel_ack)
+    }
+
+    /// A generic legacy reply also succeeds when the task is already absent.
+    /// This acknowledges c2 only. Reconcile c1 with the original executor.
+    pub fn acknowledge_cancel(&mut self, cancel: &Command) -> Result<(), Reject> {
+        self.cancel_reply(cancel, false)
+    }
+
+    /// Requires positive evidence from the original executor of an actual
+    /// interruption or a barrier before delivery. Never infer it from an ACK.
     pub fn confirm_cancel(&mut self, cancel: &Command) -> Result<(), Reject> {
+        self.cancel_reply(cancel, true)
+    }
+
+    fn cancel_reply(&mut self, cancel: &Command, stopped: bool) -> Result<(), Reject> {
         let s = self.sessions.get_mut(&cancel.scope).ok_or(Reject::Stale)?;
         if s.owner.as_ref() != Some(&cancel.origin) || !matches!(cancel.action, Action::Cancel) {
             return Err(Reject::Stale);
         }
-        if s.original(cancel)?.terminal() {
-            return Ok(());
-        }
-        let mut frame = Some(false);
-        if let Some(id) = s.latest.get(&cancel.tts_request_id) {
-            let play = s.journal.get_mut(id).ok_or(Reject::Stale)?;
-            frame = match &play.receipt {
-                Some(r) => r.first_frame_observed,
-                None => Some(play.progress.first_frame),
-            };
-            if !play.terminal() {
-                play.record(Outcome::Cancelled, frame);
-                s.active = None;
-            }
-        }
+        s.original(cancel)?;
         s.journal
             .get_mut(&cancel.command_id)
             .ok_or(Reject::Stale)?
-            .record(Outcome::Cancelled, frame);
+            .cancel_ack = true;
+        if let Some(id) = s.latest.get(&cancel.tts_request_id) {
+            let play = s.journal.get_mut(id).ok_or(Reject::Stale)?;
+            if play.terminal() {
+                return Ok(());
+            }
+            if stopped {
+                let frame = match &play.receipt {
+                    Some(r) => r.first_frame_observed,
+                    None if !play.progress.first_frame && play.progress.output_observed() => None,
+                    None => Some(play.progress.first_frame),
+                };
+                play.record(Outcome::Cancelled, frame);
+                s.active = None;
+            } else {
+                play.interrupt();
+            }
+        }
         Ok(())
     }
 
     /// Keep the journal, ownership fences and source identity. Any active
     /// request now requires reconciliation even before a first frame.
     pub fn restart(&mut self) -> serde_json::Result<()> {
-        self.preferences.clear();
         for s in self.sessions.values_mut() {
             s.restore()?;
         }

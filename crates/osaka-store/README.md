@@ -13,19 +13,33 @@ git show 33ddc227c4e9f2f616f08a3ac047bc65d1c23569:tests/fixtures/rust-migration/
   cargo run --locked -q -p osaka-store --example compare_voice
 ```
 
-O exemplo executa as escritas em ordem de `(at_ms, seq)`, confronta cada leitura com a revisão correspondente e imprime uma linha JSON por caso. `section_effects` conta chamadas ao consumidor simulado. A fila e o primeiro quadro ficam com as frentes 03B e 03C.
+O exemplo executa as escritas em ordem de `(at_ms, seq)`, entrega ao cache os campos do evento de leitura e imprime uma linha JSON por caso. A projeção das escritas é só a referência da comparação. Omitir a marca no evento de revisão 9 faz o ensaio falhar. `section_effects` conta chamadas ao consumidor simulado. A fila e o primeiro quadro ficam com as frentes 03B e 03C.
 
 | Caso | Estado entregue à fila em 9 | Recibos por seção |
 | --- | --- | --- |
 | `skip-8` | TTS ligado, último desligamento em 8 | TTS em 9 |
 | `birthday-after-cut` | TTS desligado, último desligamento em 8 | TTS em 8 e aniversário em 9, inclusive após perder a confirmação de TTS |
 
-## Como usar a leitura
+## Gravação em memória
 
-1. `GuildDocument::from_records` recebe os documentos de um servidor. As chaves de `type=guild` prevalecem sobre as legadas antes de aplicar os padrões. O ID mantém a representação de entrada. `to_bson_long` verifica se o inteiro cabe em 64 bits com sinal. O ensaio não conecta ao MongoDB.
-2. `advance` projeta uma escrita de seção já autorizada. O chamador fornece a revisão esperada. Em conflito, deve reler. Apenas a transição de ligado para desligado move a marca.
-3. `Store::observe` recebe a imagem confirmada. A primeira leitura estabelece a referência. Revisões ausentes valem zero. Uma revisão posterior precisa trazer a marca da seção correspondente. Uma leitura incompleta pode ser corrigida sem perder a notificação.
-4. A fila recebe `guild_id`, `tts_enabled`, `dashboard_revision` e `tts_last_disabled_revision` do mesmo documento. Para o despacho, `bot_prefix()` fornece o prefixo efetivo. A última lista de seções alteradas sozinha pode ocultar um desligamento entre consultas.
-5. Consulte `pending` após restaurar a imagem. `try_apply` guarda a contagem, inclusive zero. Em caso de falha antes do efeito, a entrega segue pendente. Repita a mesma chave até `confirm`. Uma chave superada ainda sem aplicação deixa de ser válida. Uma chave aplicada conserva o resultado anterior.
+`DashboardDocuments::apply_batch` recebe um lote de campos já validados pelo painel. O chamador verifica a permissão vigente de gerenciar o servidor no momento da aplicação. Permissão para expulsar membros, por si só, não autoriza esse lote. Em conflito, releia os dois documentos e confirme a autorização novamente.
 
-O ensaio serializa uma imagem confiável do próprio `Store`. Os recibos duram pelo tempo do ensaio. Uma falha entre um efeito externo e a gravação do resultado ainda depende de um consumidor idempotente e de persistência verificada. Remover o comparador dispensa migração de estado.
+O fuso muda `guild.timezone` e exige atualização do calendário. Só a alteração de `birthday.announce_hour` também prepara o segundo documento, `birthday_config`. As três seções recebem uma única revisão. Se a segunda etapa falhar, os dois documentos mantêm os valores iniciais. Uma nova escrita de `false` quando o TTS já estava desligado preserva a marca anterior.
+
+## Leitura e sincronização com a fila
+
+1. Use `Store::observe_records` para entregar os registros brutos de um servidor. Isso permite bloquear a voz inclusive quando a conversão falha. O valor tipado prevalece sobre a preferência legada. Um campo legado pode preencher uma preferência sem revisão própria. Uma alteração versionada de TTS precisa trazer o estado e a marca juntos.
+2. A primeira leitura estabelece a referência sem efeitos retroativos. Legado sem carimbo de TTS começa em zero. Cada seção anunciada numa atualização precisa ter a revisão global correspondente. Uma marca omitida ao avançar TTS não equivale a zero explícito.
+3. Em erro, `Store::get` ainda mostra a última imagem válida para diagnóstico. `Store::voice` devolve `Error::Suspended` até a chegada de uma imagem coerente na revisão recusada ou superior. A suspensão sobrevive à restauração do ensaio. Uma resposta atrasada não libera a promoção.
+4. Na admissão e imediatamente antes do primeiro quadro, consulte `voice(guild_id)` na mesma ordem das escritas. Se a consulta falhar, suspenda a operação. Ao obter o documento, use todos os campos da mesma leitura na [fila da #36](https://github.com/KyverKyvernitis/tts-bot/pull/36).
+
+| Campo da fila | Origem em `GuildDocument` |
+| --- | --- |
+| `revision` | `dashboard_revision` |
+| `tts_revision` | `tts_revision()`, inclusive zero se apenas aniversário mudou |
+| `enabled` | `tts_enabled` |
+| `last_disabled` | `tts_last_disabled_revision` |
+
+Na entrega de TTS, devolva ao `try_apply` o tamanho de `discarded` do recibo da fila. Sem fila, o resultado pode ser zero. Uma falha anterior ao efeito mantém a chave pendente. Após perder a confirmação, consulte `pending` e repita a mesma chave para recuperar a contagem antes de `confirm`. Efeitos já aplicados conservam o resultado. Uma entrega superada ainda sem efeito perde a validade.
+
+O ensaio serializa uma imagem confiável do próprio `Store`. A autorização vem do chamador e a atomicidade vale para os dados em memória. Persistência, recuperação de quedas entre efeito e recibo e ordenação entre processos ainda dependem de validação conjunta. O comparador não abre conexões, não grava em MongoDB e pode ser removido sem migrar dados.

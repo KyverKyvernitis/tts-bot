@@ -3,6 +3,8 @@
 //! a persistent store nor a second implementation of the production queue.
 
 use osaka_music::{
+    admission::{Admission, QueueState},
+    compatibility::Wire,
     history::Track,
     playback::{Decision, Playback},
     protocol::{Action, Command, Origin, Outcome, Receipt, Scope},
@@ -71,6 +73,7 @@ fn speech(scope: Scope, origin: &Origin, item: &Value) -> Command {
 
 fn completed(cmd: &Command) -> Receipt {
     Receipt {
+        scope: cmd.scope,
         command_id: cmd.command_id.clone(),
         tts_request_id: cmd.tts_request_id.clone(),
         worker_id: cmd.origin.worker_id.clone(),
@@ -79,6 +82,16 @@ fn completed(cmd: &Command) -> Receipt {
         partial_playback: false,
         outcome: Outcome::Completed,
         ok: true,
+    }
+}
+
+fn admission(item: &Value, queue: QueueState) -> Admission {
+    Admission {
+        token: Some(number(item, "token")),
+        revision: number(item, "admission_revision"),
+        generation: item["queue_generation"]
+            .as_u64()
+            .unwrap_or(queue.generation),
     }
 }
 
@@ -107,31 +120,43 @@ fn replay(suite: &Suite, case: &Case) -> Value {
         ..scope
     };
     assert_ne!(scope, control_scope);
-    let control_owner = Origin {
-        worker_id: "control".into(),
-        generation: origin.generation,
-    };
+    // A worker restart affects every session on that worker. Use a separate
+    // phone only for that case so the control is genuinely out of scope.
+    let mut control_owner = origin.clone();
+    if case.events.iter().any(|e| e["event"] == "restart_executor") {
+        control_owner.worker_id = "control".into();
+    }
     let control = speech(control_scope, &control_owner, &suite.initial["playing"]);
     assert!(state.claim(control_scope, control_owner));
     assert_eq!(state.submit(&control, 0), Ok(Decision::Accepted));
     assert_eq!(state.first_frame(&control, 0), Ok(true));
 
+    let mut queue = QueueState {
+        revision: initial["dashboard_revision"].as_u64().unwrap(),
+        enabled: initial["tts_enabled"].as_bool().unwrap(),
+        last_disabled: initial
+            .get("tts_last_disabled_revision")
+            .and_then(Value::as_u64)
+            .unwrap_or(0),
+        generation: initial["queue_generation"].as_u64().unwrap(),
+    };
+    state.observe_queue(scope, queue).unwrap();
+    let baseline = queue.revision;
     let mut plays = HashMap::new();
     let mut pending = Vec::new();
-    if !initial["reserved"].is_null() {
-        pending.push(&initial["reserved"]);
+    for item in std::iter::once(&initial["reserved"])
+        .filter(|p| !p.is_null())
+        .chain(initial["pending"].as_array().unwrap())
+    {
+        pending.push((item, admission(item, queue)));
     }
-    pending.extend(initial["pending"].as_array().unwrap());
     let mut prepared = HashSet::new();
     let mut discarded = vec![];
     let mut finished = vec![];
     let mut cancel: Option<Command> = None;
-    let mut generation = initial["queue_generation"].as_u64().unwrap();
-    let mut revision = initial["dashboard_revision"].as_u64().unwrap();
-    let mut enabled = initial["tts_enabled"].as_bool().unwrap();
-    let mut cut = 0;
+    let mut writes = HashSet::new();
     let mut effects = HashMap::new();
-    let mut applied = HashSet::new();
+    let mut observed = HashSet::new();
     let initial_play = &initial["playing"];
     if !initial_play.is_null() {
         let play = speech(scope, &origin, initial_play);
@@ -148,51 +173,67 @@ fn replay(suite: &Suite, case: &Case) -> Value {
         now = number(e, "at_ms");
         let event = string(e, "event");
         match event {
-            "write" | "redeliver" => {
+            "write" => {
                 let section = string(e, "section");
                 let rev = number(e, "revision");
-                if applied.insert((section, rev)) {
-                    *effects.entry(section).or_insert(0u32) += 1;
-                    revision = revision.max(rev);
+                if rev > queue.revision && writes.insert((section, rev)) {
+                    queue.revision = rev;
                     if section == "tts" {
-                        enabled = e["enabled"].as_bool().unwrap();
-                        if !enabled {
-                            cut = cut.max(rev);
+                        let next = e["enabled"].as_bool().unwrap();
+                        if queue.enabled && !next {
+                            queue.last_disabled = rev;
+                        }
+                        queue.enabled = next;
+                    }
+                }
+            }
+            "redeliver" | "lost_receipt" => {
+                // Replaying an observed section receipt never repeats its effect.
+                assert!(observed.contains(&(string(e, "section"), number(e, "revision"))));
+            }
+            "observe" => {
+                let rev = number(e, "dashboard_revision");
+                if rev >= queue.revision {
+                    queue.revision = rev;
+                    queue.enabled = e["tts_enabled"].as_bool().unwrap();
+                    if let Some(mark) = e["tts_last_disabled_revision"].as_u64() {
+                        assert!(mark >= queue.last_disabled, "disabled revision regressed");
+                        queue.last_disabled = mark;
+                    }
+                    if let Some(sections) = e["dashboard_section_revisions"].as_object() {
+                        for (name, value) in sections {
+                            let version = value.as_u64().unwrap();
+                            assert!(version <= rev);
+                            if version > baseline && observed.insert((name.as_str(), version)) {
+                                *effects.entry(name).or_insert(0u32) += 1;
+                            }
                         }
                     }
                 }
             }
-            "lost_receipt" => {
-                assert!(applied.contains(&(string(e, "section"), number(e, "revision"))))
-            }
-            "observe" => {
-                let rev = number(e, "dashboard_revision");
-                if rev >= revision {
-                    revision = rev;
-                    enabled = e["tts_enabled"].as_bool().unwrap();
-                    cut = cut.max(e["tts_last_disabled_revision"].as_u64().unwrap_or(0));
-                }
-            }
             "admit" => {
-                assert!(enabled && number(e, "admission_revision") > cut);
-                pending.push(e);
+                let stamp = admission(e, queue);
+                assert!(queue.permits(stamp));
+                pending.push((e, stamp));
             }
             "prepared" => {
                 let token = number(e, "token");
-                if pending.iter().any(|p| number(p, "token") == token) {
+                if pending.iter().any(|(_, a)| a.token == Some(token)) {
                     prepared.insert(token);
                 }
             }
             "try_first_frame" => {
                 let id = string(e, "id");
-                if let Some(index) = pending
-                    .iter()
-                    .position(|p| string(p, "id") == id && prepared.contains(&number(p, "token")))
-                {
-                    assert!(enabled);
-                    let play = speech(scope, &origin, pending.remove(index));
-                    assert_eq!(state.submit(&play, now), Ok(Decision::Accepted));
-                    assert_eq!(state.first_frame(&play, now), Ok(true));
+                if let Some(index) = pending.iter().position(|(p, _)| {
+                    string(p, "id") == id && prepared.contains(&number(p, "token"))
+                }) {
+                    let (item, stamp) = pending.remove(index);
+                    let play = speech(scope, &origin, item);
+                    assert_eq!(
+                        state.submit_via(&play, Wire::Current, Some(stamp), now),
+                        Ok(Decision::Accepted)
+                    );
+                    assert_eq!(state.consume_reserved(&play, stamp, queue, now), Ok(true));
                     plays.insert(id, play);
                 }
             }
@@ -207,11 +248,10 @@ fn replay(suite: &Suite, case: &Case) -> Value {
                 state.report(play, completed(play)).unwrap();
                 finished.push(id);
             }
-            "bind_worker" => state.bind(scope, string(e, "worker_id").into()),
+            "bind_worker" => assert!(state.bind(scope, string(e, "worker_id").into())),
             "clear" | "cancel_tts" => {
                 if event == "clear" {
-                    generation += 1;
-                    discarded.extend(pending.drain(..).map(|p| string(p, "id")));
+                    queue.generation += 1;
                 }
                 let cmd = Command {
                     scope,
@@ -268,8 +308,9 @@ fn replay(suite: &Suite, case: &Case) -> Value {
             other => panic!("unhandled event {other}"),
         }
         // A panel cut never revokes a source already consumed by the mixer.
-        pending.retain(|p| {
-            if number(p, "admission_revision") <= cut {
+        state.observe_queue(scope, queue).unwrap();
+        pending.retain(|(p, stamp)| {
+            if stamp.revision < queue.last_disabled || stamp.generation != queue.generation {
                 discarded.push(string(p, "id"));
                 false
             } else {
@@ -292,10 +333,10 @@ fn replay(suite: &Suite, case: &Case) -> Value {
         .map(|(id, _)| *id);
     let music = state.music(scope).unwrap().current();
     json!({
-        "revision":revision,"cut":cut,"section_effects":effects,
-        "next":pending.first().map(|p|string(p,"id")),
+        "revision":queue.revision,"cut":queue.last_disabled,"section_effects":effects,"writes":writes.len(),
+        "next":pending.first().map(|(p,_)|string(p,"id")),
         "discarded_once":discarded,"finished_once":finished,
-        "queue_generation":generation,"playing":playing,
+        "queue_generation":queue.generation,"playing":playing,
         "music":if music.is_some() {"playing"} else {"idle"},
         "starts_A":state.starts(a),"starts_B":plays.get("B").map_or(0,|b|state.starts(b)),
         "cancel_target":cancel.map(|c|c.origin.worker_id),
@@ -326,5 +367,66 @@ fn main() {
         "cancel-before-play",
     ] {
         assert!(seen.contains(id), "missing {id}");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // Minimal case independent of the external v1 file. This exercises the
+    // JSON reader, including revision zero, rather than the mixer in isolation.
+    fn trace(revision: u64, events: Value) -> Value {
+        let suite: Suite = serde_json::from_value(json!({
+            "version":1,"guild_id":"21","control_guild_id":"22",
+            "initial":{
+                "dashboard_revision":revision,"tts_enabled":true,"queue_generation":0,
+                "session":{"bot_id":"5","worker_id":"w1","generation":7},
+                "music":{"state":"playing","queue_item_id":"one"},
+                "playing":{"id":"A","first_frame_observed":true,"duration_ms":500},
+                "reserved":{"id":"B","token":2,"admission_revision":revision},
+                "pending":[{"id":"C","token":3,"admission_revision":revision}]
+            },
+            "cases":[{"id":"reader","events":events,"expect":{}}]
+        }))
+        .unwrap();
+        replay(&suite, &suite.cases[0])
+    }
+
+    #[test]
+    fn zero_is_a_valid_admission_until_an_actual_cut() {
+        let result = trace(
+            0,
+            json!([
+                {"event":"prepared","token":2,"at_ms":1,"seq":1},
+                {"event":"try_first_frame","id":"B","at_ms":500,"seq":3},
+                {"event":"finished","id":"A","at_ms":500,"seq":2}
+            ]),
+        );
+        assert_eq!(result["discarded_once"], json!([]));
+        assert_eq!(result["starts_B"], 1);
+        assert_eq!(result["next"], "C");
+    }
+
+    #[test]
+    fn saving_disabled_twice_does_not_move_the_cut_or_duplicate_an_effect() {
+        for enabled in [false, true] {
+            let result = trace(
+                7,
+                json!([
+                    {"event":"write","section":"tts","revision":8,"enabled":false,"at_ms":1,"seq":1},
+                    {"event":"write","section":"tts","revision":9,"enabled":enabled,"at_ms":1,"seq":2},
+                    {"event":"observe","dashboard_revision":9,"tts_enabled":enabled,"tts_last_disabled_revision":8,
+                        "dashboard_section_revisions":{"tts":9},"at_ms":2,"seq":3},
+                    {"event":"redeliver","revision":9,"section":"tts","at_ms":3,"seq":4}
+                ]),
+            );
+            assert_eq!(result["cut"], 8);
+            assert_eq!(result["writes"], 2);
+            assert_eq!(result["section_effects"], json!({"tts":1}));
+            assert_eq!(result["discarded_once"], json!(["B", "C"]));
+            assert_eq!(result["playing"], "A");
+            assert_eq!(result["music"], "playing");
+        }
     }
 }

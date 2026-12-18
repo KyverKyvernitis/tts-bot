@@ -247,11 +247,11 @@ fn confirmed_empty_remote_history_overrides_a_nonempty_local_mirror() {
     assert!(history.skip());
     let token = history.playback_token();
     assert!(history.update_playback(token, 9_000, true));
-    history.observe_remote_size(None);
+    assert!(history.observe_remote_size(token, None));
     assert!(history.previous_available());
     assert_eq!(history.history_size(), 1);
 
-    history.observe_remote_size(Some(0));
+    assert!(history.observe_remote_size(token, Some(0)));
     assert!(!history.previous_available());
     assert!(!history.previous());
     assert_eq!(history.history_size(), 0);

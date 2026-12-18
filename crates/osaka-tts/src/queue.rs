@@ -27,6 +27,10 @@ impl Snapshot {
                 || (self.last_disabled != old.last_disabled && self.last_disabled <= old.revision)
                 || (self.enabled != old.enabled && self.tts_revision == old.tts_revision)
                 || (old.enabled && !self.enabled && self.last_disabled == old.last_disabled)
+                // Re-saving "off" cannot move the cut. A new cut needs at
+                // least one intervening revision to turn TTS back on.
+                || (!old.enabled && self.last_disabled != old.last_disabled
+                    && self.last_disabled == old.revision.saturating_add(1))
             {
                 return Err("inconsistent TTS transition".into());
             }
@@ -39,6 +43,24 @@ impl Snapshot {
 pub struct Stamp {
     pub admission_revision: u64,
     pub queue_generation: u64,
+}
+
+/// Position in one contiguous group admitted as a unit. Indexes start at 1.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Part {
+    pub group: String,
+    pub index: u32,
+    pub total: u32,
+}
+
+struct Item {
+    stamp: Stamp,
+    part: Part,
+    /// A later admission may reuse the group name, never the first token.
+    first_token: u64,
+    /// PendingQueue only exposes pop/put. Retain the key while pending so
+    /// cancelling a specific group can preserve unrelated entries in order.
+    pending_signature: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -69,8 +91,9 @@ pub struct GuildQueue {
     current: Option<u64>,
     cancelling: bool,
     generation: u64,
-    stamps: HashMap<u64, Stamp>,
+    items: HashMap<u64, Item>,
     observed_revision: u64,
+    invalid: bool,
     applied: Option<Snapshot>,
     receipts: HashMap<u64, CutReceipt>,
     discarded: Vec<u64>,
@@ -88,12 +111,22 @@ impl GuildQueue {
             current: None,
             cancelling: false,
             generation: 0,
-            stamps: HashMap::new(),
+            items: HashMap::new(),
             observed_revision: 0,
+            invalid: false,
             applied: None,
             receipts: HashMap::new(),
             discarded: Vec::new(),
         })
+    }
+
+    /// The document reader can detect a missing field before a Snapshot exists.
+    /// Fence even a contradictory read at the last accepted revision.
+    pub fn invalidate(&mut self, revision: u64) {
+        if revision >= self.observed_revision {
+            self.observed_revision = revision;
+            self.invalid = true;
+        }
     }
 
     /// Apply at most once per TTS section revision, independently of other edits.
@@ -104,9 +137,9 @@ impl GuildQueue {
                 .cloned()
                 .ok_or_else(|| "unconfirmed stale snapshot".into());
         }
-        // Even an inconsistent newer read fences off starts on the old revision.
-        self.observed_revision = state.revision;
+        self.invalidate(state.revision);
         state.validate(self.applied)?;
+        self.invalid = false;
         if let Some(receipt) = self.receipts.get(&state.tts_revision) {
             self.applied = Some(state);
             return Ok(receipt.clone());
@@ -125,7 +158,11 @@ impl GuildQueue {
     }
 
     fn reconcile(&mut self, state: Snapshot) -> Result<bool, String> {
-        if state.revision < self.observed_revision {
+        // Only an explicit observation can correct an invalid read at the
+        // same revision. Reusing a cached Snapshot is insufficient.
+        if state.revision < self.observed_revision
+            || (self.invalid && state.revision == self.observed_revision)
+        {
             return Err("fresh TTS snapshot required".into());
         }
         if self.applied != Some(state) {
@@ -137,21 +174,22 @@ impl GuildQueue {
     /// A reservation is already outside PendingQueue. Release it first, then
     /// drain the invalid prefix. Stamps are monotonic because admission is fenced.
     fn discard_invalid(&mut self, cut: u64) {
-        let invalid = |token| {
-            let stamp = self.stamps[&token];
+        let invalid = |stamp: Stamp| {
             stamp.admission_revision < cut || stamp.queue_generation != self.generation
         };
-        if let Some(token) = self.reserved().filter(|&t| invalid(t)) {
+        if let Some(token) = self.reserved().filter(|t| invalid(self.items[t].stamp)) {
             self.reservation = None;
             self.discarded.push(token);
         }
         if let Some(queue) = &mut self.pending {
             for token in queue.tokens() {
-                if !invalid(token) {
+                let item = self.items.get_mut(&token).expect("admitted token");
+                if !invalid(item.stamp) {
                     break;
                 }
                 let removed = queue.pop();
                 debug_assert_eq!(removed, Some(token));
+                item.pending_signature = None;
                 self.discarded.push(token);
             }
         }
@@ -159,13 +197,39 @@ impl GuildQueue {
 
     /// Delegate grouping, capacity and signature deduplication to tts-policy.
     /// A token, unlike a signature, cannot be recycled within this trace.
-    pub fn admit(&mut self, state: Snapshot, entries: Vec<Entry>) -> Result<Admission, String> {
+    pub fn admit(&mut self, state: Snapshot, mut entries: Vec<Entry>) -> Result<Admission, String> {
         if !self.reconcile(state)? || entries.is_empty() {
             return Ok(Admission::default());
         }
-        let tokens: Vec<_> = entries.iter().map(|e| e.token).collect();
-        if tokens.iter().any(|t| self.stamps.contains_key(t)) {
+        if entries.iter().any(|e| self.items.contains_key(&e.token)) {
             return Err("token already admitted".into());
+        }
+        let stamp = Stamp {
+            admission_revision: state.revision,
+            queue_generation: self.generation,
+        };
+        let mut items = Vec::with_capacity(entries.len());
+        for group in entries.chunk_by_mut(|a, b| a.group == b.group) {
+            let first_token = group[0].token;
+            let total = u32::try_from(group.len()).map_err(|_| "too many speech parts")?;
+            for (i, entry) in group.iter_mut().enumerate() {
+                // Give the native eviction policy the same occurrence identity
+                // that the adapter uses for a reservation outside the queue.
+                let group = std::mem::replace(&mut entry.group, first_token.to_string());
+                items.push((
+                    entry.token,
+                    Item {
+                        stamp,
+                        part: Part {
+                            group,
+                            index: i as u32 + 1,
+                            total,
+                        },
+                        first_token,
+                        pending_signature: Some(entry.signature.clone()),
+                    },
+                ));
+            }
         }
         let report = if let Some(queue) = &mut self.pending {
             queue.admit(entries)?
@@ -178,7 +242,7 @@ impl GuildQueue {
             }
             report
         };
-        let admission = Admission {
+        let mut admission = Admission {
             accepted: report["accepted"] == true,
             deduplicated: report["deduplicated"] == true,
             dropped_count: report["dropped_count"]
@@ -193,11 +257,25 @@ impl GuildQueue {
                 .collect(),
         };
         if admission.accepted {
-            let stamp = Stamp {
-                admission_revision: state.revision,
-                queue_generation: self.generation,
-            };
-            self.stamps.extend(tokens.into_iter().map(|t| (t, stamp)));
+            self.items.extend(items);
+            // A reservation no longer counts toward capacity, but cannot play
+            // as an orphan if the native policy evicted the rest of its group.
+            if let Some(reserved) = self.reserved().filter(|&t| {
+                admission
+                    .evicted
+                    .first()
+                    .is_some_and(|&first| self.same_group(t, first))
+            }) {
+                self.reservation = None;
+                admission.evicted.insert(0, reserved);
+                admission.dropped_count += 1;
+            }
+            for token in &admission.evicted {
+                self.items
+                    .get_mut(token)
+                    .expect("admitted token")
+                    .pending_signature = None;
+            }
             self.discarded.extend_from_slice(&admission.evicted);
         }
         Ok(admission)
@@ -208,6 +286,10 @@ impl GuildQueue {
             return None;
         }
         let token = self.pending.as_mut()?.pop()?;
+        self.items
+            .get_mut(&token)
+            .expect("admitted token")
+            .pending_signature = None;
         self.reservation = Some(Reservation {
             token,
             ready: false,
@@ -226,11 +308,49 @@ impl GuildQueue {
     }
 
     pub fn abort_reservation(&mut self, token: u64) -> bool {
-        if !self.release_reservation(token) {
+        if self.reserved() != Some(token) {
             return false;
         }
-        self.discarded.push(token);
+        self.discard_group(token);
         true
+    }
+
+    /// Drop only unstarted parts of this occurrence. The executor retains
+    /// authority over any part already playing, including during cancellation.
+    pub fn discard_group(&mut self, token: u64) {
+        let Some(first) = self.items.get(&token).map(|item| item.first_token) else {
+            return;
+        };
+        if let Some(t) = self.reserved().filter(|&t| self.same_group(t, first)) {
+            self.reservation = None;
+            self.discarded.push(t);
+        }
+        let Some(queue) = &mut self.pending else {
+            return;
+        };
+        let tokens = queue.tokens();
+        if !tokens.iter().any(|t| self.items[t].first_token == first) {
+            return;
+        }
+        // Rotate once through the original entries. Native pop/put updates
+        // signature counts, even if two unrelated parts share a signature.
+        for t in tokens {
+            let removed = queue.pop();
+            debug_assert_eq!(removed, Some(t));
+            let item = self.items.get_mut(&t).expect("admitted token");
+            if item.first_token == first {
+                item.pending_signature = None;
+                self.discarded.push(t);
+            } else {
+                queue
+                    .put(Entry {
+                        token: t,
+                        group: item.first_token.to_string(),
+                        signature: item.pending_signature.clone().expect("pending signature"),
+                    })
+                    .expect("restoring a popped entry cannot exceed capacity");
+            }
+        }
     }
 
     pub(crate) fn release_reservation(&mut self, token: u64) -> bool {
@@ -255,15 +375,27 @@ impl GuildQueue {
         if !self.can_start(state, token)? {
             return Ok(false);
         }
-        self.reservation = None;
-        self.current = Some(token);
+        self.commit_start(token);
         Ok(true)
     }
 
+    /// Only after can_start, under the same exclusive access.
+    pub(super) fn commit_start(&mut self, token: u64) {
+        debug_assert_eq!(self.reserved(), Some(token));
+        self.reservation = None;
+        self.current = Some(token);
+    }
+
     pub fn finish(&mut self, token: u64) -> bool {
-        if self.cancelling || self.current != Some(token) {
+        !self.cancelling && self.settle_current(token)
+    }
+
+    /// For the comparator after verifying a terminal receipt from the origin.
+    pub(crate) fn settle_current(&mut self, token: u64) -> bool {
+        if self.current != Some(token) {
             return false;
         }
+        self.cancelling = false;
         self.current = None;
         true
     }
@@ -286,16 +418,11 @@ impl GuildQueue {
     }
 
     pub fn confirm_cancel(&mut self, token: u64) -> bool {
-        if !self.cancelling || self.current != Some(token) {
-            return false;
-        }
-        self.cancelling = false;
-        self.current = None;
-        true
+        self.cancelling && self.settle_current(token)
     }
 
     pub fn suspended(&self) -> bool {
-        self.cancelling || self.applied.map(|s| s.revision) != Some(self.observed_revision)
+        self.cancelling || self.invalid || self.applied.is_none()
     }
 
     pub fn snapshot(&self) -> Option<Snapshot> {
@@ -307,7 +434,18 @@ impl GuildQueue {
     }
 
     pub fn stamp(&self, token: u64) -> Option<Stamp> {
-        self.stamps.get(&token).copied()
+        self.items.get(&token).map(|item| item.stamp)
+    }
+
+    pub fn part(&self, token: u64) -> Option<&Part> {
+        self.items.get(&token).map(|item| &item.part)
+    }
+
+    pub fn same_group(&self, a: u64, b: u64) -> bool {
+        self.items
+            .get(&a)
+            .zip(self.items.get(&b))
+            .is_some_and(|(a, b)| a.first_token == b.first_token)
     }
 
     pub fn generation(&self) -> u64 {
@@ -359,6 +497,162 @@ mod tests {
             group: group.into(),
             signature: token.to_string(),
         }
+    }
+
+    #[test]
+    fn gtts_parts_reconstruct_the_request_once_in_order() {
+        let text = (0..=240)
+            .map(|n| format!("t{n:03}"))
+            .collect::<Vec<_>>()
+            .join(" ");
+        let pieces = tts_policy::split_text(&text, false, 420, 3);
+        assert_eq!(text.len(), 1204);
+        assert_eq!(
+            pieces.iter().map(String::len).collect::<Vec<_>>(),
+            [419, 419, 364]
+        );
+        let mut q = GuildQueue::new(3).unwrap();
+        let entries = (1..=3).map(|t| item(t, "f1")).collect();
+        assert!(q.admit(ON, entries).unwrap().accepted);
+        let mut consumed = Vec::new();
+        while let Some(token) = q.reserve() {
+            let part = q.part(token).unwrap();
+            assert_eq!(part.group, "f1");
+            assert_eq!(part.total, 3);
+            assert_eq!(u64::from(part.index), token);
+            consumed.push(pieces[part.index as usize - 1].as_str());
+            assert!(q.prepared(token));
+            assert!(q.try_start(ON, token).unwrap());
+            assert!(q.finish(token));
+            assert!(!q.try_start(ON, token).unwrap());
+        }
+        assert_eq!(consumed.join(" "), text);
+    }
+
+    #[test]
+    fn eviction_of_the_tail_prevents_an_orphan_first_frame() {
+        let mut q = GuildQueue::new(3).unwrap();
+        q.admit(ON, (1..=3).map(|t| item(t, "a")).collect())
+            .unwrap();
+        assert_eq!(q.reserve(), Some(1));
+        assert!(q.prepared(1));
+        let added = q.admit(ON, vec![item(4, "d"), item(5, "d")]).unwrap();
+        assert_eq!(added.evicted, [1, 2, 3]);
+        assert_eq!(added.dropped_count, 3);
+        assert!(!q.try_start(ON, 1).unwrap());
+        assert!(!q.abort_reservation(1));
+        assert_eq!(q.discarded(), &[1, 2, 3]);
+        assert_eq!(q.pending(), [4, 5]);
+    }
+
+    #[test]
+    fn failure_or_cancellation_in_the_middle_cannot_release_a_new_occurrence() {
+        for preparation_failed in [true, false] {
+            let mut q = GuildQueue::new(4).unwrap();
+            q.admit(ON, (1..=3).map(|t| item(t, "f1")).collect())
+                .unwrap();
+            assert_eq!(q.reserve(), Some(1));
+            assert!(q.prepared(1));
+            assert!(q.try_start(ON, 1).unwrap());
+            assert_eq!(q.reserve(), Some(2));
+            q.admit(ON, vec![item(4, "f2"), item(5, "f1")]).unwrap();
+            assert!(q.same_group(1, 3));
+            assert!(!q.same_group(1, 5));
+            if preparation_failed {
+                assert!(q.abort_reservation(2));
+            } else {
+                q.discard_group(1);
+            }
+            assert_eq!(q.current(), Some(1));
+            assert!(q.finish(1));
+            assert_eq!(q.reserve(), Some(4));
+            q.discard_group(1);
+            assert!(!q.abort_reservation(2));
+            assert!(!q.prepared(2));
+            assert_eq!(q.discarded(), &[2, 3]);
+            assert_eq!(q.reserved(), Some(4));
+            assert_eq!(q.pending(), [5]);
+        }
+    }
+
+    #[test]
+    fn dropping_an_interior_group_preserves_order_and_signature_counts() {
+        let mut q = GuildQueue::new(4).unwrap();
+        let duplicate = |token| Entry {
+            signature: "1".into(),
+            ..item(token, "b")
+        };
+        q.admit(
+            ON,
+            vec![item(1, "a"), duplicate(2), item(3, "b"), item(4, "c")],
+        )
+        .unwrap();
+        q.discard_group(3);
+        assert_eq!(q.pending(), [1, 4]);
+        assert_eq!(q.discarded(), &[2, 3]);
+        assert!(q.admit(ON, vec![duplicate(5)]).unwrap().deduplicated);
+        assert_eq!(q.reserve(), Some(1));
+        assert!(q.admit(ON, vec![duplicate(5)]).unwrap().accepted);
+        assert_eq!(q.pending(), [4, 5]);
+    }
+
+    #[test]
+    fn contradictory_read_needs_an_explicit_correction_even_at_revision_zero() {
+        for revision in [0, 7] {
+            let state = Snapshot {
+                revision,
+                tts_revision: 0,
+                ..ON
+            };
+            let mut q = GuildQueue::new(2).unwrap();
+            q.admit(state, vec![item(1, "a")]).unwrap();
+            assert!(q
+                .observe(Snapshot {
+                    enabled: false,
+                    ..state
+                })
+                .is_err());
+            assert!(q.suspended());
+            assert_eq!(q.reserve(), None);
+            assert!(q.admit(state, vec![item(2, "b")]).is_err());
+            assert_eq!(q.observe(state).unwrap().tts_revision, 0);
+            assert_eq!(q.reserve(), Some(1));
+            assert!(q.prepared(1));
+            q.invalidate(revision);
+            assert!(q.try_start(state, 1).is_err());
+            q.observe(state).unwrap();
+            assert!(q.try_start(state, 1).unwrap());
+        }
+    }
+
+    #[test]
+    fn repeated_disable_preserves_the_original_cut() {
+        let mut q = GuildQueue::new(2).unwrap();
+        q.admit(ON, vec![item(1, "a"), item(2, "b")]).unwrap();
+        let off = Snapshot {
+            revision: 8,
+            tts_revision: 8,
+            enabled: false,
+            last_disabled: 8,
+        };
+        let receipt = q.observe(off).unwrap();
+        let again = Snapshot {
+            revision: 9,
+            tts_revision: 9,
+            ..off
+        };
+        assert!(q
+            .observe(Snapshot {
+                last_disabled: 9,
+                ..again
+            })
+            .is_err());
+        assert!(q.suspended());
+        assert!(q.receipt(9).is_none());
+        assert!(q.observe(again).unwrap().discarded.is_empty());
+        assert_eq!(q.observe(off).unwrap(), receipt);
+        assert_eq!(receipt.discarded, [1, 2]);
+        assert_eq!(q.discarded(), &[1, 2]);
     }
 
     #[test]

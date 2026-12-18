@@ -3,10 +3,13 @@
 
 #![forbid(unsafe_code)]
 
+mod batch;
 mod guild_id;
 #[cfg(test)]
 mod tests;
+mod wire;
 
+pub use batch::*;
 pub use guild_id::GuildId;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
@@ -23,6 +26,8 @@ pub enum Error {
     UnknownReceipt,
     NotApplied,
     Unavailable,
+    Unauthorized,
+    Suspended,
 }
 
 impl fmt::Display for Error {
@@ -36,6 +41,8 @@ impl fmt::Display for Error {
             Self::InvalidUpdate => "alteração incompatível com a seção",
             Self::UnknownReceipt => "recibo desconhecido ou substituído",
             Self::NotApplied => "efeito ainda não aplicado",
+            Self::Unauthorized => "operação sem autorização vigente",
+            Self::Suspended => "aguardando uma leitura coerente do servidor",
             Self::Unavailable => "consumidor indisponível",
         })
     }
@@ -43,26 +50,20 @@ impl fmt::Display for Error {
 
 impl std::error::Error for Error {}
 
-fn enabled_by_default() -> bool {
-    true
-}
-
-/// Imagem coerente do servidor. Os campos sem revisão do legado começam em zero.
+/// Estado efetivo do servidor. A origem dos valores distingue uma leitura
+/// legada de uma imagem v1 que omitiu um campo necessário.
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(try_from = "wire::Record", into = "wire::Record")]
 pub struct GuildDocument {
     pub guild_id: GuildId,
-    #[serde(default)]
     pub dashboard_revision: u64,
-    #[serde(default)]
     pub dashboard_section_revisions: BTreeMap<String, u64>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub dashboard_changed_sections: Vec<String>,
-    #[serde(default = "enabled_by_default")]
     pub tts_enabled: bool,
-    #[serde(default)]
     pub tts_last_disabled_revision: u64,
-    #[serde(flatten)]
     pub extra: BTreeMap<String, Value>,
+    enabled_present: bool,
+    cut_present: bool,
 }
 
 impl GuildDocument {
@@ -87,11 +88,32 @@ impl GuildDocument {
             }
             match fields.get("type") {
                 None => legacy.extend(fields),
-                Some(kind) if kind == "guild" => typed.extend(fields),
+                Some(kind) if kind == "guild" && typed.is_empty() => typed = fields,
+                Some(kind) if kind == "guild" => return Err(Error::InvalidDocument),
                 _ => return Err(Error::NotGuild),
             }
         }
         guild.ok_or(Error::InvalidGuildId)?;
+        // Os carimbos pertencem à mesma imagem do painel. Uma sobra em outro
+        // registro não pode completar uma escrita parcial do documento tipado.
+        if typed.contains_key("dashboard_revision") {
+            if typed
+                .get("dashboard_section_revisions")
+                .and_then(|s| s["tts"].as_u64())
+                .is_some_and(|revision| revision > 0)
+            {
+                // Com carimbo próprio, o valor também deve vir da escrita
+                // tipada. O legado só fornece preferências ainda sem carimbo.
+                legacy.remove("tts_enabled");
+            }
+            for key in [
+                "dashboard_changed_sections",
+                "dashboard_section_revisions",
+                "tts_last_disabled_revision",
+            ] {
+                legacy.remove(key);
+            }
+        }
         legacy.extend(typed);
         legacy.insert("type".into(), Value::from("guild"));
         let doc: Self =
@@ -117,20 +139,51 @@ impl GuildDocument {
             .unwrap_or(0)
     }
 
+    /// A ausência de revisão TTS no legado corresponde a zero, inclusive
+    /// quando a revisão global avança apenas por outra seção.
+    pub fn tts_revision(&self) -> u64 {
+        self.section_revision("tts")
+    }
+
+    fn mark_tts_complete(&mut self) {
+        self.enabled_present = true;
+        self.cut_present = true;
+    }
+
+    fn validate_sections(&self) -> Result<(), Error> {
+        let stamps = &self.dashboard_section_revisions;
+        // O painel legado gravava a última lista de mudanças sem um mapa.
+        // Isso serve de primeira referência, nunca para avançar o cache.
+        if stamps.is_empty() {
+            return Ok(());
+        }
+        if !stamps.values().any(|&rev| rev == self.dashboard_revision)
+            || stamps
+                .iter()
+                .any(|(section, &rev)| section.trim().is_empty() || rev > self.dashboard_revision)
+            || self
+                .dashboard_changed_sections
+                .iter()
+                .any(|section| stamps.get(section) != Some(&self.dashboard_revision))
+        {
+            return Err(Error::InvalidRevision);
+        }
+        Ok(())
+    }
+
     fn validate(&self) -> Result<(), Error> {
         if self.extra.get("type").is_some_and(|kind| kind != "guild")
             || self.extra.get("user_id").is_some_and(|id| !id.is_null())
         {
             return Err(Error::NotGuild);
         }
-        let tts = self.section_revision("tts");
+        self.validate_sections()?;
+        let tts = self.tts_revision();
         let cut = self.tts_last_disabled_revision;
-        if self
-            .dashboard_section_revisions
-            .iter()
-            .any(|(section, &revision)| {
-                section.trim().is_empty() || revision > self.dashboard_revision
-            })
+        if (tts > 0 && !self.enabled_present)
+            || (tts > 0
+                && !self.cut_present
+                && self.dashboard_changed_sections.iter().any(|s| s == "tts"))
             || cut > tts
             || (cut != 0 && cut == tts && self.tts_enabled)
         {
@@ -142,26 +195,45 @@ impl GuildDocument {
     // Uma nova leitura não pode apagar uma marca nem reescrever o passado.
     fn validate_after(&self, old: &Self) -> Result<(), Error> {
         self.validate()?;
-        // Um escritor legado pode ter avançado só a revisão global. Não
-        // consumir essa revisão até que a seção correspondente esteja visível.
-        if !self
-            .dashboard_section_revisions
-            .values()
-            .any(|&revision| revision == self.dashboard_revision)
+        if self.dashboard_revision == old.dashboard_revision {
+            if self.dashboard_section_revisions != old.dashboard_section_revisions
+                || self.tts_enabled != old.tts_enabled
+                || self.tts_last_disabled_revision != old.tts_last_disabled_revision
+                || (old.cut_present && !self.cut_present)
+                || (old.enabled_present && !self.enabled_present)
+            {
+                return Err(Error::InvalidRevision);
+            }
+            return Ok(());
+        }
+        // Uma seção antiga não pode desaparecer nem surgir retroativamente.
+        if self.dashboard_section_revisions.is_empty()
+            || old
+                .dashboard_section_revisions
+                .iter()
+                .any(|(section, &previous)| self.section_revision(section) < previous)
+            || self
+                .dashboard_section_revisions
+                .iter()
+                .any(|(section, &next)| {
+                    next != old.section_revision(section) && next <= old.dashboard_revision
+                })
         {
             return Err(Error::InvalidRevision);
         }
-        for (section, &previous) in &old.dashboard_section_revisions {
-            let next = self.section_revision(section);
-            if next != previous && next <= old.dashboard_revision {
-                return Err(Error::InvalidRevision);
-            }
+        if self.tts_revision() > old.dashboard_revision
+            && (!self.cut_present || !self.enabled_present)
+        {
+            return Err(Error::InvalidRevision);
         }
         let cut_changed = self.tts_last_disabled_revision != old.tts_last_disabled_revision;
         if (cut_changed && self.tts_last_disabled_revision <= old.dashboard_revision)
+            || (cut_changed
+                && !old.tts_enabled
+                && self.tts_last_disabled_revision == old.dashboard_revision + 1)
             || (old.tts_enabled && !self.tts_enabled && !cut_changed)
             || (old.tts_enabled != self.tts_enabled
-                && self.section_revision("tts") <= old.dashboard_revision)
+                && self.tts_revision() <= old.dashboard_revision)
         {
             return Err(Error::InvalidRevision);
         }
@@ -176,28 +248,7 @@ impl GuildDocument {
         section: &str,
         tts_enabled: Option<bool>,
     ) -> Result<Self, Error> {
-        if self.dashboard_revision != expected_revision {
-            return Err(Error::Conflict);
-        }
-        if section.trim().is_empty() || (section != "tts" && tts_enabled.is_some()) {
-            return Err(Error::InvalidUpdate);
-        }
-        self.validate()?;
-        let revision = expected_revision
-            .checked_add(1)
-            .ok_or(Error::InvalidRevision)?;
-        let mut next = self.clone();
-        next.dashboard_revision = revision;
-        next.dashboard_section_revisions
-            .insert(section.into(), revision);
-        next.dashboard_changed_sections = vec![section.into()];
-        if let Some(enabled) = tts_enabled {
-            if self.tts_enabled && !enabled {
-                next.tts_last_disabled_revision = revision;
-            }
-            next.tts_enabled = enabled;
-        }
-        Ok(next)
+        self.advance_sections(expected_revision, &[section], tts_enabled)
     }
 }
 
@@ -227,21 +278,90 @@ struct GuildState {
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
 pub struct Store {
     guilds: BTreeMap<u64, GuildState>,
+    // Uma leitura inválida não consome a revisão. Guarda-se apenas o limite
+    // que a próxima imagem coerente deve atingir antes de liberar a voz.
+    #[serde(default)]
+    suspended: BTreeMap<u64, u64>,
 }
 
 impl Store {
+    /// Última imagem válida para inspeção. Para admitir ou promover uma fala,
+    /// o consumidor deve consultar `voice` na mesma ordem das escritas.
     pub fn get(&self, guild_id: GuildId) -> Option<&GuildDocument> {
         self.guilds
             .get(&guild_id.get())
             .map(|guild| &guild.document)
     }
 
+    pub fn voice(&self, guild_id: GuildId) -> Result<&GuildDocument, Error> {
+        if self.suspended.contains_key(&guild_id.get()) {
+            return Err(Error::Suspended);
+        }
+        self.get(guild_id).ok_or(Error::Unavailable)
+    }
+
+    fn suspend(&mut self, id: GuildId, revision: u64) {
+        let floor = self.suspended.entry(id.get()).or_default();
+        *floor = (*floor).max(revision);
+    }
+
+    /// Fronteira para leituras externas. Inclui falhas ocorridas antes de
+    /// obter um GuildDocument, sem liberar a imagem antiga por engano.
+    pub fn observe_records(
+        &mut self,
+        guild_id: GuildId,
+        records: impl IntoIterator<Item = Value>,
+    ) -> Result<Vec<ReceiptKey>, Error> {
+        // Verificar o lote inteiro antes do primeiro erro de conversão. Um
+        // perfil inválido pode preceder a imagem mais recente no cursor.
+        let records: Vec<_> = records.into_iter().collect();
+        let revision = records
+            .iter()
+            .filter(|record| {
+                record["user_id"].is_null()
+                    && (record["type"].is_null() || record["type"] == "guild")
+                    && serde_json::from_value::<GuildId>(record["guild_id"].clone()).ok()
+                        == Some(guild_id)
+            })
+            .filter_map(|record| record["dashboard_revision"].as_u64())
+            .max();
+        match GuildDocument::from_records(records) {
+            Ok(doc) if doc.guild_id == guild_id => self.observe(doc),
+            Ok(_) => {
+                self.suspend(guild_id, 0);
+                Err(Error::NotGuild)
+            }
+            Err(error) => {
+                let known = self.get(guild_id).map_or(0, |doc| doc.dashboard_revision);
+                if revision.is_none_or(|rev| rev >= known) {
+                    self.suspend(guild_id, revision.unwrap_or(known));
+                }
+                Err(error)
+            }
+        }
+    }
+
     /// Devolve apenas novas notificações. As pendentes sobrevivem à releitura.
     pub fn observe(&mut self, document: GuildDocument) -> Result<Vec<ReceiptKey>, Error> {
         let guild_id = document.guild_id;
+        let revision = document.dashboard_revision;
+        let validation = match self.get(guild_id) {
+            Some(old) if revision < old.dashboard_revision => return Ok(Vec::new()),
+            Some(old) => document.validate_after(old),
+            None => document.validate(),
+        };
+        if let Err(error) = validation {
+            self.suspend(guild_id, revision);
+            return Err(error);
+        }
+        if let Some(&floor) = self.suspended.get(&guild_id.get()) {
+            if revision < floor {
+                return Ok(Vec::new());
+            }
+            self.suspended.remove(&guild_id.get());
+        }
         let Some(guild) = self.guilds.get_mut(&guild_id.get()) else {
             // A primeira leitura estabelece a base, sem recriar efeitos antigos.
-            document.validate()?;
             self.guilds.insert(
                 guild_id.get(),
                 GuildState {
@@ -253,10 +373,9 @@ impl Store {
         };
 
         let old = &guild.document;
-        if document.dashboard_revision <= old.dashboard_revision {
+        if revision == old.dashboard_revision {
             return Ok(Vec::new());
         }
-        document.validate_after(old)?;
 
         let mut changes = Vec::new();
         for (section, &revision) in &document.dashboard_section_revisions {
@@ -330,8 +449,10 @@ impl Store {
         key: &ReceiptKey,
         consumer: impl FnOnce(&GuildDocument) -> Result<usize, Error>,
     ) -> Result<usize, Error> {
+        let suspended = self.suspended.contains_key(&key.guild_id.get());
         let (document, receipt) = self.receipt_mut(key)?;
         match *receipt {
+            Receipt::Pending if suspended => Err(Error::Suspended),
             Receipt::Pending => {
                 let result = consumer(document)?;
                 *receipt = Receipt::Applied(result);

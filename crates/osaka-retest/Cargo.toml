@@ -1,0 +1,13 @@
+[package]
+name = "osaka-retest"
+version = "0.1.0"
+edition = "2021"
+publish = false
+description = "Testes de integração offline da rodada 2 do Osaka"
+
+[dev-dependencies]
+osaka-music = { path = "../osaka-music" }
+osaka-store = { path = "../osaka-store" }
+osaka-tts = { path = "../osaka-tts" }
+serde_json = "1"
+tts-policy = { path = "../tts-policy" }

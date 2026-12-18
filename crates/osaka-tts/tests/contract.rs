@@ -271,7 +271,7 @@ fn explicit_partial_receipt_rules_out_another_route() {
 }
 
 #[test]
-fn late_playback_receipt_resolves_uncertainty_without_touching_a_new_reservation() {
+fn late_playback_receipt_cannot_revive_a_revoked_reservation() {
     for outcome in [Outcome::Partial, Outcome::Completed] {
         for cut in [false, true] {
             let mut model = Comparator::new(GUILD, origin(), 3).unwrap();
@@ -289,10 +289,19 @@ fn late_playback_receipt_resolves_uncertainty_without_touching_a_new_reservation
             if cut {
                 assert!(model.admit(REENABLED, vec![item(D)]).unwrap().accepted);
                 assert_eq!(model.reserve(), Some(D));
+                assert_eq!(model.revocation().unwrap().play, play);
+                assert!(!model.resolve(&origin(), "cb", "fb", outcome));
+                assert_eq!(model.outcome("cb"), Some(Outcome::Unknown));
+                assert!(!model.retry_allowed("cb"));
+                assert!(model.resolve(&origin(), "cb", "fb", Outcome::Cancelled));
+            } else {
+                assert!(model.resolve(&origin(), "cb", "fb", outcome));
             }
-            assert!(model.resolve(&origin(), "cb", "fb", outcome));
             assert!(!model.resolve(&origin(), "cb", "fb", outcome));
-            assert_eq!(model.outcome("cb"), Some(outcome));
+            assert_eq!(
+                model.outcome("cb"),
+                Some(if cut { Outcome::Cancelled } else { outcome })
+            );
             assert!(!model.retry_allowed("cb"));
             let latest = if cut { REENABLED } else { ON };
             assert!(!model.try_start(latest, play).unwrap());

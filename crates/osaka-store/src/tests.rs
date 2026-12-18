@@ -184,3 +184,102 @@ fn unapplied_key_is_superseded_but_lost_receipt_is_recoverable() {
     store.confirm(&current).unwrap();
     assert_eq!(store.pending(current.guild_id), [newest]);
 }
+
+#[test]
+fn legacy_change_list_is_a_baseline_and_cannot_stamp_tts_retroactively() {
+    let mut store = Store::default();
+    let id = initial().guild_id;
+    let legacy = json!({
+        "guild_id": id, "dashboard_revision": 7, "tts_enabled": true,
+        "dashboard_changed_sections": ["tts"]
+    });
+    assert!(store.observe_records(id, [legacy]).unwrap().is_empty());
+    assert_eq!(store.voice(id).unwrap().tts_revision(), 0);
+    let mut next = json!({
+        "guild_id": id, "dashboard_revision": 8, "tts_enabled": true,
+        "dashboard_changed_sections": ["birthday"]
+    });
+    assert_eq!(
+        store.observe_records(id, [next.clone()]),
+        Err(Error::InvalidRevision)
+    );
+    next["dashboard_section_revisions"] = json!({"birthday": 8, "tts": 7});
+    assert_eq!(
+        store.observe_records(id, [next.clone()]),
+        Err(Error::InvalidRevision)
+    );
+    assert_eq!(store.voice(id), Err(Error::Suspended));
+    next["dashboard_section_revisions"] = json!({"birthday": 8});
+    let keys = store.observe_records(id, [next]).unwrap();
+    assert_eq!((keys.len(), keys[0].section.as_str()), (1, "birthday"));
+    assert_eq!(store.voice(id).unwrap().tts_revision(), 0);
+}
+
+#[test]
+fn explicit_tts_revision_zero_preserves_a_legacy_disabled_preference() {
+    let id = initial().guild_id;
+    let doc = GuildDocument::from_records([
+        json!({"guild_id": id, "tts_enabled": false}),
+        json!({"guild_id": id, "type": "guild", "dashboard_revision": 8,
+            "dashboard_changed_sections": ["birthday"],
+            "dashboard_section_revisions": {"birthday": 8, "tts": 0}}),
+    ])
+    .unwrap();
+    assert!(!doc.tts_enabled);
+    assert_eq!(doc.tts_revision(), 0);
+    assert_eq!(
+        doc.advance(8, "tts", Some(false))
+            .unwrap()
+            .tts_last_disabled_revision,
+        0
+    );
+}
+
+#[test]
+fn suspended_reads_only_allow_retrieving_an_existing_effect() {
+    let mut store = Store::default();
+    let seven = initial();
+    let id = seven.guild_id;
+    store.observe(seven.clone()).unwrap();
+    let eight = seven.advance(7, "tts", Some(false)).unwrap();
+    let cut = store.observe(eight.clone()).unwrap().remove(0);
+    store.apply(&cut, |_| 2).unwrap();
+    let nine = eight.advance(8, "birthday", None).unwrap();
+    let calendar = store.observe(nine.clone()).unwrap().remove(0);
+    let ten = nine.advance(9, "tts", Some(true)).unwrap();
+    let mut broken = serde_json::to_value(&ten).unwrap();
+    broken["tts_last_disabled_revision"] = json!(null);
+    assert!(store.observe_records(id, [broken]).is_err());
+    assert_eq!(store.apply(&cut, |_| panic!("corte repetido")), Ok(2));
+    store.confirm(&cut).unwrap();
+    assert_eq!(
+        store.apply(&calendar, |_| panic!("efeito desatualizado")),
+        Err(Error::Suspended)
+    );
+    store.observe(ten).unwrap();
+    assert_eq!(
+        store.apply(&calendar, |doc| {
+            assert_eq!(doc.dashboard_revision, 10);
+            1
+        }),
+        Ok(1)
+    );
+}
+
+#[test]
+fn two_typed_fragments_cannot_pass_as_one_complete_document() {
+    let mut store = Store::default();
+    let seven = initial();
+    let id = seven.guild_id;
+    store.observe(seven.clone()).unwrap();
+    let one = json!({"guild_id": id, "type": "guild", "dashboard_revision": 8,
+        "dashboard_changed_sections": ["general", "birthday"]});
+    let two = json!({"guild_id": id, "type": "guild",
+        "dashboard_section_revisions": {"general": 8, "birthday": 8}});
+    assert_eq!(
+        store.observe_records(id, [one, two]),
+        Err(Error::InvalidDocument)
+    );
+    assert_eq!(store.get(id), Some(&seven));
+    assert_eq!(store.voice(id), Err(Error::Suspended));
+}
