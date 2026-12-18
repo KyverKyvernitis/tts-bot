@@ -143,7 +143,10 @@ fn scoped_cancel_between_parts_or_during_part_two_keeps_the_next_request() {
         assert_eq!(q.reserve(), Some(2));
         assert!(q.prepare_speech(2, speech("second")).unwrap());
         if phase == "reserved" {
-            assert!(q.cancel_request("f1", "stop").unwrap().is_none());
+            let barrier = q.cancel_request("f1", "stop").unwrap().unwrap();
+            assert_eq!(barrier.session, a.origin);
+            assert_eq!(barrier.tts_request_id, "f1");
+            assert_eq!(q.cancel_outcome("stop"), Some(Outcome::Unknown));
         } else {
             let b = q.dispatch(ON, play(2), 105, 90_000).unwrap().unwrap();
             if phase == "playing" {
@@ -171,7 +174,10 @@ fn scoped_cancel_between_parts_or_during_part_two_keeps_the_next_request() {
         };
         assert!(q.try_start(ON, mislabeled).is_err());
         assert!(q.try_start(ON, play(4)).unwrap());
-        q.cancel_request("f1", "stop").unwrap();
+        let same = q.cancel_request("f1", "stop").unwrap().unwrap();
+        assert_eq!(q.confirm_cancel(&same), phase == "reserved");
+        assert_eq!(q.cancel_outcome("stop"), Some(Outcome::Completed));
+        assert_eq!(q.outcome("c1"), Some(Outcome::Completed));
         assert_eq!(q.queue().current(), Some(4));
         assert_eq!(q.queue().discarded(), dropped);
     }

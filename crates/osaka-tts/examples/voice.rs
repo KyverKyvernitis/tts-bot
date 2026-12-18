@@ -20,15 +20,43 @@ fn decode(doc: &Value, previous: Option<Snapshot>) -> Option<Snapshot> {
         None if previous.is_none() => 0,
         _ => doc["dashboard_revision"].as_u64()?,
     };
-    let tts_revision = match doc.get("dashboard_section_revisions") {
-        Some(sections) => sections
-            .as_object()?
-            .get("tts")
-            .map_or(Some(0), Value::as_u64)?,
-        None => 0,
+    // A legacy image establishes a baseline only. The latest list of changed
+    // sections cannot distinguish an intervening off/on from two saves of on.
+    let sections = match doc.get("dashboard_section_revisions") {
+        Some(value) => Some(value.as_object()?),
+        None => None,
     };
-    let needs_marker =
-        previous.is_some_and(|p| p.last_disabled != 0 || tts_revision != p.tts_revision);
+    let advancing = previous.is_some_and(|p| revision > p.revision);
+    let mut changed_tts = false;
+    if let Some(stamps) = sections.filter(|map| !map.is_empty()) {
+        let mut current = false;
+        for (name, stamp) in stamps {
+            let stamp = stamp.as_u64()?;
+            if name.trim().is_empty() || stamp > revision {
+                return None;
+            }
+            current |= stamp == revision;
+        }
+        if !current {
+            return None;
+        }
+        if let Some(changed) = doc.get("dashboard_changed_sections") {
+            for value in changed.as_array()? {
+                let section = value.as_str()?;
+                if stamps.get(section)?.as_u64()? != revision {
+                    return None;
+                }
+                changed_tts |= section == "tts";
+            }
+        }
+    } else if advancing {
+        return None;
+    }
+    let tts_revision = sections
+        .and_then(|s| s.get("tts"))
+        .map_or(Some(0), Value::as_u64)?;
+    let needs_marker = (changed_tts && tts_revision > 0)
+        || previous.is_some_and(|p| p.last_disabled != 0 || tts_revision != p.tts_revision);
     let last_disabled = match doc.get("tts_last_disabled_revision") {
         Some(marker) => marker.as_u64()?,
         None if needs_marker => return None,
@@ -336,6 +364,37 @@ mod tests {
                 ..legacy
             })
         );
+    }
+
+    #[test]
+    fn the_last_changed_section_alone_cannot_authorize_a_reserved_frame() {
+        let initial = json!({"dashboard_revision":7,"tts_enabled":true,
+            "queue_generation":0, "session":{"bot_id":"1","worker_id":"w1","generation":7},
+            "music":{"state":"playing"},"pending":[],
+            "reserved":{"id":"B","token":2,"group":"b","signature":"b","admission_revision":7}});
+        let mut case = json!({"id":"ambiguous-writer","events":[
+            {"at_ms":101,"seq":1,"event":"prepared","token":2},
+            {"at_ms":102,"seq":2,"event":"observe","dashboard_revision":9,
+             "dashboard_changed_sections":["tts"],"tts_enabled":true},
+            {"at_ms":103,"seq":3,"event":"try_first_frame","id":"B"}
+        ],"expect":{"revision":7,"suspended":true,"starts_B":0,"next":"B"}});
+        run(1, &initial, &case);
+        for stamps in [json!({}), json!({"birthday":8}), json!({"birthday":9})] {
+            case["events"][1]["dashboard_section_revisions"] = stamps;
+            run(1, &initial, &case);
+        }
+        for cut in [0, 8] {
+            let mut fixed = case.clone();
+            fixed["events"].as_array_mut().unwrap().extend([
+                json!({"at_ms":104,"seq":4,"event":"observe","dashboard_revision":9,
+                    "dashboard_section_revisions":{"tts":9},"tts_enabled":true,
+                    "tts_last_disabled_revision":cut}),
+                json!({"at_ms":105,"seq":5,"event":"try_first_frame","id":"B"}),
+            ]);
+            fixed["expect"] = json!({"revision":9,"suspended":false,"cut":cut,
+                "starts_B":u64::from(cut==0),"discarded_once":if cut==0 {vec![]} else {vec!["B"]}});
+            run(1, &initial, &fixed);
+        }
     }
 
     #[test]

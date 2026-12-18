@@ -51,18 +51,36 @@ impl Comparator {
         if self.attempts.contains_key(command_id) || self.cancelling.is_some() {
             return Err("conflicting or outstanding cancellation".into());
         }
-        let active = self
-            .active
-            .as_ref()
-            .and_then(|id| self.attempts.get_mut(id));
-        let target = match &scope {
-            Scope::ClearQueue => active,
-            Scope::Request(request) => active.filter(|a| &a.sent.play.tts_request_id == request),
+        let target_id = match &scope {
+            Scope::ClearQueue => self.active.clone(),
+            // Between two parts the previous play is already terminal. Send
+            // its owner the request barrier as well, so even a late part on
+            // the executor cannot start. There is no live source to settle.
+            Scope::Request(request) => self
+                .attempts
+                .values()
+                .map(|a| &a.sent)
+                .filter(|d| &d.play.tts_request_id == request)
+                .max_by_key(|d| (d.part.index, d.attempt))
+                .filter(|d| {
+                    self.active.as_ref() == Some(&d.play.command_id)
+                        || self
+                            .queue
+                            .next()
+                            .is_some_and(|t| self.queue.same_group(t, d.play.token))
+                })
+                .map(|d| d.play.command_id.clone()),
             Scope::BeforePlay => unreachable!(),
         };
-        let intent = target.map(|a| {
-            a.outcome = Some(Outcome::Unknown);
-            self.cancelling = Some(command_id.to_owned());
+        let intent = target_id.map(|id| {
+            let a = self.attempts.get_mut(&id).expect("known play");
+            if self.active.as_ref() == Some(&id) {
+                a.outcome = Some(Outcome::Unknown);
+                self.cancelling = Some(command_id.to_owned());
+            }
+            if matches!(scope, Scope::Request(_)) {
+                self.queue.discard_group(a.sent.play.token);
+            }
             Cancel {
                 guild_id: self.guild_id,
                 session: a.sent.origin.clone(),
@@ -70,16 +88,7 @@ impl Comparator {
                 command_id: command_id.to_owned(),
             }
         });
-        if let Scope::Request(request) = &scope {
-            // All attempts of a request identify the same admission group.
-            if let Some(previous) = self
-                .attempts
-                .values()
-                .find(|a| &a.sent.play.tts_request_id == request)
-            {
-                self.queue.discard_group(previous.sent.play.token);
-            }
-        } else {
+        if scope == Scope::ClearQueue {
             self.queue.clear();
         }
         self.cancels.insert(
