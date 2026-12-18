@@ -1405,11 +1405,25 @@ fn utau_args(native: &ResampleRequest, source: &Path, output: &Path) -> Vec<Stri
     ]
 }
 
+/// Unlock the open file description even if another thread forked before
+/// exec and still holds a duplicate. Construct only after acquiring the lock.
+struct AnalysisLock(fs::File);
+impl Drop for AnalysisLock {
+    fn drop(&mut self) {
+        while let Err(error) = fs2::FileExt::unlock(&self.0) {
+            if error.kind() != std::io::ErrorKind::Interrupted {
+                break; // Closing the file is the last resort in Drop.
+            }
+        }
+    }
+}
+
 /// A source analysis lease protects native sidecars. Original voicebank WAVs
 /// remain read-only even when ESPER/Straycat creates adjacent analysis files.
 struct SourceLease {
     path: PathBuf,
-    _lock: fs::File,
+    // Fields drop after SourceLease::drop has removed incomplete sidecars.
+    _lock: AnalysisLock,
     committed: bool,
 }
 /// Group physical recordings, including aliases reached through hard links.
@@ -1511,19 +1525,19 @@ fn source_lease(
     let lock = options
         .open(directory.join("analysis.lock"))
         .map_err(|e| e.to_string())?;
-    loop {
+    let lock = loop {
         cancel.check()?;
         if Instant::now() >= deadline {
             return Err("prazo da análise nativa esgotado".into());
         }
         match lock.try_lock_exclusive() {
-            Ok(()) => break,
+            Ok(()) => break AnalysisLock(lock),
             Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
                 thread::sleep(Duration::from_millis(10))
             }
             Err(e) => return Err(e.to_string()),
         }
-    }
+    };
     let path = directory.join("source.wav");
     if fs::symlink_metadata(&path).is_ok_and(|m| !m.is_file()) {
         return Err("fonte privada de análise nativa inválida".into());
@@ -2080,11 +2094,10 @@ mod tests {
         for name in ["source.esp", "source_wav.frq", "source_wav.sc"] {
             fs::write(source.parent().unwrap().join(name), b"fixture-analysis").unwrap();
         }
-        fs::write(
-            directory.join(format!("started-{sequence}")),
-            std::process::id().to_string(),
-        )
-        .unwrap();
+        // Publish the marker only once its PID is complete.
+        let marker = directory.join(format!(".starting-{sequence}"));
+        fs::write(&marker, std::process::id().to_string()).unwrap();
+        fs::rename(marker, directory.join(format!("started-{sequence}"))).unwrap();
         let mode = config["mode"].as_str().unwrap();
         if mode == "barrier" {
             let expected = config["expected"].as_u64().unwrap() as usize;
@@ -2314,20 +2327,56 @@ mod tests {
     }
     #[cfg(unix)]
     #[test]
+    fn analysis_unlock_does_not_wait_for_a_duplicate_descriptor() {
+        use fs2::FileExt;
+        let bank = tempfile::tempdir().unwrap();
+        let source = bank.path().join("source.wav");
+        let cache = bank.path().join("cache");
+        fs::write(&source, encode_wav(&[1; 4410]).unwrap()).unwrap();
+        for committed in [false, true] {
+            let mut lease = source_lease(
+                &cache,
+                &source,
+                &["native".into()],
+                Instant::now() + Duration::from_secs(1),
+                &Cancellation::default(),
+            )
+            .unwrap();
+            let directory = lease.path.parent().unwrap();
+            let sidecar = directory.join("source.esp");
+            fs::write(&sidecar, b"analysis").unwrap();
+            let other = fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(directory.join("analysis.lock"))
+                .unwrap();
+            // A duplicate pins the same open file description as a fork.
+            // The independent open must stay blocked only during the lease.
+            let duplicate = lease._lock.0.try_clone().unwrap();
+            assert_eq!(
+                other.try_lock_exclusive().unwrap_err().kind(),
+                std::io::ErrorKind::WouldBlock
+            );
+            lease.committed = committed;
+            drop(lease);
+            other.try_lock_exclusive().unwrap();
+            assert_eq!(sidecar.try_exists().unwrap(), committed);
+            fs2::FileExt::unlock(&other).unwrap();
+            drop(duplicate);
+        }
+    }
+    #[cfg(unix)]
+    #[test]
     fn hardlink_aliases_share_one_source_analysis_lease() {
         let bank = tempfile::tempdir().unwrap();
         let source = bank.path().join("source.wav");
         let alias = bank.path().join("alias.wav");
         fs::write(&source, encode_wav(&[1; 4410]).unwrap()).unwrap();
-        fs::hard_link(&source, &alias).unwrap();
-        assert_eq!(
-            source_identity(&source).unwrap(),
-            source_identity(&alias).unwrap()
-        );
+        let identity = source_identity(&source).unwrap();
         let cache = bank.path().join("cache");
         let cancel = Cancellation::default();
         let command = vec!["native".into()];
-        let _lease = source_lease(
+        let lease = source_lease(
             &cache,
             &source,
             &command,
@@ -2335,14 +2384,40 @@ mod tests {
             &cancel,
         )
         .unwrap();
-        assert!(source_lease(
+        match fs::hard_link(&source, &alias) {
+            Ok(()) => assert!(source.is_file()),
+            #[cfg(target_os = "android")]
+            Err(error) if error.kind() == std::io::ErrorKind::PermissionDenied => {
+                // Termux can deny link(2). Keep the live lease and exercise
+                // the same inode under a second name without copying bytes.
+                eprintln!("Android denied hard links, testing rename under a live lease");
+                fs::rename(&source, &alias).unwrap();
+            }
+            Err(error) => panic!("could not create hard link: {error}"),
+        }
+        assert_eq!(source_identity(&alias).unwrap(), identity);
+        let blocked = source_lease(
             &cache,
             &alias,
             &command,
             Instant::now() + Duration::from_millis(75),
-            &cancel
+            &cancel,
+        );
+        assert_eq!(
+            blocked.err().as_deref(),
+            Some("prazo da análise nativa esgotado")
+        );
+        let path = lease.path.clone();
+        drop(lease);
+        let next = source_lease(
+            &cache,
+            &alias,
+            &command,
+            Instant::now() + Duration::from_secs(1),
+            &cancel,
         )
-        .is_err());
+        .unwrap();
+        assert_eq!(next.path, path);
     }
     fn bank_request(voice: &str, inventory: &str) -> (tempfile::TempDir, RenderRequest) {
         let temp = tempfile::tempdir().unwrap();
