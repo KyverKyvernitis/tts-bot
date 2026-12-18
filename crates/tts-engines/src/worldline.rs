@@ -471,7 +471,7 @@ type Synth = unsafe extern "C" fn(*mut c_void, *mut *mut f32, LogCallback) -> i3
 unsafe extern "C" fn discard_log(_: *const c_char) {}
 struct NativeApi {
     _library: Library,
-    _cpp: Library,
+    _cpp: Option<Library>,
     new: New,
     delete: Delete,
     add: Add,
@@ -486,6 +486,14 @@ impl NativeApi {
         let error = |e: libloading::Error| EngineError::Native(e.to_string());
         let library = Library::new(path).map_err(error)?;
         let cpp = Library::new("libstdc++.so.6").map_err(error)?;
+        let delete_array = *cpp.get::<Delete>(b"_ZdaPv\0").map_err(error)?;
+        Self::bind(library, Some(cpp), delete_array)
+    }
+
+    /// The deleter must match the allocator used by PhraseSynthSynth. Keep
+    /// its owning library loaded for the entire lifetime of the API.
+    unsafe fn bind(library: Library, cpp: Option<Library>, delete_array: Delete) -> Result<Self> {
+        let error = |e: libloading::Error| EngineError::Native(e.to_string());
         let new = *library.get::<New>(b"PhraseSynthNew\0").map_err(error)?;
         let delete = *library
             .get::<Delete>(b"PhraseSynthDelete\0")
@@ -497,7 +505,6 @@ impl NativeApi {
             .get::<Curves>(b"PhraseSynthSetCurves\0")
             .map_err(error)?;
         let synth = *library.get::<Synth>(b"PhraseSynthSynth\0").map_err(error)?;
-        let delete_array = *cpp.get::<Delete>(b"_ZdaPv\0").map_err(error)?;
         Ok(Self {
             _library: library,
             _cpp: cpp,
@@ -940,11 +947,14 @@ mod tests {
 #include <cmath>
 #include <cstddef>
 struct Request {int32_t fs,len;const double *sample;int32_t frq_len;void *frq;int32_t tone;double velocity,offset,length,consonant,cutoff,volume,modulation,tempo;int32_t bend_len;int32_t *bend;int32_t g,O,P,Mt,Mb,Mv;};
-static_assert(sizeof(Request)==144);static_assert(offsetof(Request,bend)==112);
+static_assert(sizeof(Request)==144, "request size");
+static_assert(offsetof(Request,bend)==112, "bend offset");
 using Log=void(*)(const char*);
 struct Phrase {const double *sample;int32_t len;const double *f0;};
-static int deleted=0;static int invalid=0;
+static int deleted=0;static int invalid=0;static int freed=0;
 extern "C" {
+void FixtureDeleteOutput(void *p){delete[] static_cast<float*>(p);freed++;}
+int GetFreed(){return freed;}
 void* PhraseSynthNew(){return new Phrase{};}
 void PhraseSynthDelete(void *p){delete static_cast<Phrase*>(p);deleted++;}
 void PhraseSynthAddRequest(void *p,const Request *r,double,double,double,double,double,Log){auto *q=static_cast<Phrase*>(p);q->sample=r->sample;q->len=r->len;if(r->P!=86||r->Mv!=100||r->fs!=44100)invalid++;}
@@ -963,8 +973,25 @@ int GetDeleted(){return deleted;}int GetInvalid(){return invalid;}
         assert!(status.success());
         // Production loader must reject an unpinned motor, including this fixture.
         assert!(inspect_library(&library).is_err());
-        // SAFETY: this private test-only path loads the bounded fixture compiled above.
+        // SAFETY: exercise the normal GNU lookup with the local test fixture.
+        #[cfg(not(target_os = "android"))]
         let api = unsafe { NativeApi::load(&library) }.unwrap();
+        // SAFETY: the Android fixture owns both new[] and delete[]. The
+        // production entry points still require the pinned glibc library.
+        #[cfg(target_os = "android")]
+        let api = unsafe {
+            verify_abi().unwrap();
+            let fixture = Library::new(&library).unwrap();
+            let free = *fixture.get::<Delete>(b"FixtureDeleteOutput\0").unwrap();
+            NativeApi::bind(fixture, None, free).unwrap()
+        };
+        // SAFETY: the counter belongs to the same fixture held by api.
+        #[cfg(target_os = "android")]
+        let freed = unsafe {
+            api._library
+                .get::<unsafe extern "C" fn() -> i32>(b"GetFreed\0")
+                .unwrap()
+        };
         let prepared = prepare(&job, &directory.0).unwrap();
         let audio = synthesize(&api, &job, &prepared).unwrap();
         assert_eq!(audio.samples, 5293);
@@ -977,6 +1004,8 @@ int GetDeleted(){return deleted;}int GetInvalid(){return invalid;}
                 .get::<unsafe extern "C" fn() -> i32>(b"GetDeleted\0")
                 .unwrap();
             assert_eq!(deleted(), 1);
+            #[cfg(target_os = "android")]
+            assert_eq!(freed(), 1);
             let invalid = api
                 ._library
                 .get::<unsafe extern "C" fn() -> i32>(b"GetInvalid\0")
@@ -993,6 +1022,8 @@ int GetDeleted(){return deleted;}int GetInvalid(){return invalid;}
                 .get::<unsafe extern "C" fn() -> i32>(b"GetDeleted\0")
                 .unwrap();
             assert_eq!(deleted(), 2);
+            #[cfg(target_os = "android")]
+            assert_eq!(freed(), 2);
         }
         let output = directory.0.join("render.wav");
         write_wav_atomic(&output, &audio).unwrap();
