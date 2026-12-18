@@ -1,0 +1,12 @@
+[package]
+name = "osaka-tts"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[dependencies]
+tts-policy = { path = "../tts-policy" }
+
+[dev-dependencies]
+nucleo_fluxo_tts = { path = "../.." }
+serde_json = "1"
