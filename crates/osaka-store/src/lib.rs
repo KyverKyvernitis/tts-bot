@@ -69,11 +69,31 @@ pub struct GuildDocument {
 }
 
 impl GuildDocument {
+    // Só a origem da revisão pode fornecer os carimbos. Quando TTS ainda
+    // está em zero, continua valendo a precedência das preferências antigas.
+    fn retain_preferences(source: &Map<String, Value>, other: &mut Map<String, Value>) {
+        if source
+            .get("dashboard_section_revisions")
+            .and_then(|s| s["tts"].as_u64())
+            .is_some_and(|revision| revision > 0)
+        {
+            other.remove("tts_enabled");
+        }
+        for key in [
+            "dashboard_changed_sections",
+            "dashboard_section_revisions",
+            "tts_last_disabled_revision",
+        ] {
+            other.remove(key);
+        }
+    }
+
     /// Reúne os registros de um único servidor como em reload_guild_cache.
     /// Mesclar antes de preencher os padrões preserva as preferências legadas
     /// quando o documento com type=guild omite uma chave.
     pub fn from_records(records: impl IntoIterator<Item = Value>) -> Result<Self, Error> {
         let mut legacy = Map::new();
+        let mut versioned_legacy = None;
         let mut typed = Map::new();
         let mut guild = None;
         for record in records {
@@ -89,6 +109,11 @@ impl GuildDocument {
                 return Err(Error::NotGuild);
             }
             match fields.get("type") {
+                None if fields.contains_key("dashboard_revision") => {
+                    if versioned_legacy.replace(fields).is_some() {
+                        return Err(Error::InvalidDocument);
+                    }
+                }
                 None => legacy.extend(fields),
                 Some(kind) if kind == "guild" && typed.is_empty() => typed = fields,
                 Some(kind) if kind == "guild" => return Err(Error::InvalidDocument),
@@ -96,25 +121,14 @@ impl GuildDocument {
             }
         }
         guild.ok_or(Error::InvalidGuildId)?;
-        // Os carimbos pertencem à mesma imagem do painel. Uma sobra em outro
-        // registro não pode completar uma escrita parcial do documento tipado.
+        if let Some(source) = versioned_legacy {
+            Self::retain_preferences(&source, &mut legacy);
+            legacy.extend(source);
+        }
         if typed.contains_key("dashboard_revision") {
-            if typed
-                .get("dashboard_section_revisions")
-                .and_then(|s| s["tts"].as_u64())
-                .is_some_and(|revision| revision > 0)
-            {
-                // Com carimbo próprio, o valor também deve vir da escrita
-                // tipada. O legado só fornece preferências ainda sem carimbo.
-                legacy.remove("tts_enabled");
-            }
-            for key in [
-                "dashboard_changed_sections",
-                "dashboard_section_revisions",
-                "tts_last_disabled_revision",
-            ] {
-                legacy.remove(key);
-            }
+            Self::retain_preferences(&typed, &mut legacy);
+        } else if legacy.contains_key("dashboard_revision") {
+            Self::retain_preferences(&legacy, &mut typed);
         }
         legacy.extend(typed);
         legacy.insert("type".into(), Value::from("guild"));

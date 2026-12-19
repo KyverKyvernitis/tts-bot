@@ -47,6 +47,12 @@ impl From<Snapshot> for Suspension {
 }
 
 impl Suspension {
+    // Dois desligamentos exigem pelo menos uma revisão para religar.
+    // Uma marca incompatível não pode impedir a correção na mesma revisão.
+    fn accepts_cut(&self, cut: u64) -> bool {
+        self.cut == 0 || cut == self.cut || cut.saturating_sub(self.cut) >= 2
+    }
+
     fn require(&mut self, section: String, revision: u64) {
         let floor = self.sections.entry(section).or_default();
         *floor = (*floor).max(revision);
@@ -67,11 +73,15 @@ impl Suspension {
             return;
         }
         // A lista pode anunciar uma seção cujo carimbo individual ainda falta.
+        let mut announced_tts = false;
         for name in announced.filter(|name| !name.trim().is_empty()) {
+            announced_tts |= name == "tts";
             self.require(name.to_owned(), global);
         }
         let mut tts_revision = 0;
+        let mut has_tts_stamp = false;
         for (name, revision) in stamps {
+            has_tts_stamp |= name == "tts";
             if revision > known && revision <= global && !name.trim().is_empty() {
                 self.require(name.to_owned(), revision);
                 if name == "tts" {
@@ -79,17 +89,21 @@ impl Suspension {
                 }
             }
         }
-        // A ausência do booleano não apaga uma marca explícita. Somente
-        // um valor ligado observado contradiz um corte na própria seção.
+        // Sem carimbo TTS, exigir a confirmação do desligamento anunciado somente
+        // se valor e marca explícitos concordarem com a revisão global.
+        if !has_tts_stamp && announced_tts && enabled == Some(false) && cut == Some(global) {
+            tts_revision = global;
+        }
         if let Some(cut) = cut {
             if cut <= known
                 || cut > tts_revision
+                || !self.accepts_cut(cut)
                 || (enabled == Some(true) && cut == tts_revision)
                 || (previous.is_some_and(|doc| !doc.tts_enabled) && cut == known + 1)
             {
                 return;
             }
-            self.cut = self.cut.max(cut);
+            self.cut = cut;
         }
     }
 
@@ -146,7 +160,8 @@ impl Suspension {
                 .as_object()
                 .into_iter()
                 .flatten()
-                .filter_map(|(name, rev)| Some((name.as_str(), rev.as_u64()?)));
+                // O zero distingue um carimbo inválido de uma chave ausente.
+                .map(|(name, rev)| (name.as_str(), rev.as_u64().unwrap_or(0)));
             floor.record(
                 previous,
                 global,
@@ -164,14 +179,16 @@ impl Suspension {
 
     pub fn merge(&mut self, hints: Self) {
         self.global = self.global.max(hints.global);
-        self.cut = self.cut.max(hints.cut);
+        if self.accepts_cut(hints.cut) {
+            self.cut = hints.cut;
+        }
         for (section, revision) in hints.sections {
             self.require(section, revision);
         }
     }
 
     pub fn covered_by(&self, document: &GuildDocument) -> bool {
-        document.tts_last_disabled_revision >= self.cut
+        self.accepts_cut(document.tts_last_disabled_revision)
             && self.sections.iter().all(|(section, &minimum)| {
                 document.section_revision(section) >= minimum
                     && (section != "tts" || document.cut_present)
