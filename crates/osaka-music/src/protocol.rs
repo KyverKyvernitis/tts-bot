@@ -3,6 +3,7 @@
 
 use crate::compatibility::Wire;
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 
 const COMMAND_LIMIT: usize = 96;
 const REQUEST_LIMIT: usize = 80;
@@ -140,29 +141,43 @@ impl Command {
     // The legacy cache keys only on command_id. Use distinct namespaces for
     // commands and speech. The worker's UTF-8 byte length separates it from
     // the final, opaque ID even if either contains the delimiter.
-    fn scoped_id(&self, kind: char, id: &str, limit: usize) -> Result<String, &'static str> {
+    fn scoped_id(&self, kind: &str, id: &str, limit: usize) -> Result<String, &'static str> {
         self.validate()?;
         let worker = &self.origin.worker_id;
-        let key = format!(
-            "{kind}:{:x}:{:x}:{:x}:{}:{worker}:{id}",
+        let prefix = format!(
+            "{kind}:{:x}:{:x}:{:x}:{}:",
             self.scope.bot_id,
             self.scope.guild_id,
             self.origin.generation,
             worker.len()
         );
-        if key.chars().count() > limit {
-            return Err("expanded ID exceeds legacy limit");
+        if prefix.len() + worker.chars().count() + 1 + id.chars().count() <= limit {
+            return Ok(format!("{prefix}{worker}:{id}"));
         }
-        Ok(key)
+
+        // Compact only the overflowing field. Hash the versioned binary
+        // identity, with byte lengths, independently of the readable format.
+        let mut digest = Sha256::new();
+        digest.update(b"osaka:wire:v1\0");
+        digest.update(kind.as_bytes());
+        digest.update(self.scope.bot_id.to_be_bytes());
+        digest.update(self.scope.guild_id.to_be_bytes());
+        digest.update(self.origin.generation.to_be_bytes());
+        for field in [worker.as_str(), id] {
+            let len = u32::try_from(field.len()).map_err(|_| "wire field exceeds u32 bytes")?;
+            digest.update(len.to_be_bytes());
+            digest.update(field.as_bytes());
+        }
+        Ok(format!("{kind}1-{:x}", digest.finalize()))
     }
 
     pub fn transport_id(&self) -> Result<String, &'static str> {
-        self.scoped_id('c', &self.command_id, COMMAND_LIMIT)
+        self.scoped_id("c", &self.command_id, COMMAND_LIMIT)
     }
 
     /// Stable across play and cancellation of the same speech at its origin.
     pub fn transport_request_id(&self) -> Result<String, &'static str> {
-        self.scoped_id('r', &self.tts_request_id, REQUEST_LIMIT)
+        self.scoped_id("r", &self.tts_request_id, REQUEST_LIMIT)
     }
 
     fn current_projection(&self, now_ms: u64) -> Result<(String, String, u64), RouteError> {
