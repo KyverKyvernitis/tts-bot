@@ -5,6 +5,7 @@
 
 mod batch;
 mod guild_id;
+mod suspension;
 #[cfg(test)]
 mod tests;
 mod wire;
@@ -14,6 +15,7 @@ pub use guild_id::GuildId;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use std::{collections::BTreeMap, fmt};
+use suspension::Suspension;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Error {
@@ -278,10 +280,10 @@ struct GuildState {
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
 pub struct Store {
     guilds: BTreeMap<u64, GuildState>,
-    // Uma leitura inválida não consome a revisão. Guarda-se apenas o limite
-    // que a próxima imagem coerente deve atingir antes de liberar a voz.
+    // A revisão global e os carimbos ainda não reconciliados sobrevivem
+    // ao reinício sem avançar a imagem aceita ou criar recibos.
     #[serde(default)]
-    suspended: BTreeMap<u64, u64>,
+    suspended: BTreeMap<u64, Suspension>,
 }
 
 impl Store {
@@ -300,11 +302,6 @@ impl Store {
         self.get(guild_id).ok_or(Error::Unavailable)
     }
 
-    fn suspend(&mut self, id: GuildId, revision: u64) {
-        let floor = self.suspended.entry(id.get()).or_default();
-        *floor = (*floor).max(revision);
-    }
-
     /// Fronteira para leituras externas. Inclui falhas ocorridas antes de
     /// obter um GuildDocument, sem liberar a imagem antiga por engano.
     pub fn observe_records(
@@ -312,51 +309,53 @@ impl Store {
         guild_id: GuildId,
         records: impl IntoIterator<Item = Value>,
     ) -> Result<Vec<ReceiptKey>, Error> {
-        // Verificar o lote inteiro antes do primeiro erro de conversão. Um
-        // perfil inválido pode preceder a imagem mais recente no cursor.
         let records: Vec<_> = records.into_iter().collect();
-        let revision = records
-            .iter()
-            .filter(|record| {
-                record["user_id"].is_null()
-                    && (record["type"].is_null() || record["type"] == "guild")
-                    && serde_json::from_value::<GuildId>(record["guild_id"].clone()).ok()
-                        == Some(guild_id)
-            })
-            .filter_map(|record| record["dashboard_revision"].as_u64())
-            .max();
-        match GuildDocument::from_records(records) {
-            Ok(doc) if doc.guild_id == guild_id => self.observe(doc),
-            Ok(_) => {
-                self.suspend(guild_id, 0);
-                Err(Error::NotGuild)
-            }
-            Err(error) => {
-                let known = self.get(guild_id).map_or(0, |doc| doc.dashboard_revision);
-                if revision.is_none_or(|rev| rev >= known) {
-                    self.suspend(guild_id, revision.unwrap_or(known));
-                }
-                Err(error)
-            }
+        let previous = self.get(guild_id);
+        let known = previous.map_or(0, |doc| doc.dashboard_revision);
+        let hints = Suspension::from_records(guild_id, previous, &records);
+        let error = match GuildDocument::from_records(records) {
+            Ok(doc) if doc.guild_id == guild_id => return self.observe(doc),
+            Ok(_) => Error::NotGuild,
+            Err(error) => error,
+        };
+        if hints.global >= known {
+            self.suspended
+                .entry(guild_id.get())
+                .or_default()
+                .merge(hints);
         }
+        Err(error)
     }
 
     /// Devolve apenas novas notificações. As pendentes sobrevivem à releitura.
     pub fn observe(&mut self, document: GuildDocument) -> Result<Vec<ReceiptKey>, Error> {
         let guild_id = document.guild_id;
         let revision = document.dashboard_revision;
-        let validation = match self.get(guild_id) {
+        let previous = self
+            .guilds
+            .get(&guild_id.get())
+            .map(|guild| &guild.document);
+        let validation = match previous {
             Some(old) if revision < old.dashboard_revision => return Ok(Vec::new()),
             Some(old) => document.validate_after(old),
             None => document.validate(),
         };
         if let Err(error) = validation {
-            self.suspend(guild_id, revision);
+            let floor = self.suspended.entry(guild_id.get()).or_default();
+            if error != Error::NotGuild {
+                floor.include(&document, previous);
+            }
             return Err(error);
         }
-        if let Some(&floor) = self.suspended.get(&guild_id.get()) {
-            if revision < floor {
+        if let Some(floor) = self.suspended.get_mut(&guild_id.get()) {
+            if revision < floor.global {
+                // Uma leitura intermediária também pode revelar uma seção nova.
+                floor.include(&document, previous);
                 return Ok(Vec::new());
+            }
+            if !floor.covered_by(&document) {
+                floor.include(&document, previous);
+                return Err(Error::InvalidRevision);
             }
             self.suspended.remove(&guild_id.get());
         }

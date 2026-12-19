@@ -3,7 +3,7 @@
 Comparador em memória da [#31](https://github.com/KyverKyvernitis/tts-bot/issues/31), seguindo o [contrato v1](https://github.com/KyverKyvernitis/tts-bot/issues/26#issuecomment-7817078401). Na raiz do workspace, os testes usam apenas documentos sintéticos.
 
 ```sh
-cargo test --locked -p osaka-store
+cargo test --locked --offline -p osaka-store
 ```
 
 Para comparar com as entradas comuns, tenha o commit da coordenação disponível localmente. O exemplo lê o JSON pela entrada padrão. Nenhum checkout da outra frente é necessário.
@@ -30,8 +30,8 @@ O fuso muda `guild.timezone` e exige atualização do calendário. Só a altera�
 
 1. Use `Store::observe_records` para entregar os registros brutos de um servidor. Isso permite bloquear a voz inclusive quando a conversão falha. O valor tipado prevalece sobre a preferência legada. Um campo legado pode preencher uma preferência sem revisão própria. Uma alteração versionada de TTS precisa trazer o estado e a marca juntos.
 2. A primeira leitura estabelece a referência sem efeitos retroativos. Legado sem carimbo de TTS começa em zero. Cada seção anunciada numa atualização precisa ter a revisão global correspondente. Uma marca omitida ao avançar TTS não equivale a zero explícito.
-3. Em erro, `Store::get` ainda mostra a última imagem válida para diagnóstico. `Store::voice` devolve `Error::Suspended` até a chegada de uma imagem coerente na revisão recusada ou superior. A suspensão sobrevive à restauração do ensaio. Uma resposta atrasada não libera a promoção.
-4. Na admissão e imediatamente antes do primeiro quadro, consulte `voice(guild_id)` na mesma ordem das escritas. Se a consulta falhar, suspenda a operação. Ao obter o documento, use todos os campos da mesma leitura na [fila da #36](https://github.com/KyverKyvernitis/tts-bot/pull/36).
+3. Quando uma leitura incompleta suspende a voz, `Store::get` mostra a última imagem válida para diagnóstico. `Store::voice` devolve `Error::Suspended` até uma mesma leitura satisfazer a revisão global e os requisitos de cada seção. Falhas e respostas atrasadas podem trazer novos indícios sem criar recibos ou alterar o cache.
+4. Na admissão e imediatamente antes do primeiro quadro, consulte `voice(guild_id)` na mesma ordem das escritas. Em caso de suspensão, bloqueie a operação e invalide a [fila da #36](https://github.com/KyverKyvernitis/tts-bot/pull/36) com a revisão observada do servidor. Ao retomar, entregue todos os campos da mesma leitura.
 
 | Campo da fila | Origem em `GuildDocument` |
 | --- | --- |
@@ -39,6 +39,18 @@ O fuso muda `guild.timezone` e exige atualização do calendário. Só a altera�
 | `tts_revision` | `tts_revision()`, inclusive zero se apenas aniversário mudou |
 | `enabled` | `tts_enabled` |
 | `last_disabled` | `tts_last_disabled_revision` |
+
+### Retomada após leitura incompleta
+
+Por servidor, o `Store` guarda a maior revisão global observada e a maior revisão exigida de cada seção pendente. A lista de mudanças exige o carimbo da revisão anunciada, inclusive quando ele falta no mapa. Um carimbo intermediário válido também conta. Perfis e registros de outro servidor não elevam esses limites. Uma imagem salva no formato anterior conserva somente o limite global que ela registrou.
+
+| Partindo da 7 com TTS ligado | Leitura que mantém a suspensão | Correção aceita |
+| --- | --- | --- |
+| A 9 traz TTS 9 sem a marca de corte | A 10 traz aniversário 10, TTS 7 e corte zero | A própria 10 com aniversário 10, TTS 9 e a marca explícita |
+| A 8 anuncia geral e aniversário, mas só carimba geral | A 9 traz TTS 9 e geral 8 | A própria 9 com aniversário 8 também |
+| A 8 parcial informa TTS 8 desligado e corte 8 | A 9 traz todas as seções, TTS ligado e corte zero | A própria 9 com corte 8 |
+
+Uma marca explícita compatível com o estado e o carimbo de TTS da leitura parcial é um limite para a reconciliação. Ela não dispara descartes. O salto de revisão por si só não indica desligamento. Se não houve transição, o zero explícito preserva a fila. Os limites sobrevivem à serialização e à restauração do ensaio.
 
 Na entrega de TTS, devolva ao `try_apply` o tamanho de `discarded` do recibo da fila. Sem fila, o resultado pode ser zero. Uma falha anterior ao efeito mantém a chave pendente. Após perder a confirmação, consulte `pending` e repita a mesma chave para recuperar a contagem antes de `confirm`. Efeitos já aplicados conservam o resultado. Uma entrega superada ainda sem efeito perde a validade.
 

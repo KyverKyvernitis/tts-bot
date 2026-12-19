@@ -1,4 +1,4 @@
-//! Segunda rodada de 03A. As falhas são injetadas nas imagens entregues ao leitor.
+//! As falhas de leitura são injetadas nas imagens entregues ao leitor.
 
 use osaka_store::{Error, GuildDocument, Store};
 use serde_json::{json, to_value, Value};
@@ -88,6 +88,143 @@ fn a_partial_batch_cannot_consume_the_calendar_revision() {
         }
         assert_eq!(store.voice(id).unwrap().dashboard_revision, 8);
         assert!(store.pending(id).is_empty());
+        assert_control(&store, &control);
+    }
+}
+
+#[test]
+fn a_cut_seen_in_an_incomplete_batch_must_be_reconciled_before_resuming() {
+    for raw in [true, false] {
+        let (mut store, seven, control) = baseline(json!({"tts": 7}));
+        let id = seven.guild_id;
+        let partial = json!({
+            "type": "guild", "guild_id": id, "dashboard_revision": 8,
+            "dashboard_changed_sections": ["tts", "general", "birthday"],
+            "dashboard_section_revisions": {"tts": 8, "general": 8},
+            "tts_enabled": false, "tts_last_disabled_revision": 8
+        });
+        let read = if raw {
+            store.observe_records(id, [partial])
+        } else {
+            store.observe(serde_json::from_value(partial).unwrap())
+        };
+        assert_eq!(read, Err(Error::InvalidRevision));
+        assert_suspended(&store, &seven, &control);
+
+        let mut nine = json!({
+            "type": "guild", "guild_id": id, "dashboard_revision": 9,
+            "dashboard_changed_sections": ["tts"],
+            "dashboard_section_revisions": {"tts": 9, "general": 8, "birthday": 8},
+            "tts_enabled": true, "tts_last_disabled_revision": 0
+        });
+        for _ in 0..2 {
+            store = restart(&store);
+            assert_eq!(
+                store.observe_records(id, [nine.clone()]),
+                Err(Error::InvalidRevision)
+            );
+            assert_suspended(&store, &seven, &control);
+        }
+        nine["tts_last_disabled_revision"] = json!(8);
+        let keys = store.observe_records(id, [nine.clone()]).unwrap();
+        assert_eq!(keys.len(), 3);
+        assert_eq!(store.voice(id).unwrap().tts_last_disabled_revision, 8);
+        assert!(store.observe_records(id, [nine]).unwrap().is_empty());
+        assert_eq!(store.pending(id), keys);
+        assert_control(&store, &control);
+    }
+}
+
+#[test]
+fn an_older_partial_cannot_overwrite_a_more_recent_explicit_cut() {
+    let (mut store, seven, control) = baseline(json!({"tts": 7}));
+    let id = seven.guild_id;
+    // As duas parciais indicam que houve desligamento e religamento.
+    for revision in [11, 9] {
+        let partial = json!({
+            "type": "guild", "guild_id": id, "dashboard_revision": revision,
+            "dashboard_changed_sections": ["tts", "birthday"],
+            "dashboard_section_revisions": {"tts": revision},
+            "tts_enabled": true, "tts_last_disabled_revision": revision - 1
+        });
+        assert_eq!(
+            store.observe_records(id, [partial]),
+            Err(Error::InvalidRevision)
+        );
+        store = restart(&store);
+    }
+    let mut repaired = json!({
+        "type": "guild", "guild_id": id, "dashboard_revision": 11,
+        "dashboard_changed_sections": ["tts", "birthday"],
+        "dashboard_section_revisions": {"tts": 11, "birthday": 11},
+        "tts_enabled": true, "tts_last_disabled_revision": 8
+    });
+    assert_eq!(
+        store.observe_records(id, [repaired.clone()]),
+        Err(Error::InvalidRevision)
+    );
+    assert_suspended(&store, &seven, &control);
+    repaired["tts_last_disabled_revision"] = json!(10);
+    assert_eq!(store.observe_records(id, [repaired]).unwrap().len(), 2);
+    assert_eq!(store.voice(id).unwrap().tts_last_disabled_revision, 10);
+}
+
+#[test]
+fn first_coherent_snapshot_after_a_failed_load_creates_no_old_effects() {
+    let id = GUILD.parse().unwrap();
+    let mut store = Store::default();
+    let mut first = json!({
+        "type": "guild", "guild_id": id, "dashboard_revision": 9,
+        "dashboard_changed_sections": ["tts"],
+        "dashboard_section_revisions": {"tts": 9}, "tts_enabled": true
+    });
+    assert_eq!(
+        store.observe_records(id, [first.clone()]),
+        Err(Error::InvalidRevision)
+    );
+    let mut store = restart(&store);
+    first["dashboard_revision"] = json!(10);
+    first["dashboard_section_revisions"]["birthday"] = json!(10);
+    first["dashboard_changed_sections"] = json!(["birthday"]);
+    assert_eq!(
+        store.observe_records(id, [first.clone()]),
+        Err(Error::InvalidRevision)
+    );
+    assert_eq!(store.voice(id), Err(Error::Suspended));
+    assert!(store.get(id).is_none());
+    first["tts_last_disabled_revision"] = json!(8);
+    assert!(store.observe_records(id, [first]).unwrap().is_empty());
+    assert_eq!(store.voice(id).unwrap().tts_revision(), 9);
+    assert!(store.pending(id).is_empty());
+}
+
+#[test]
+fn impossible_or_foreign_marks_do_not_force_a_cut_on_a_clean_repair() {
+    for (enabled, stamp, cut) in [(true, 8, 8), (false, 8, 9), (false, 99, 8)] {
+        let (mut store, seven, control) = baseline(json!({"tts": 7}));
+        let id = seven.guild_id;
+        let partial = json!({
+            "type": "guild", "guild_id": id, "dashboard_revision": 8,
+            "dashboard_changed_sections": ["tts", "birthday"],
+            "dashboard_section_revisions": {"tts": stamp},
+            "tts_enabled": enabled, "tts_last_disabled_revision": cut
+        });
+        let mut foreign = partial.clone();
+        foreign["guild_id"] = json!(control.guild_id);
+        foreign["dashboard_section_revisions"]["tts"] = json!(8);
+        foreign["tts_enabled"] = json!(false);
+        foreign["tts_last_disabled_revision"] = json!(8);
+        assert!(store.observe_records(id, [foreign, partial]).is_err());
+        let mut store = restart(&store);
+        assert_suspended(&store, &seven, &control);
+        let clean = json!({
+            "type": "guild", "guild_id": id, "dashboard_revision": 8,
+            "dashboard_changed_sections": ["tts", "birthday"],
+            "dashboard_section_revisions": {"tts": 8, "birthday": 8},
+            "tts_enabled": true, "tts_last_disabled_revision": 0
+        });
+        assert_eq!(store.observe_records(id, [clean]).unwrap().len(), 2);
+        assert_eq!(store.voice(id).unwrap().tts_last_disabled_revision, 0);
         assert_control(&store, &control);
     }
 }
