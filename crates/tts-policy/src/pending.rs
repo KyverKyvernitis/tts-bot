@@ -106,6 +106,9 @@ impl PendingQueue {
     pub fn len(&self) -> usize {
         self.items.len()
     }
+    pub fn is_empty(&self) -> bool {
+        self.items.is_empty()
+    }
     pub fn tokens(&self) -> Vec<u64> {
         self.items.iter().map(|e| e.token).collect()
     }
@@ -165,8 +168,10 @@ mod tests {
     #[test]
     fn duplicate_never_evicts_and_failure_is_atomic() {
         let mut q = PendingQueue::new(2).unwrap();
+        assert!(q.is_empty());
         q.admit(vec![e(1, "a", "same"), e(2, "b", "other")])
             .unwrap();
+        assert!(!q.is_empty());
         assert_eq!(
             q.admit(vec![e(3, "c", "same")]).unwrap()["deduplicated"],
             true

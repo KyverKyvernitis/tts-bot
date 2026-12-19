@@ -658,11 +658,9 @@ pub fn split_text(raw: &str, escaped: bool, limit: usize, max_parts: usize) -> V
             let sentence = boundaries
                 .iter()
                 .copied()
-                .filter(|b| *b <= cut && *b >= minimum)
-                .last();
-            let word = (start..=cut.min(chars.len() - 1))
-                .filter(|i| chars[*i] == ' ' && *i >= minimum)
-                .last();
+                .rfind(|b| *b <= cut && *b >= minimum);
+            let word =
+                (start..=cut.min(chars.len() - 1)).rfind(|i| chars[*i] == ' ' && *i >= minimum);
             if let Some(s) = sentence.or(word) {
                 cut = s;
             }
