@@ -113,7 +113,7 @@ fn wire(d: &Dispatch) -> (Command, Admission) {
         deadline_ms: d.deadline_ms,
         action: Action::Play {
             text: audio.text.clone(),
-            engine: audio.requested_engine.clone(),
+            engine: audio.effective_engine.clone(),
             voice: audio.voice.clone(),
             format: audio.format.clone(),
             group: d.part.group.clone(),

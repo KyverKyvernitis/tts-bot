@@ -58,7 +58,8 @@ impl Suspension {
         global: u64,
         announced: impl Iterator<Item = &'a str>,
         stamps: impl Iterator<Item = (&'a str, u64)>,
-        tts: Option<(bool, u64)>,
+        enabled: Option<bool>,
+        cut: Option<u64>,
     ) {
         self.global = self.global.max(global);
         let known = previous.map_or(0, |doc| doc.dashboard_revision);
@@ -78,12 +79,12 @@ impl Suspension {
                 }
             }
         }
-        // Não inferir um corte do salto global. A evidência de TTS precisa
-        // ser possível por si só, mesmo que outra seção esteja incompleta.
-        if let Some((enabled, cut)) = tts {
+        // A ausência do booleano não apaga uma marca explícita. Somente
+        // um valor ligado observado contradiz um corte na própria seção.
+        if let Some(cut) = cut {
             if cut <= known
                 || cut > tts_revision
-                || (enabled && cut == tts_revision)
+                || (enabled == Some(true) && cut == tts_revision)
                 || (previous.is_some_and(|doc| !doc.tts_enabled) && cut == known + 1)
             {
                 return;
@@ -104,8 +105,10 @@ impl Suspension {
                 .dashboard_section_revisions
                 .iter()
                 .map(|(s, &r)| (s.as_str(), r)),
-            (document.enabled_present || !document.tts_enabled)
-                .then_some((document.tts_enabled, document.tts_last_disabled_revision)),
+            document.enabled_present.then_some(document.tts_enabled),
+            document
+                .cut_present
+                .then_some(document.tts_last_disabled_revision),
         );
     }
 
@@ -144,10 +147,14 @@ impl Suspension {
                 .into_iter()
                 .flatten()
                 .filter_map(|(name, rev)| Some((name.as_str(), rev.as_u64()?)));
-            let tts = record["tts_enabled"]
-                .as_bool()
-                .zip(record["tts_last_disabled_revision"].as_u64());
-            floor.record(previous, global, announced, stamps, tts);
+            floor.record(
+                previous,
+                global,
+                announced,
+                stamps,
+                record["tts_enabled"].as_bool(),
+                record["tts_last_disabled_revision"].as_u64(),
+            );
         }
         typed.or(legacy).unwrap_or_else(|| Self {
             global: known,
