@@ -1,6 +1,5 @@
-//! Laboratório isolado de #26. Não abre sockets, banco ou dispositivo de áudio.
-//! Oito controles de #32 (7854165197), quatro regressões de #42 (7855110031)
-//! e duas verificações de Atlas sobre os mesmos tipos públicos.
+//! Laboratório isolado de #26. Testes com dados sintéticos e relógio simulado.
+//! A fila e o executor não enviam áudio nem abrem conexões.
 
 use osaka_music::{
     admission::{Admission, QueueState},
@@ -659,85 +658,100 @@ fn store_to_queue_to_executor() {
 #[test]
 fn orion_section_floor_after_restart() {
     use osaka_store::{Error, GuildDocument, Store};
-    use serde_json::{json, to_value, from_value};
+    use serde_json::{from_value, json, to_value};
     let seven = GuildDocument::from_records([json!({
         "type":"guild","guild_id":S.guild_id.to_string(),
         "dashboard_revision":7,"dashboard_section_revisions":{"tts":7},
         "tts_enabled":true,"tts_last_disabled_revision":0
-    })]).unwrap();
+    })])
+    .unwrap();
     let id = seven.guild_id;
-    let nine = seven.advance(7,"tts",Some(false)).unwrap()
-        .advance(8,"tts",Some(true)).unwrap();
-    let ten = nine.advance(9,"birthday",None).unwrap();
+    let nine = seven
+        .advance(7, "tts", Some(false))
+        .unwrap()
+        .advance(8, "tts", Some(true))
+        .unwrap();
+    let ten = nine.advance(9, "birthday", None).unwrap();
     let mut partial = to_value(&nine).unwrap();
-    partial.as_object_mut().unwrap().remove("tts_last_disabled_revision");
+    partial
+        .as_object_mut()
+        .unwrap()
+        .remove("tts_last_disabled_revision");
     let mut st = Store::default();
     st.observe(seven).unwrap();
-    assert!(st.observe_records(id,[partial]).is_err());
+    assert!(st.observe_records(id, [partial]).is_err());
     st = from_value(to_value(st).unwrap()).unwrap();
     let mut stale = to_value(&ten).unwrap();
     stale["dashboard_section_revisions"]["tts"] = json!(7);
     stale["tts_last_disabled_revision"] = json!(0);
-    let _ = st.observe_records(id,[stale]);
+    let _ = st.observe_records(id, [stale]);
     assert_eq!(st.voice(id), Err(Error::Suspended));
-    let keys = st.observe_records(id,[to_value(ten).unwrap()]).unwrap();
-    assert_eq!(keys.len(),2);
-    assert_eq!(st.voice(id).unwrap().tts_last_disabled_revision,8);
+    let keys = st.observe_records(id, [to_value(ten).unwrap()]).unwrap();
+    assert_eq!(keys.len(), 2);
+    assert_eq!(st.voice(id).unwrap().tts_last_disabled_revision, 8);
 }
 
 #[test]
 fn orion_lost_frame_then_cut() {
-    let (mut q,mut m) = start(5);
-    q.admit(ON,batch(2,2,"B")).unwrap();
-    q.admit(ON,batch(3,3,"C")).unwrap();
-    prepare(&mut q,2,"B");
-    let d = send(&mut q,&mut m,ON,play(2,"fb"),100);
-    let (c,a) = wire(&d);
-    assert!(!q.consume_first_frame(ON,&d,103,|| {
-        assert_eq!(m.consume_reserved(&c,a,state(ON,0),103),Ok(true));
-        false // o quadro saiu, mas a confirmação não chegou à fila
-    }).unwrap());
+    let (mut q, mut m) = start(5);
+    q.admit(ON, batch(2, 2, "B")).unwrap();
+    q.admit(ON, batch(3, 3, "C")).unwrap();
+    prepare(&mut q, 2, "B");
+    let d = send(&mut q, &mut m, ON, play(2, "fb"), 100);
+    let (c, a) = wire(&d);
+    assert!(!q
+        .consume_first_frame(ON, &d, 103, || {
+            assert_eq!(m.consume_reserved(&c, a, state(ON, 0), 103), Ok(true));
+            false // o quadro saiu, mas a confirmação não chegou à fila
+        })
+        .unwrap());
     q.lost_response("c2");
     m.lose_response(&c).unwrap();
     q.observe(BACK).unwrap();
-    assert_eq!(m.observe_queue(S,state(BACK,0)).unwrap(),None);
-    m.report(&c,proof(&c,M::Completed)).unwrap();
-    assert_eq!(m.starts(&c),1);
-    assert_eq!(settle(&mut q,&m,&c),Q::Completed);
-    assert_eq!(q.queue().discarded(),&[3]);
-    assert!(q.admit(BACK,batch(4,4,"D")).unwrap().accepted);
-    next(&mut q,&mut m,BACK);
+    assert_eq!(m.observe_queue(S, state(BACK, 0)).unwrap(), None);
+    m.report(&c, proof(&c, M::Completed)).unwrap();
+    assert_eq!(m.starts(&c), 1);
+    assert_eq!(settle(&mut q, &m, &c), Q::Completed);
+    assert_eq!(q.queue().discarded(), &[3]);
+    assert!(q.admit(BACK, batch(4, 4, "D")).unwrap().accepted);
+    next(&mut q, &mut m, BACK);
 }
 
 #[test]
 fn orion_current_ids() {
-    let (mut q,_) = start(3);
-    q.admit(ON,batch(2,2,"B")).unwrap();
-    prepare(&mut q,2,"B");
-    let mut p = play(2,"1111111122224333b444555555555555");
+    let (mut q, _) = start(3);
+    q.admit(ON, batch(2, 2, "B")).unwrap();
+    prepare(&mut q, 2, "B");
+    let mut p = play(2, "1111111122224333b444555555555555");
     p.command_id = "1234567812344678a123456789abcdef".into();
-    let d = q.dispatch(ON,p,100,90000).unwrap().unwrap();
-    let (mut c,a) = wire(&d);
-    for worker in ["phone-x-01234567","phone-core-phone-worker-01234567"] {
+    let d = q.dispatch(ON, p, 100, 90000).unwrap().unwrap();
+    let (mut c, a) = wire(&d);
+    for worker in ["phone-x-01234567", "phone-core-phone-worker-01234567"] {
         c.origin.worker_id = worker.into();
         let mut m = Playback::default();
-        assert!(m.claim(S,c.origin.clone()));
-        m.observe_queue(S,state(ON,0)).unwrap();
-        assert_eq!(m.submit_via(&c,Wire::Current,Some(a),100),Ok(Decision::Accepted));
+        assert!(m.claim(S, c.origin.clone()));
+        m.observe_queue(S, state(ON, 0)).unwrap();
+        assert_eq!(
+            m.submit_via(&c, Wire::Current, Some(a), 100),
+            Ok(Decision::Accepted)
+        );
     }
 }
 
 #[test]
 fn orion_executor_stale_after_invalid() {
-    let (mut q,mut m) = start(4);
-    q.admit(ON,batch(2,2,"B")).unwrap();
-    prepare(&mut q,2,"B");
-    let d = send(&mut q,&mut m,ON,play(2,"fb"),100);
-    let (c,a) = wire(&d);
-    let bad = QueueState {last_disabled:0,..state(OFF,0)};
-    assert!(m.observe_queue(S,bad).is_err());
-    let _ = m.consume_reserved(&c,a,state(ON,0),103);
-    assert_eq!(m.starts(&c),0);
+    let (mut q, mut m) = start(4);
+    q.admit(ON, batch(2, 2, "B")).unwrap();
+    prepare(&mut q, 2, "B");
+    let d = send(&mut q, &mut m, ON, play(2, "fb"), 100);
+    let (c, a) = wire(&d);
+    let bad = QueueState {
+        last_disabled: 0,
+        ..state(OFF, 0)
+    };
+    assert!(m.observe_queue(S, bad).is_err());
+    let _ = m.consume_reserved(&c, a, state(ON, 0), 103);
+    assert_eq!(m.starts(&c), 0);
 }
 
 // Atlas, #26. A fila e o executor devem concordar antes de alterar a sessão.
@@ -781,12 +795,75 @@ fn atlas_synthesis_must_match_the_authorized_engine_before_playing() {
             // A recusa pode ocorrer na síntese ou antes do consumo.
             if synthesized.is_ok() {
                 let consumed = q.consume_first_frame(ON, &d, 103, || {
-                    matches!(m.consume_reserved(&cmd, admission, state(ON, 0), 103), Ok(true))
+                    matches!(
+                        m.consume_reserved(&cmd, admission, state(ON, 0), 103),
+                        Ok(true)
+                    )
                 });
                 assert!(!matches!(consumed, Ok(true)));
             }
             assert_eq!(m.starts(&cmd), 0);
             assert_eq!(q.queue().current(), None);
+        }
+    }
+}
+
+// A escolha já foi autorizada antes de preparar o áudio. O nome observado
+// vem separadamente do executor, inclusive quando houve divergência.
+#[test]
+fn authorized_engine_and_observed_engine_are_independent() {
+    for observed in [Some("gtts"), Some("edge"), None] {
+        let (mut q, mut m) = start(3);
+        assert!(q.admit(ON, batch(2, 2, "B")).unwrap().accepted);
+        assert_eq!(q.reserve(), Some(2));
+        let speech = Speech {
+            text: "B".into(),
+            requested_engine: "edge".into(),
+            effective_engine: "gtts".into(),
+            voice: "pt".into(),
+            format: "mp3".into(),
+        };
+        assert!(q.prepare_speech(2, speech).unwrap());
+        let d = q.dispatch(ON, play(2, "fb"), 100, 90_000).unwrap().unwrap();
+        let (cmd, admission) = wire(&d);
+        let Action::Play {
+            engine,
+            voice,
+            format,
+            ..
+        } = &cmd.action
+        else {
+            panic!("expected a play command");
+        };
+        assert_eq!(d.speech.as_ref().unwrap().requested_engine, "edge");
+        assert_eq!(
+            (engine.as_str(), voice.as_str(), format.as_str()),
+            ("gtts", "pt", "mp3")
+        );
+        assert_eq!(
+            m.submit_via(&cmd, Wire::Current, Some(admission), 100),
+            Ok(Decision::Accepted)
+        );
+        if let Some(actual) = observed {
+            assert_eq!(m.synthesized(&cmd, actual, 101).is_ok(), actual == "gtts");
+        }
+        let result = m.progress(&cmd).unwrap().effective_engine.clone();
+        let mut called = false;
+        let started = q
+            .consume_synthesized(ON, &d, 102, result.as_deref().unwrap_or(""), || {
+                called = true;
+                m.consume_reserved(&cmd, admission, state(ON, 0), 102)
+                    .unwrap()
+            })
+            .unwrap();
+        let authorized = observed == Some("gtts");
+        assert_eq!((called, started), (authorized, authorized));
+        assert_eq!(m.starts(&cmd), u32::from(authorized));
+        if authorized {
+            finish(&mut q, &mut m, &d, M::Completed);
+        } else {
+            assert_eq!(q.revocation(), Some(&d));
+            assert!(!q.resolve_dispatch(&d, Q::Completed));
         }
     }
 }

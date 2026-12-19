@@ -92,9 +92,9 @@ fn admitted() -> (Playback, Command) {
 #[test]
 fn synthesis_and_packet_telemetry_cannot_substitute_for_a_mixer_frame() {
     let (mut state, cmd) = admitted();
-    state.synthesized(&cmd, "effective", 1).unwrap();
+    state.synthesized(&cmd, "piper", 1).unwrap();
     let progress = state.progress(&cmd).unwrap();
-    assert_eq!(progress.effective_engine.as_deref(), Some("effective"));
+    assert_eq!(progress.effective_engine.as_deref(), Some("piper"));
     assert!(!progress.first_frame && !progress.first_packet && !progress.audio_received);
     assert_eq!(state.starts(&cmd), 0);
     // Deliver independent telemetry out of order to test the counting rule.
@@ -406,24 +406,52 @@ fn insufficient_transport_budget_does_not_reserve_the_slot() {
 }
 
 #[test]
-fn legacy_id_overflow_cannot_leave_a_reservation_behind() {
+fn compact_legacy_ids_do_not_bypass_input_limits_or_leak_reservations() {
     let mut cmd = play();
     cmd.command_id = "x".repeat(96);
+    cmd.tts_request_id = "r".repeat(80);
     let mut state = Playback::default();
     assert!(state.claim(cmd.scope, cmd.origin.clone()));
-    assert!(cmd.current_fields(0).is_err());
+    for invalid in [
+        Command {
+            command_id: "x".repeat(97),
+            ..cmd.clone()
+        },
+        Command {
+            tts_request_id: "r".repeat(81),
+            ..cmd.clone()
+        },
+    ] {
+        assert!(invalid.current_fields(0).is_err());
+        for wire in [Wire::Current, Wire::V1] {
+            assert_eq!(
+                state.submit_via(&invalid, wire, None, 0),
+                Err(Reject::Invalid)
+            );
+            assert_eq!(state.active(cmd.scope), None);
+            assert_eq!(state.progress(&invalid), None);
+        }
+    }
+
+    // Only the expanded keys exceed the limits. Both wires share the original journal.
+    let fields = cmd.current_fields(0).unwrap();
+    assert!(fields["command_id"].as_str().unwrap().starts_with("c1-"));
+    assert!(fields["tts_request_id"]
+        .as_str()
+        .unwrap()
+        .starts_with("r1-"));
     assert_eq!(
         state.submit_via(&cmd, Wire::Current, None, 0),
-        Err(Reject::Invalid)
-    );
-    assert_eq!(state.active(cmd.scope), None);
-    assert_eq!(state.progress(&cmd), None);
-    // This ID fits v1 because the scope travels in separate fields.
-    assert_eq!(
-        state.submit_via(&cmd, Wire::V1, None, 0),
         Ok(Decision::Accepted)
     );
     assert_eq!(state.first_frame(&cmd, 1), Ok(true));
+    let proof = result(&cmd, Outcome::Completed, Some(true));
+    state.report(&cmd, proof.clone()).unwrap();
+    assert_eq!(
+        state.submit_via(&cmd, Wire::V1, None, 2),
+        Ok(Decision::Replay(Some(proof)))
+    );
+    assert_eq!(state.starts(&cmd), 1);
 }
 
 #[test]

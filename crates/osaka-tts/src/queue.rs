@@ -79,9 +79,17 @@ pub struct Admission {
     pub evicted: Vec<u64>,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Phase {
+    Preparing,
+    Ready,
+    /// The executor was asked to consume a frame and may already have done so.
+    AwaitingReceipt,
+}
+
 struct Reservation {
     token: u64,
-    ready: bool,
+    phase: Phase,
 }
 
 pub struct GuildQueue {
@@ -171,14 +179,26 @@ impl GuildQueue {
         Ok(state.enabled && !self.cancelling)
     }
 
+    /// Detach a revoked reservation, but count only a proven discard. After
+    /// invoking the consumer, the attempt owns reconciliation with the origin.
+    /// A late result must never rewrite an already delivered cut receipt.
+    fn revoke_if(&mut self, matches: impl FnOnce(&Self, u64) -> bool) -> Option<u64> {
+        let r = self.reservation.as_ref()?;
+        if !matches(self, r.token) {
+            return None;
+        }
+        let discarded = (r.phase != Phase::AwaitingReceipt).then_some(r.token);
+        self.reservation = None;
+        discarded
+    }
+
     /// A reservation is already outside PendingQueue. Release it first, then
     /// drain the invalid prefix. Stamps are monotonic because admission is fenced.
     fn discard_invalid(&mut self, cut: u64) {
-        let invalid = |stamp: Stamp| {
-            stamp.admission_revision < cut || stamp.queue_generation != self.generation
-        };
-        if let Some(token) = self.reserved().filter(|t| invalid(self.items[t].stamp)) {
-            self.reservation = None;
+        let generation = self.generation;
+        let invalid =
+            |stamp: Stamp| stamp.admission_revision < cut || stamp.queue_generation != generation;
+        if let Some(token) = self.revoke_if(|q, t| invalid(q.items[&t].stamp)) {
             self.discarded.push(token);
         }
         if let Some(queue) = &mut self.pending {
@@ -260,13 +280,12 @@ impl GuildQueue {
             self.items.extend(items);
             // A reservation no longer counts toward capacity, but cannot play
             // as an orphan if the native policy evicted the rest of its group.
-            if let Some(reserved) = self.reserved().filter(|&t| {
+            if let Some(reserved) = self.revoke_if(|q, t| {
                 admission
                     .evicted
                     .first()
-                    .is_some_and(|&first| self.same_group(t, first))
+                    .is_some_and(|&first| q.same_group(t, first))
             }) {
-                self.reservation = None;
                 admission.evicted.insert(0, reserved);
                 admission.dropped_count += 1;
             }
@@ -292,23 +311,41 @@ impl GuildQueue {
             .pending_signature = None;
         self.reservation = Some(Reservation {
             token,
-            ready: false,
+            phase: Phase::Preparing,
         });
         Some(token)
     }
 
-    pub fn prepared(&mut self, token: u64) -> bool {
+    fn transition(&mut self, token: u64, from: Phase, to: Phase) -> bool {
         if let Some(r) = &mut self.reservation {
-            if r.token == token && !r.ready {
-                r.ready = true;
+            if r.token == token && r.phase == from {
+                r.phase = to;
                 return true;
             }
         }
         false
     }
 
+    pub fn prepared(&mut self, token: u64) -> bool {
+        self.transition(token, Phase::Preparing, Phase::Ready)
+    }
+
+    /// Enter only after a successful can_start, immediately before consumption.
+    pub(super) fn await_receipt(&mut self, token: u64) -> bool {
+        self.transition(token, Phase::Ready, Phase::AwaitingReceipt)
+    }
+
+    /// Requires proof of no frame. A cut or replacement leaves nothing to retry.
+    pub(super) fn restore_after_non_start(&mut self, token: u64) -> bool {
+        self.transition(token, Phase::AwaitingReceipt, Phase::Ready)
+    }
+
     pub fn abort_reservation(&mut self, token: u64) -> bool {
-        if self.reserved() != Some(token) {
+        if !self
+            .reservation
+            .as_ref()
+            .is_some_and(|r| r.token == token && r.phase != Phase::AwaitingReceipt)
+        {
             return false;
         }
         self.discard_group(token);
@@ -321,8 +358,7 @@ impl GuildQueue {
         let Some(first) = self.items.get(&token).map(|item| item.first_token) else {
             return;
         };
-        if let Some(t) = self.reserved().filter(|&t| self.same_group(t, first)) {
-            self.reservation = None;
+        if let Some(t) = self.revoke_if(|q, t| q.same_group(t, first)) {
             self.discarded.push(t);
         }
         let Some(queue) = &mut self.pending else {
@@ -367,7 +403,7 @@ impl GuildQueue {
             && self
                 .reservation
                 .as_ref()
-                .is_some_and(|r| r.token == token && r.ready))
+                .is_some_and(|r| r.token == token && r.phase == Phase::Ready))
     }
 
     /// The first consumed frame, not the completion of synthesis, starts speech.
@@ -497,6 +533,120 @@ mod tests {
             group: group.into(),
             signature: token.to_string(),
         }
+    }
+
+    fn ready_pair() -> GuildQueue {
+        let mut q = GuildQueue::new(2).unwrap();
+        q.admit(ON, vec![item(2, "f1"), item(3, "f1")]).unwrap();
+        assert_eq!(q.reserve(), Some(2));
+        assert!(!q.await_receipt(2));
+        assert!(q.prepared(2));
+        q
+    }
+
+    #[test]
+    fn a_cut_counts_only_proven_discards_even_on_replay() {
+        let back = Snapshot {
+            revision: 9,
+            tts_revision: 9,
+            last_disabled: 8,
+            ..ON
+        };
+        for attempted in [false, true] {
+            let mut q = ready_pair();
+            if attempted {
+                assert!(q.await_receipt(2));
+            }
+            let receipt = q.observe(back).unwrap();
+            assert_eq!(
+                receipt.discarded,
+                if attempted { vec![3] } else { vec![2, 3] }
+            );
+            assert!(q.admit(back, vec![item(4, "f1")]).unwrap().accepted);
+            assert_eq!(q.reserve(), Some(4));
+            assert!(q.prepared(4));
+            assert!(!q.restore_after_non_start(2));
+            assert!(!q.release_reservation(2));
+            q.discard_group(2);
+            assert_eq!(q.observe(back).unwrap(), receipt);
+            assert_eq!(q.discarded(), receipt.discarded);
+            assert_eq!(q.reserved(), Some(4));
+        }
+    }
+
+    #[test]
+    fn clear_cancel_and_eviction_do_not_charge_an_uncertain_frame() {
+        let mut q = ready_pair();
+        assert!(q.await_receipt(2));
+        assert_eq!(q.clear(), None);
+        assert_eq!(q.discarded(), &[3]);
+        assert_eq!(q.reserved(), None);
+        assert!(!q.restore_after_non_start(2));
+
+        let mut q = ready_pair();
+        assert!(q.await_receipt(2));
+        q.admit(ON, vec![item(4, "d")]).unwrap();
+        q.discard_group(2);
+        assert_eq!(q.discarded(), &[3]);
+        assert_eq!(q.reserved(), None);
+        assert_eq!(q.pending(), [4]);
+
+        let mut q = ready_pair();
+        assert!(q.await_receipt(2));
+        let added = q.admit(ON, vec![item(4, "d"), item(5, "d")]).unwrap();
+        assert_eq!(added.evicted, [3]);
+        assert_eq!(added.dropped_count, 1);
+        assert_eq!(q.discarded(), &[3]);
+        assert_eq!(q.reserved(), None);
+        assert_eq!(q.pending(), [4, 5]);
+    }
+
+    #[test]
+    fn eviction_of_another_group_preserves_the_uncertain_reservation() {
+        let mut q = GuildQueue::new(2).unwrap();
+        q.admit(ON, vec![item(2, "b"), item(3, "c")]).unwrap();
+        assert_eq!(q.reserve(), Some(2));
+        assert!(q.prepared(2));
+        assert!(q.await_receipt(2));
+        let added = q.admit(ON, vec![item(4, "d"), item(5, "d")]).unwrap();
+        assert_eq!(added.evicted, [3]);
+        assert_eq!(q.discarded(), &[3]);
+        assert_eq!(q.reserved(), Some(2));
+        assert!(q.restore_after_non_start(2));
+        assert!(q.try_start(ON, 2).unwrap());
+        assert_eq!(q.pending(), [4, 5]);
+    }
+
+    #[test]
+    fn only_proof_of_non_start_can_rearm_an_uncertain_reservation() {
+        let mut q = ready_pair();
+        assert!(!q.await_receipt(3));
+        assert!(q.await_receipt(2));
+        assert!(!q.await_receipt(2));
+        assert!(!q.prepared(2));
+        assert!(!q.abort_reservation(2));
+        assert!(!q.try_start(ON, 2).unwrap());
+        assert!(!q.restore_after_non_start(3));
+        assert!(q.restore_after_non_start(2));
+        assert!(!q.restore_after_non_start(2));
+        assert!(q.can_start(ON, 2).unwrap());
+        assert!(q.await_receipt(2));
+        q.commit_start(2);
+        assert_eq!(q.current(), Some(2));
+        assert_eq!(q.pending(), [3]);
+        assert!(q.discarded().is_empty());
+    }
+
+    #[test]
+    fn terminal_receipt_releases_only_the_matching_reservation_once() {
+        let mut q = ready_pair();
+        assert!(q.await_receipt(2));
+        assert!(!q.release_reservation(3));
+        assert!(q.release_reservation(2));
+        assert_eq!(q.reserve(), Some(3));
+        assert!(!q.release_reservation(2));
+        assert_eq!(q.reserved(), Some(3));
+        assert!(q.discarded().is_empty());
     }
 
     #[test]

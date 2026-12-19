@@ -3,7 +3,7 @@ name = "osaka-retest"
 version = "0.1.0"
 edition = "2021"
 publish = false
-description = "Testes de integração offline da rodada 2 do Osaka"
+description = "Testes de integração offline dos comparadores do Osaka"
 
 [dev-dependencies]
 osaka-music = { path = "../osaka-music" }

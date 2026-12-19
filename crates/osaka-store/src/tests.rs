@@ -116,12 +116,53 @@ fn missing_section_stamp_allows_a_corrected_read_at_the_same_revision() {
     for (old, next) in [(seven, eight.clone()), (eight, nine)] {
         let mut incomplete = old.clone();
         incomplete.dashboard_revision = next.dashboard_revision;
+        // Só os carimbos faltam. A lista deve anunciar a seção desta escrita.
+        incomplete.dashboard_changed_sections = next.dashboard_changed_sections.clone();
         assert_eq!(store.observe(incomplete), Err(Error::InvalidRevision));
         assert_eq!(store.get(old.guild_id), Some(&old));
         let keys = store.observe(next.clone()).unwrap();
         assert_eq!(keys.len(), 1);
         assert_eq!(keys[0].revision, next.dashboard_revision);
     }
+}
+
+#[test]
+fn an_announced_change_cannot_be_dropped_by_a_different_section_at_the_same_revision() {
+    let mut store = Store::default();
+    let eight = initial().advance(7, "birthday", None).unwrap();
+    let id = eight.guild_id;
+    store.observe(eight.clone()).unwrap();
+    let mut incomplete = eight.clone();
+    // A lista anuncia aniversário em 9, mas o carimbo ainda é o da 8.
+    incomplete.dashboard_revision = 9;
+    assert_eq!(store.observe(incomplete), Err(Error::InvalidRevision));
+    let forms = eight.advance(8, "forms", None).unwrap();
+    assert_eq!(store.observe(forms), Err(Error::InvalidRevision));
+    assert_eq!(store.get(id), Some(&eight));
+    assert_eq!(store.voice(id), Err(Error::Suspended));
+    assert!(store.pending(id).is_empty());
+    let both = eight
+        .advance_sections(8, &["birthday", "forms"], None)
+        .unwrap();
+    assert_eq!(store.observe(both.clone()).unwrap().len(), 2);
+    assert_eq!(store.voice(id), Ok(&both));
+}
+
+#[test]
+fn a_saved_global_only_suspension_still_requires_its_original_revision() {
+    let mut store = Store::default();
+    let seven = initial();
+    let id = seven.guild_id;
+    store.observe(seven.clone()).unwrap();
+    let mut saved = serde_json::to_value(store).unwrap();
+    saved["suspended"][id.get().to_string()] = json!(9);
+    let mut restored: Store = serde_json::from_value(saved).unwrap();
+    let eight = seven.advance(7, "birthday", None).unwrap();
+    assert!(restored.observe(eight.clone()).unwrap().is_empty());
+    assert_eq!(restored.voice(id), Err(Error::Suspended));
+    let nine = eight.advance(8, "forms", None).unwrap();
+    assert_eq!(restored.observe(nine.clone()).unwrap().len(), 2);
+    assert_eq!(restored.voice(id), Ok(&nine));
 }
 
 #[test]

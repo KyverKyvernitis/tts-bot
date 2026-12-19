@@ -26,12 +26,15 @@ pub struct Play {
     pub command_id: String,
 }
 
-/// Input and observed synthesis identity for one prepared part. A valid
+/// Input and authorized synthesis identity for one prepared part. A valid
 /// fallback on the first part fixes the voice for the remaining parts.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Speech {
     pub text: String,
+    /// The original choice, retained for comparison even after a fallback.
     pub requested_engine: String,
+    /// Send this authorized engine to the executor. The observed engine
+    /// must come independently from the synthesis result.
     pub effective_engine: String,
     pub voice: String,
     pub format: String,
@@ -68,11 +71,21 @@ pub enum Outcome {
     Unknown,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Frame {
+    Sent,
+    /// Transmission uncertain, but the local gate has never opened.
+    SendUnconfirmed,
+    /// The gate opened once. The executor may already have played the frame.
+    AwaitingReceipt,
+    Confirmed,
+    /// A terminal non-start, or a confirmed revocation before the gate opened.
+    NotStarted,
+}
+
 struct Attempt {
     sent: Dispatch,
-    // A lost result of the consumption step must not run that step again.
-    consumption_attempted: bool,
-    first_frame_observed: bool,
+    frame: Frame,
     outcome: Option<Outcome>,
 }
 
@@ -91,8 +104,7 @@ pub struct Comparator {
 
 fn check_id(value: &str, limit: usize) -> Result<(), String> {
     if value.is_empty()
-        || value.trim() != value
-        || value.chars().any(char::is_control)
+        || value.chars().any(|c| c.is_whitespace() || c.is_control())
         || value.chars().count() > limit
     {
         return Err("invalid or lossy identifier".into());
@@ -161,6 +173,11 @@ impl Comparator {
     }
 
     pub fn admit(&mut self, snapshot: Snapshot, entries: Vec<Entry>) -> Result<Admission, String> {
+        // The group crosses the same wire as the request and command IDs.
+        // Reject the entire batch before reconcile can change the queue.
+        for entry in &entries {
+            check_id(&entry.group, usize::MAX)?;
+        }
         if self.cancelling.is_some() {
             // Reconciling a snapshot cannot acknowledge an outstanding cancel.
             return self.queue.admit(snapshot, Vec::new());
@@ -314,8 +331,7 @@ impl Comparator {
             id.clone(),
             Attempt {
                 sent: sent.clone(),
-                consumption_attempted: false,
-                first_frame_observed: false,
+                frame: Frame::Sent,
                 outcome: Some(Outcome::Unknown),
             },
         );
@@ -323,15 +339,38 @@ impl Comparator {
         Ok(Some(sent))
     }
 
-    /// Revalidate the exact attempt and call the executor while exclusively
-    /// holding the queue. A prepared buffer or a send is never a first frame.
-    /// Call once when the source is ready. A missing confirmation requires a
-    /// receipt from the original executor before any further attempt.
+    /// For a queue-only trace or an executor that checks the actual synthesis
+    /// inside the callback. Call consume_synthesized when the observation is
+    /// available separately. A send alone never confirms a first frame.
     pub fn consume_first_frame(
         &mut self,
         snapshot: Snapshot,
         sent: &Dispatch,
         now_ms: u64,
+        consume: impl FnOnce() -> bool,
+    ) -> Result<bool, String> {
+        self.consume(snapshot, sent, now_ms, None, consume)
+    }
+
+    /// Check the observed engine against the authorized choice, including an
+    /// explicit fallback. Voice, format and text belong to the exact dispatch.
+    pub fn consume_synthesized(
+        &mut self,
+        snapshot: Snapshot,
+        sent: &Dispatch,
+        now_ms: u64,
+        observed_engine: &str,
+        consume: impl FnOnce() -> bool,
+    ) -> Result<bool, String> {
+        self.consume(snapshot, sent, now_ms, Some(observed_engine), consume)
+    }
+
+    fn consume(
+        &mut self,
+        snapshot: Snapshot,
+        sent: &Dispatch,
+        now_ms: u64,
+        observed_engine: Option<&str>,
         consume: impl FnOnce() -> bool,
     ) -> Result<bool, String> {
         let id = &sent.play.command_id;
@@ -340,7 +379,7 @@ impl Comparator {
         };
         if self.active.as_ref() != Some(id)
             || &attempt.sent != sent
-            || attempt.consumption_attempted
+            || attempt.frame != Frame::Sent
             || self.cancelling.is_some()
             || self.preferred.is_some()
             || !self.queue.can_start(snapshot, sent.play.token)?
@@ -351,23 +390,42 @@ impl Comparator {
             self.queue.abort_reservation(sent.play.token);
             return Ok(false);
         }
-        attempt.consumption_attempted = true;
+        if let Some(observed) = observed_engine {
+            let observed = tts_policy::normalize_engine(&observed.into(), "");
+            if !sent
+                .speech
+                .as_ref()
+                .is_some_and(|s| s.effective_engine == observed)
+            {
+                // This source cannot play. Revoke it and require the origin's
+                // receipt before advancing, even on a later untyped callback.
+                self.queue.abort_reservation(sent.play.token);
+                return Ok(false);
+            }
+        }
+        // Record both sides of the handoff before the only call capable of
+        // starting audio. A lost answer cannot turn B back into a pending item.
+        if !self.queue.await_receipt(sent.play.token) {
+            return Ok(false);
+        }
+        attempt.frame = Frame::AwaitingReceipt;
         if !consume() {
             return Ok(false);
         }
         // Exclusive access prevents any intervening cut or substitution.
         self.queue.commit_start(sent.play.token);
-        attempt.first_frame_observed = true;
+        attempt.frame = Frame::Confirmed;
         attempt.outcome = None;
         Ok(true)
     }
 
-    /// Deliver this revocation to the origin before accepting another play.
-    /// No local queue event alone proves what happened on the executor.
+    /// Revoke only unsounded dispatches whose gate never opened. After an
+    /// unconfirmed consumption the origin must report what actually happened.
     pub fn revocation(&self) -> Option<&Dispatch> {
         let a = self.attempts.get(self.active.as_ref()?)?;
-        (!a.first_frame_observed && self.queue.reserved() != Some(a.sent.play.token))
-            .then_some(&a.sent)
+        (matches!(a.frame, Frame::Sent | Frame::SendUnconfirmed)
+            && self.queue.reserved() != Some(a.sent.play.token))
+        .then_some(&a.sent)
     }
 
     pub fn outcome(&self, command_id: &str) -> Option<Outcome> {
@@ -376,12 +434,10 @@ impl Comparator {
 
     pub fn first_frame(&self, command_id: &str) -> Option<bool> {
         let attempt = self.attempts.get(command_id)?;
-        if attempt.first_frame_observed {
-            Some(true)
-        } else if attempt.outcome == Some(Outcome::FailedBeforeStart) {
-            Some(false)
-        } else {
-            None
+        match attempt.frame {
+            Frame::Confirmed => Some(true),
+            Frame::NotStarted => Some(false),
+            _ => None,
         }
     }
 
@@ -390,7 +446,9 @@ impl Comparator {
             return None;
         }
         let attempt = self.attempts.get_mut(command_id)?;
-        attempt.consumption_attempted = true;
+        if attempt.frame == Frame::Sent {
+            attempt.frame = Frame::SendUnconfirmed;
+        }
         attempt.outcome = Some(Outcome::Unknown);
         Some(attempt.sent.origin.clone())
     }
@@ -426,6 +484,27 @@ impl Comparator {
         self.resolve_for(self.guild_id, origin, command_id, tts_request_id, outcome)
     }
 
+    /// For a receipt accompanied by its complete original dispatch. A
+    /// modified part, token, attempt number or synthesis is a different play.
+    pub fn resolve_dispatch(&mut self, sent: &Dispatch, outcome: Outcome) -> bool {
+        if !self
+            .attempts
+            .get(&sent.play.command_id)
+            .is_some_and(|a| a.sent == *sent)
+        {
+            return false;
+        }
+        self.resolve_for(
+            sent.guild_id,
+            &sent.origin,
+            &sent.play.command_id,
+            &sent.play.tts_request_id,
+            outcome,
+        )
+    }
+
+    /// After the origin validates its receipt, the unique command ID selects
+    /// exactly one attempt. A retry always has its own command ID.
     pub fn resolve_for(
         &mut self,
         guild_id: u64,
@@ -444,24 +523,45 @@ impl Comparator {
             return false;
         }
         match outcome {
-            Outcome::FailedBeforeStart if !attempt.first_frame_observed => (),
-            Outcome::Completed | Outcome::Partial if !revoked => {
-                if attempt.first_frame_observed {
-                    if !self.queue.settle_current(token) {
-                        return false;
-                    }
-                } else {
-                    // A terminal receipt may be the first proof of playback,
-                    // but can never revive a discarded reservation.
-                    if self.queue.suspended() || !self.queue.release_reservation(token) {
-                        return false;
-                    }
-                    attempt.first_frame_observed = true;
+            Outcome::FailedBeforeStart if attempt.frame != Frame::Confirmed => {
+                // A cut may already have detached this reservation. Never
+                // restore a token that no longer belongs to the attempt.
+                if attempt.frame == Frame::AwaitingReceipt {
+                    self.queue.restore_after_non_start(token);
                 }
+                attempt.frame = Frame::NotStarted;
+            }
+            Outcome::Completed | Outcome::Partial if !revoked => {
+                match attempt.frame {
+                    Frame::Confirmed => {
+                        if !self.queue.settle_current(token) {
+                            return false;
+                        }
+                    }
+                    Frame::AwaitingReceipt => {
+                        // A verified terminal can confirm an earlier start
+                        // across a cut or clear. This never promotes a token.
+                        self.queue.release_reservation(token);
+                    }
+                    Frame::Sent | Frame::SendUnconfirmed => {
+                        // Legacy traces may supply a terminal directly, but
+                        // only while the original reservation is still valid.
+                        if self.queue.suspended() || !self.queue.release_reservation(token) {
+                            return false;
+                        }
+                    }
+                    Frame::NotStarted => return false,
+                }
+                attempt.frame = Frame::Confirmed;
             }
             Outcome::Cancelled => {
-                if attempt.first_frame_observed && !self.queue.settle_current(token) {
+                if attempt.frame == Frame::Confirmed && !self.queue.settle_current(token) {
                     return false;
+                }
+                // Cancellation alone cannot tell whether a frame was heard.
+                // This requires both a closed gate and the origin's proof.
+                if revoked {
+                    attempt.frame = Frame::NotStarted;
                 }
             }
             _ => return false,

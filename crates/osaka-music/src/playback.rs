@@ -100,6 +100,26 @@ struct Session {
     active: Option<String>,
 }
 
+/// A validated, still-pending attempt and the slot it occupies.
+struct Pending<'a> {
+    entry: &'a mut Entry,
+    active: &'a mut Option<String>,
+    gate: &'a Gate,
+}
+
+impl Pending<'_> {
+    // Only the absence of any output evidence at the owner permits a retry.
+    // Keep the source occupied if a packet may already have escaped.
+    fn fail_before_frame(self) {
+        if !self.entry.progress.output_observed() {
+            self.entry.record(Outcome::FailedBeforeStart, Some(false));
+            *self.active = None;
+        } else if !self.entry.progress.first_frame {
+            self.entry.interrupt();
+        }
+    }
+}
+
 impl Session {
     fn original(&self, cmd: &Command) -> Result<&Entry, Reject> {
         let entry = self.journal.get(&cmd.command_id).ok_or(Reject::Stale)?;
@@ -182,7 +202,15 @@ impl Session {
     }
 
     fn check_part(&self, cmd: &Command, admission: Admission, now_ms: u64) -> Result<(), Reject> {
-        let Action::Play { group, part, .. } = &cmd.action else {
+        let Action::Play {
+            group,
+            part,
+            engine,
+            voice,
+            format,
+            ..
+        } = &cmd.action
+        else {
             return Err(Reject::Invalid);
         };
         let previous = self
@@ -194,12 +222,17 @@ impl Session {
             let Action::Play {
                 group: old_group,
                 part: old_part,
+                engine: old_engine,
+                voice: old_voice,
+                format: old_format,
                 ..
             } = &prev.command.action
             else {
                 return Err(Reject::Conflict);
             };
-            if group != old_group || !self.gate.permits(prev.admission) {
+            if (group, engine, voice, format) != (old_group, old_engine, old_voice, old_format)
+                || !self.gate.permits(prev.admission)
+            {
                 return Err(Reject::Conflict);
             }
             retry = self.retryable(&prev.command, now_ms)
@@ -476,7 +509,7 @@ impl Playback {
             .admit(cmd, wire, admission, now_ms)
     }
 
-    fn pending(&mut self, cmd: &Command, now_ms: u64) -> Result<&mut Progress, Reject> {
+    fn pending(&mut self, cmd: &Command, now_ms: u64) -> Result<Pending<'_>, Reject> {
         let s = self
             .sessions
             .get_mut(&cmd.scope)
@@ -489,57 +522,77 @@ impl Playback {
             || s.active.as_ref() != Some(&cmd.tts_request_id)
             || s.cancelled.contains(&cmd.tts_request_id)
             || entry.receipt.is_some()
-            || (!entry.progress.first_frame && !s.gate.permits(entry.admission))
         {
             return Err(Reject::Stale);
         }
+        let pending = Pending {
+            entry: s.journal.get_mut(&cmd.command_id).ok_or(Reject::Stale)?,
+            active: &mut s.active,
+            gate: &s.gate,
+        };
         if cmd.remaining_ms(now_ms) == 0 {
-            if !entry.progress.output_observed() {
-                s.journal
-                    .get_mut(&cmd.command_id)
-                    .ok_or(Reject::Stale)?
-                    .record(Outcome::FailedBeforeStart, Some(false));
-                s.active = None;
-            } else if !entry.progress.first_frame {
-                s.journal
-                    .get_mut(&cmd.command_id)
-                    .ok_or(Reject::Stale)?
-                    .interrupt();
-            }
+            pending.fail_before_frame();
             return Err(Reject::Expired);
         }
-        Ok(&mut s
-            .journal
-            .get_mut(&cmd.command_id)
-            .ok_or(Reject::Stale)?
-            .progress)
+        Ok(pending)
     }
 
+    /// Compare what actually produced the audio with the engine authorized
+    /// for this command. A fallback must be selected before dispatch.
     pub fn synthesized(&mut self, play: &Command, engine: &str, now_ms: u64) -> Result<(), Reject> {
-        if engine.trim().is_empty() {
+        let Action::Play {
+            engine: selected, ..
+        } = &play.action
+        else {
             return Err(Reject::Invalid);
-        }
-        let p = self.pending(play, now_ms)?;
-        if p.effective_engine.as_deref().is_some_and(|e| e != engine) {
-            return Err(Reject::Conflict);
+        };
+        let pending = self.pending(play, now_ms)?;
+        let p = &mut pending.entry.progress;
+        if engine != selected {
+            // A mismatch before the frame invalidates this attempt, even if
+            // the caller ignores the error or later supplies a matching name.
+            // Late telemetry cannot undo a frame already consumed.
+            if !p.first_frame {
+                p.effective_engine = Some(engine.into());
+                pending.fail_before_frame();
+            }
+            return Err(if engine.trim().is_empty() {
+                Reject::Invalid
+            } else {
+                Reject::Conflict
+            });
         }
         p.effective_engine = Some(engine.into());
         Ok(())
     }
 
     pub fn first_packet(&mut self, play: &Command, now_ms: u64) -> Result<(), Reject> {
-        self.pending(play, now_ms)?.first_packet = true;
+        self.pending(play, now_ms)?.entry.progress.first_packet = true;
         Ok(())
     }
 
     pub fn audio_received(&mut self, play: &Command, now_ms: u64) -> Result<(), Reject> {
-        self.pending(play, now_ms)?.audio_received = true;
+        self.pending(play, now_ms)?.entry.progress.audio_received = true;
         Ok(())
     }
 
     pub fn first_frame(&mut self, play: &Command, now_ms: u64) -> Result<bool, Reject> {
-        let progress = self.pending(play, now_ms)?;
-        Ok(!std::mem::replace(&mut progress.first_frame, true))
+        // A suspended queue forbids a start. It must not hide telemetry from
+        // the current attempt while waiting for the corrected snapshot.
+        let pending = self.pending(play, now_ms)?;
+        let entry = pending.entry;
+        if !entry.progress.first_frame && !pending.gate.permits(entry.admission) {
+            return Err(Reject::Stale);
+        }
+        let Action::Play { engine, .. } = &play.action else {
+            return Err(Reject::Invalid);
+        };
+        match entry.progress.effective_engine.as_ref() {
+            Some(observed) if observed != engine => return Err(Reject::Conflict),
+            None if entry.admission.token.is_some() => return Err(Reject::Stale),
+            _ => {}
+        }
+        Ok(!std::mem::replace(&mut entry.progress.first_frame, true))
     }
 
     /// Run inside the queue's exclusive first-frame callback. Check the
@@ -554,11 +607,16 @@ impl Playback {
     ) -> Result<bool, Reject> {
         let s = self.sessions.get(&play.scope).ok_or(Reject::Stale)?;
         if admission.token.is_none()
+            || s.uncertain
             || s.owner.as_ref() != Some(&play.origin)
             || s.active.as_ref() != Some(&play.tts_request_id)
             || s.latest.get(&play.tts_request_id) != Some(&play.command_id)
-            || s.original(play)?.admission != admission
+            || s.cancelled.contains(&play.tts_request_id)
         {
+            return Err(Reject::Stale);
+        }
+        let entry = s.original(play)?;
+        if entry.admission != admission || entry.receipt.is_some() {
             return Err(Reject::Stale);
         }
         self.observe_queue(play.scope, snapshot)?;

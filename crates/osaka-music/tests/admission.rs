@@ -77,7 +77,11 @@ fn completed(cmd: &Command) -> Receipt {
 }
 
 fn reserved(model: &mut Playback, cmd: &Command, token: u64) -> Result<Decision, Reject> {
-    model.submit_via(cmd, Wire::Current, Some(ON.admission(Some(token))), 0)
+    let decision = model.submit_via(cmd, Wire::Current, Some(ON.admission(Some(token))), 0)?;
+    if decision == Decision::Accepted {
+        model.synthesized(cmd, "gtts", 0)?;
+    }
+    Ok(decision)
 }
 
 #[test]
@@ -122,6 +126,7 @@ fn sent_b_cannot_start_after_a_cut_even_if_the_observer_skipped_revision_eight()
                 model.submit_via(&d, Wire::V1, Some(AGAIN.admission(Some(4))), 105),
                 Ok(Decision::Accepted)
             );
+            model.synthesized(&d, "gtts", 105).unwrap();
             assert_eq!(model.first_frame(&d, 106), Ok(true));
         }
     }
@@ -375,4 +380,160 @@ fn panel_toggle_preserves_music_and_history_in_both_frame_orders() {
         assert_eq!(model.music(SCOPE), Some(&before));
         assert_eq!(model.starts(&cmd), u32::from(frame_first));
     }
+}
+
+#[test]
+fn a_reservation_needs_observed_synthesis_even_through_the_direct_callback() {
+    for wire in [Wire::Current, Wire::V1] {
+        let mut model = setup();
+        let cmd = part(1);
+        let a = ON.admission(Some(1));
+        assert_eq!(
+            model.submit_via(&cmd, wire, Some(a), 0),
+            Ok(Decision::Accepted)
+        );
+        assert_eq!(model.first_frame(&cmd, 1), Err(Reject::Stale));
+        assert_eq!(model.consume_reserved(&cmd, a, ON, 1), Err(Reject::Stale));
+        assert_eq!(model.starts(&cmd), 0);
+        assert_eq!(model.receipt(&cmd), None);
+
+        let mut swapped = cmd.clone();
+        if let Action::Play { voice, .. } = &mut swapped.action {
+            *voice = "other".into();
+        }
+        assert_eq!(
+            model.synthesized(&swapped, "gtts", 2),
+            Err(Reject::Conflict)
+        );
+        assert_eq!(model.progress(&cmd).unwrap().effective_engine, None);
+        model.synthesized(&cmd, "gtts", 3).unwrap();
+        assert_eq!(model.consume_reserved(&cmd, a, ON, 4), Ok(true));
+        assert_eq!(model.synthesized(&cmd, "edge", 5), Err(Reject::Conflict));
+        assert_eq!(
+            model.progress(&cmd).unwrap().effective_engine.as_deref(),
+            Some("gtts")
+        );
+        assert_eq!(model.consume_reserved(&cmd, a, ON, 6), Ok(false));
+        assert_eq!(model.starts(&cmd), 1);
+    }
+}
+
+#[test]
+fn an_engine_mismatch_cannot_be_ignored_relabelled_or_replayed() {
+    let a = ON.admission(Some(1));
+    for stamp in [Some(a), None] {
+        for (actual, error) in [("edge", Reject::Conflict), (" ", Reject::Invalid)] {
+            let mut model = setup();
+            let cmd = part(1);
+            model.submit_via(&cmd, Wire::Current, stamp, 0).unwrap();
+            assert_eq!(model.synthesized(&cmd, actual, 1), Err(error));
+            assert_eq!(
+                model.progress(&cmd).unwrap().effective_engine.as_deref(),
+                Some(actual)
+            );
+            assert!(model.synthesized(&cmd, "gtts", 2).is_err());
+            assert!(model.first_frame(&cmd, 3).is_err());
+            assert!(model.consume_reserved(&cmd, a, ON, 3).is_err());
+            assert!(model.report(&cmd, completed(&cmd)).is_err());
+            let failure = model.receipt(&cmd).unwrap().clone();
+            failure.validate().unwrap();
+            assert_eq!(failure.outcome, Outcome::FailedBeforeStart);
+            assert_eq!(model.active(SCOPE), None);
+            assert_eq!(model.starts(&cmd), 0);
+            model.restart().unwrap();
+            assert_eq!(
+                model.submit_via(&cmd, Wire::Current, stamp, 4),
+                Ok(Decision::Replay(Some(failure)))
+            );
+            assert!(model.can_retry(&cmd, 5));
+            let retry = Command {
+                command_id: "retry".into(),
+                ..cmd.clone()
+            };
+            model.submit_via(&retry, Wire::Current, stamp, 5).unwrap();
+            assert!(model.synthesized(&cmd, "edge", 6).is_err());
+            model.synthesized(&retry, "gtts", 6).unwrap();
+            assert_eq!(model.first_frame(&retry, 7), Ok(true));
+            assert_eq!((model.starts(&cmd), model.starts(&retry)), (0, 1));
+        }
+    }
+}
+
+#[test]
+fn a_conflicting_second_observation_after_a_packet_cannot_prove_non_start() {
+    let mut model = setup();
+    let cmd = part(1);
+    reserved(&mut model, &cmd, 1).unwrap();
+    model.first_packet(&cmd, 1).unwrap();
+    assert_eq!(model.synthesized(&cmd, "edge", 2), Err(Reject::Conflict));
+    assert_eq!(
+        model.consume_reserved(&cmd, ON.admission(Some(1)), ON, 3),
+        Err(Reject::Stale)
+    );
+    let receipt = model.receipt(&cmd).unwrap();
+    assert_eq!(
+        (receipt.outcome, receipt.first_frame_observed),
+        (Outcome::Unknown, None)
+    );
+    assert_eq!(model.starts(&cmd), 0);
+    assert_eq!(model.active(SCOPE), Some("f1"));
+    assert!(!model.can_retry(&cmd, 4));
+    // Evidence from the original executor still settles an uncertain play.
+    model.report(&cmd, completed(&cmd)).unwrap();
+    assert_eq!(model.starts(&cmd), 1);
+    assert!(!model.can_retry(&cmd, 5));
+}
+
+#[test]
+fn the_first_part_fixes_the_authorized_voice_engine_and_format() {
+    let mut model = setup();
+    let first = part(1);
+    reserved(&mut model, &first, 1).unwrap();
+    assert_eq!(model.first_frame(&first, 1), Ok(true));
+    model.report(&first, completed(&first)).unwrap();
+    for change in ["engine", "voice", "format"] {
+        let mut second = part(2);
+        let Action::Play {
+            engine,
+            voice,
+            format,
+            ..
+        } = &mut second.action
+        else {
+            unreachable!()
+        };
+        match change {
+            "engine" => *engine = "edge".into(),
+            "voice" => *voice = "other".into(),
+            _ => *format = "wav".into(),
+        }
+        assert_eq!(reserved(&mut model, &second, 2), Err(Reject::Conflict));
+        assert_eq!(model.progress(&second), None);
+    }
+    assert_eq!(reserved(&mut model, &part(2), 2), Ok(Decision::Accepted));
+    assert_eq!(
+        model.consume_reserved(&part(2), ON.admission(Some(2)), ON, 2),
+        Ok(true)
+    );
+}
+
+#[test]
+fn a_suspension_blocks_playout_but_cannot_hide_conflicting_synthesis() {
+    let mut model = setup();
+    let cmd = part(1);
+    reserved(&mut model, &cmd, 1).unwrap();
+    let bad = QueueState {
+        last_disabled: 0,
+        ..OFF
+    };
+    assert_eq!(model.observe_queue(SCOPE, bad), Err(Reject::Invalid));
+    assert_eq!(model.synthesized(&cmd, "edge", 2), Err(Reject::Conflict));
+    let corrected = QueueState { revision: 8, ..ON };
+    model.observe_queue(SCOPE, corrected).unwrap();
+    assert_eq!(model.first_frame(&cmd, 3), Err(Reject::Stale));
+    assert_eq!(model.starts(&cmd), 0);
+    assert_eq!(
+        model.receipt(&cmd).unwrap().outcome,
+        Outcome::FailedBeforeStart
+    );
 }

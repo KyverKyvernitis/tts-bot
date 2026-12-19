@@ -172,7 +172,7 @@ fn worker_generation_command_and_request_have_unambiguous_boundaries() {
 }
 
 #[test]
-fn expanded_limits_are_inclusive_only_on_legacy_wire() {
+fn current_compacts_only_the_overflowing_key_after_validating_local_ids() {
     let mut exact = play(BOT, GUILD, "A");
     let command_room = 96 - exact.transport_id().unwrap().chars().count();
     let request_room = 80 - exact.transport_request_id().unwrap().chars().count();
@@ -183,42 +183,51 @@ fn expanded_limits_are_inclusive_only_on_legacy_wire() {
     assert_eq!(wire["tts_request_id"].as_str().unwrap().chars().count(), 80);
     let reply = LegacyAgent::default().dispatch(&wire);
     assert!(reply.normalize(&exact).unwrap().matches(&exact));
-    let mut state = Playback::default();
-    assert!(state.claim(exact.scope, exact.origin.clone()));
-    for command_too_long in [true, false] {
+    for (compact, unchanged, prefix) in [
+        ("command_id", "tts_request_id", "c1-"),
+        ("tts_request_id", "command_id", "r1-"),
+    ] {
         let mut over = exact.clone();
-        if command_too_long {
+        if compact == "command_id" {
             over.command_id.push('x');
         } else {
             over.tts_request_id.push('x');
         }
-        assert_eq!(
-            over.validate_route(Wire::Current, 0),
-            Err(RouteError::Invalid)
-        );
-        assert!(over.current_fields(0).is_err());
+        let fields = over.current_fields(0).unwrap();
+        assert!(fields[compact].as_str().unwrap().starts_with(prefix));
+        assert_eq!(fields[unchanged], wire[unchanged]);
+        let reply = LegacyAgent::default().dispatch(&fields);
+        assert!(reply.normalize(&over).unwrap().matches(&over));
+        assert!(reply.normalize(&exact).is_err());
+        assert_eq!(over.validate_route(Wire::Current, 0), Ok(90_000));
         assert_eq!(over.validate_route(Wire::V1, 0), Ok(90_000));
-        assert_eq!(
-            state.submit_via(&over, Wire::Current, None, 0),
-            Err(Reject::Invalid)
-        );
-        assert_eq!(state.progress(&over), None);
-        assert_eq!(state.active(over.scope), None);
     }
-    assert_eq!(state.submit(&exact, 0), Ok(Decision::Accepted));
     let local_max = Command {
         command_id: "c".repeat(96),
         tts_request_id: "r".repeat(80),
         ..exact
     };
-    assert!(local_max.transport_id().is_err());
-    assert!(local_max.transport_request_id().is_err());
-    let mut v1 = Playback::default();
-    assert!(v1.claim(local_max.scope, local_max.origin.clone()));
-    assert_eq!(
-        v1.submit_via(&local_max, Wire::V1, None, 0),
-        Ok(Decision::Accepted)
-    );
+    let mut too_many_command_chars = local_max.clone();
+    too_many_command_chars.command_id.push('x');
+    let mut too_many_request_chars = local_max.clone();
+    too_many_request_chars.tts_request_id.push('x');
+    for wire in [Wire::Current, Wire::V1] {
+        let mut state = Playback::default();
+        assert!(state.claim(local_max.scope, local_max.origin.clone()));
+        for invalid in [&too_many_command_chars, &too_many_request_chars] {
+            assert!(invalid.current_fields(0).is_err());
+            assert_eq!(
+                state.submit_via(invalid, wire, None, 0),
+                Err(Reject::Invalid)
+            );
+            assert_eq!(state.progress(invalid), None);
+            assert_eq!(state.active(invalid.scope), None);
+        }
+        assert_eq!(
+            state.submit_via(&local_max, wire, None, 0),
+            Ok(Decision::Accepted)
+        );
+    }
 }
 
 #[test]

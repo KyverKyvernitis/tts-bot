@@ -233,6 +233,7 @@ fn replay(suite: &Suite, case: &Case) -> Value {
                         state.submit_via(&play, Wire::Current, Some(stamp), now),
                         Ok(Decision::Accepted)
                     );
+                    state.synthesized(&play, "test", now).unwrap();
                     assert_eq!(state.consume_reserved(&play, stamp, queue, now), Ok(true));
                     plays.insert(id, play);
                 }
