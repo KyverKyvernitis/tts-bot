@@ -1,0 +1,6 @@
+[package]
+name = "osaka-discord"
+version = "0.1.0"
+edition = "2021"
+description = "Comparador offline de despacho de eventos do Discord"
+publish = false
