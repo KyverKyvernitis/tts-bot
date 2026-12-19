@@ -19,7 +19,7 @@ export function registerDashboardApiMutationRoutes({
       sendNoStoreJson(res, 429, { ok: false, error: "rate_limited" });
       return;
     }
-    const auth = await requireDashboardAccess(req, res, sessionService);
+    const auth = await requireDashboardAccess(req, res, sessionService, "write");
     if (!auth) return;
     try {
       const updates = req.body && typeof req.body.updates === "object" && !Array.isArray(req.body.updates)

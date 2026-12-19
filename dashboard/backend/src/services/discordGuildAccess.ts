@@ -21,13 +21,18 @@ const DASHBOARD_ACCESS_CACHE_MS = 15_000;
 const MAX_SHORT_CACHE_ENTRIES = 2_000;
 const dashboardAccessCache = new Map<string, ShortCacheEntry<{ ok: boolean; reason: string }>>();
 
-async function hasGuildAdminPermission(guildId: string, userId: string): Promise<{ ok: boolean; reason: string }> {
+async function hasGuildAdminPermission(guildId: string, userId: string, mode: "read" | "write"): Promise<{ ok: boolean; reason: string }> {
   if (dashboardAllowedOwners().has(userId)) return { ok: true, reason: "owner_env" };
 
   const now = Date.now();
   const cacheKey = `${guildId}:${userId}`;
-  const cached = getShortCacheValue(dashboardAccessCache, cacheKey, now);
-  if (cached) return cached;
+  if (mode === "read") {
+    const cached = getShortCacheValue(dashboardAccessCache, cacheKey, now);
+    if (cached) return cached;
+  } else {
+    // Se a consulta falhar, a autorização anterior também deixa de valer.
+    dashboardAccessCache.delete(cacheKey);
+  }
 
   const remember = (value: { ok: boolean; reason: string }) => {
     setShortCacheValue(dashboardAccessCache, cacheKey, value, DASHBOARD_ACCESS_CACHE_MS, { now, maxEntries: MAX_SHORT_CACHE_ENTRIES });
@@ -78,7 +83,12 @@ export async function verifyDashboardInviteAccess(
   return { ok: true, status: 200, reason: "manageable_guild" };
 }
 
-export async function verifyDashboardAccess(accessToken: string, guildId: string, knownUser?: DiscordUserIdentity | null): Promise<DashboardAccessResult> {
+export async function verifyDashboardAccess(
+  accessToken: string,
+  guildId: string,
+  knownUser?: DiscordUserIdentity | null,
+  mode: "read" | "write" = "read",
+): Promise<DashboardAccessResult> {
   if (!accessToken) return { ok: false, status: 401, user: null, reason: "missing_access_token" };
   if (!/^\d{15,25}$/.test(guildId)) return { ok: false, status: 400, user: null, reason: "invalid_guild_id" };
 
@@ -89,7 +99,7 @@ export async function verifyDashboardAccess(accessToken: string, guildId: string
     return { ok: false, status: 401, user: null, reason: `user_fetch_failed_${me.status}` };
   }
 
-  const permission = await hasGuildAdminPermission(guildId, me.user.id);
+  const permission = await hasGuildAdminPermission(guildId, me.user.id, mode);
   if (!permission.ok) {
     return { ok: false, status: 403, user: me.user, reason: permission.reason };
   }
