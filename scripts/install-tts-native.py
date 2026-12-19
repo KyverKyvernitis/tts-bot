@@ -199,11 +199,34 @@ def read_pointer(path, root):
             raise ValueError("native release pointer must be a symlink")
         return None
     value = os.readlink(path)
-    resolved = path.resolve(strict=True)
-    releases = root / "releases"
-    if resolved.parent != releases.resolve() or not re.fullmatch(r"[0-9a-f]{64}", resolved.name):
-        raise ValueError("native release pointer escapes release root")
+    release_directory(root, value)
     return value
+
+
+def pointer_id(value):
+    if not isinstance(value, str) or not re.fullmatch(r"releases/[0-9a-f]{64}", value):
+        raise ValueError("invalid native release pointer")
+    return Path(value).name
+
+
+def release_directory(root, value):
+    directory = root / "releases" / pointer_id(value)
+    if directory.parent.is_symlink() or directory.is_symlink() or not directory.is_dir():
+        raise ValueError("invalid native release directory")
+    return directory
+
+
+def release_id(manifest):
+    return hashlib.sha256(json.dumps(manifest, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+
+
+def verified_manifest(root, value):
+    directory = release_directory(root, value)
+    manifest, _, _ = load_manifest(directory / "manifest.json")
+    if value != "releases/" + release_id(manifest):
+        raise ValueError("installed native manifest does not match its release")
+    verify_release(directory, manifest)
+    return manifest
 
 
 class UnixHTTP(http.client.HTTPConnection):
@@ -258,23 +281,73 @@ def health_check(directory, manifest):
                 process.wait(timeout=3)
 
 
-def recover(root):
-    journal = root / "transaction.json"
-    if not journal.exists():
+def read_record(path):
+    try:
+        info = path.lstat()
+    except FileNotFoundError:
+        return None
+    if not stat.S_ISREG(info.st_mode) or info.st_size > MAX_MANIFEST_BYTES:
+        raise ValueError(f"invalid native {path.name}")
+    data = json.loads(path.read_text("utf-8"))
+    if not isinstance(data, dict) or data.get("schema") != SCHEMA:
+        raise ValueError(f"unknown native {path.name}")
+    return data
+
+
+def verify_selection(root, current, previous, status):
+    if current is None:
+        if previous is not None or status is not None:
+            raise ValueError("incomplete native installation")
         return
-    state = json.loads(journal.read_text("utf-8"))
-    if state.get("schema") != SCHEMA:
-        raise ValueError("unknown interrupted native installation")
-    for key in ("current", "previous"):
-        value = state.get(key)
-        if value is not None:
-            candidate = (root / value).resolve(strict=True)
-            if candidate.parent != (root / "releases").resolve() or not re.fullmatch(r"[0-9a-f]{64}", candidate.name):
-                raise ValueError("invalid interrupted native release pointer")
-    replace_link(root / "current", state.get("current"))
-    replace_link(root / "previous", state.get("previous"))
+    manifest = verified_manifest(root, current)
+    if (status is None or status.get("ok") is not True or status.get("release") != pointer_id(current)
+            or status.get("version") != manifest["version"] or status.get("target") != manifest["target"]
+            or type(status.get("restart_required")) is not bool or not isinstance(status.get("health"), dict)):
+        raise ValueError("native status does not match the selected release")
+    if previous is not None:
+        if previous == current or verified_manifest(root, previous)["target"] != manifest["target"]:
+            raise ValueError("invalid previous native release")
+
+
+def close_transaction(root, state, current, previous, status):
+    journal = root / "transaction.json"
+    published = read_record(root / "status.json")
+    if (published != status or read_record(journal) != state or read_pointer(root / "current", root) != current
+            or read_pointer(root / "previous", root) != previous):
+        raise ValueError("inconsistent native installation transaction")
+    verify_selection(root, current, previous, published)
+    # Recovery may have observed a rename before the interrupted directory sync.
+    sync_directory(root)
     journal.unlink()
     sync_directory(root)
+
+
+def recover(root):
+    state = read_record(root / "transaction.json")
+    if state is None:
+        return
+    if set(state) != {"schema", "current", "previous"}:
+        raise ValueError("invalid interrupted native installation")
+    old, backup = state["current"], state["previous"]
+    if backup is not None:
+        pointer_id(backup)  # Its files are needed only when rolling back.
+        if old is None or old == backup:
+            raise ValueError("invalid interrupted native release pair")
+    current = read_pointer(root / "current", root)
+    previous = read_pointer(root / "previous", root)
+    status = read_record(root / "status.json")
+    # Publishing status after the functional check commits the selection.
+    # Before that point the original status is still available for rollback.
+    if status is None or (old is not None and status.get("release") == pointer_id(old)):
+        if previous not in (old, backup):
+            raise ValueError("unexpected native backup during rollback")
+        verify_selection(root, old, backup, status)
+        replace_link(root / "current", old)
+        replace_link(root / "previous", backup)
+        current, previous = old, backup
+    elif previous != old:
+        raise ValueError("native backup does not match interrupted installation")
+    close_transaction(root, state, current, previous, status)
 
 
 def install(source, root, *, target=None, manifest_sha256=None, check=health_check):
@@ -289,13 +362,18 @@ def install(source, root, *, target=None, manifest_sha256=None, check=health_che
     releases.mkdir(exist_ok=True, mode=0o700)
     if releases.is_symlink():
         raise ValueError("native releases root cannot be a symlink")
-    identity = hashlib.sha256(json.dumps(manifest, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+    identity = release_id(manifest)
+    relative = "releases/" + identity
     final = releases / identity
     with (root / "install.lock").open("a+") as lock:
         fcntl.flock(lock.fileno(), fcntl.LOCK_EX)
         recover(root)
         old_current = read_pointer(root / "current", root)
         old_previous = read_pointer(root / "previous", root)
+        status = read_record(root / "status.json")
+        verify_selection(root, old_current, old_previous, status)
+        if status is not None and status["target"] != manifest["target"]:
+            raise ValueError("native artifact target mismatch")
         if final.is_symlink() or final.exists() and not final.is_dir():
             raise ValueError("native release directory must not be a symlink/file")
         if not final.exists():
@@ -327,30 +405,25 @@ def install(source, root, *, target=None, manifest_sha256=None, check=health_che
             finally:
                 if staging.exists():
                     shutil.rmtree(staging)
-        verify_release(final, manifest)
-        atomic_json(root / "transaction.json", {"schema": SCHEMA, "current": old_current, "previous": old_previous})
-        transaction_closed = False
+        verified_manifest(root, relative)
+        state = {"schema": SCHEMA, "current": old_current, "previous": old_previous}
+        atomic_json(root / "transaction.json", state)
+        previous = old_previous
         try:
-            relative = str(Path("releases") / identity)
             if old_current and old_current != relative:
-                replace_link(root / "previous", old_current)
+                previous = old_current
+                replace_link(root / "previous", previous)
             replace_link(root / "current", relative)
             evidence = check(root / "current", manifest)
-            transaction_closed = True
+            if not isinstance(evidence, dict):
+                raise ValueError("missing native health evidence")
+            result = {"ok": True, "schema": SCHEMA, "release": identity, "target": manifest["target"],
+                      "version": manifest["version"], "health": evidence, "restart_required": True}
+            atomic_json(root / "status.json", result)
         except BaseException:
-            replace_link(root / "current", old_current)
-            replace_link(root / "previous", old_previous)
-            transaction_closed = True
+            recover(root)
             raise
-        finally:
-            # If even pointer restoration failed, retain the durable journal;
-            # the next installation must recover it before touching anything.
-            if transaction_closed:
-                (root / "transaction.json").unlink(missing_ok=True)
-                sync_directory(root)
-        result = {"ok": True, "schema": SCHEMA, "release": identity, "target": manifest["target"],
-                  "version": manifest["version"], "health": evidence, "restart_required": True}
-        atomic_json(root / "status.json", result)
+        close_transaction(root, state, relative, previous, result)
         return result
 
 
