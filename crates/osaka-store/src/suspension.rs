@@ -3,18 +3,18 @@
 use crate::{GuildDocument, GuildId};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
-#[serde(from = "Snapshot")]
+#[serde(from = "Snapshot", into = "Snapshot")]
 pub(super) struct Suspension {
     pub global: u64,
     sections: BTreeMap<String, u64>,
-    cut: u64,
+    cuts: BTreeSet<u64>,
 }
 
 // Os ensaios anteriores registravam só a revisão global de cada servidor.
-#[derive(Deserialize)]
+#[derive(Deserialize, Serialize)]
 #[serde(untagged)]
 enum Snapshot {
     Legacy(u64),
@@ -23,6 +23,8 @@ enum Snapshot {
         sections: BTreeMap<String, u64>,
         #[serde(default)]
         cut: u64,
+        #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+        other_cuts: BTreeSet<u64>,
     },
 }
 
@@ -37,16 +39,49 @@ impl From<Snapshot> for Suspension {
                 global,
                 sections,
                 cut,
-            } => Self {
-                global,
-                sections,
-                cut,
-            },
+                mut other_cuts,
+            } => {
+                if cut != 0 {
+                    other_cuts.insert(cut);
+                }
+                Self {
+                    global,
+                    sections,
+                    cuts: other_cuts,
+                }
+            }
+        }
+    }
+}
+
+impl From<Suspension> for Snapshot {
+    fn from(mut floor: Suspension) -> Self {
+        // Manter o limite efetivo no campo lido pelos ensaios anteriores.
+        let cut = floor.required_cut();
+        floor.cuts.remove(&cut);
+        Self::Current {
+            global: floor.global,
+            sections: floor.sections,
+            cut,
+            other_cuts: floor.cuts,
         }
     }
 }
 
 impl Suspension {
+    // Dois desligamentos precisam de uma revisão entre eles para religar.
+    // Avaliar por revisão, inclusive após juntar lotes. Se 9 e 10 chegaram
+    // antes de 8, a 8 invalida a 9 e torna a 10 possível novamente.
+    fn required_cut(&self) -> u64 {
+        self.cuts.iter().copied().fold(0, |last, next| {
+            if last == 0 || next - last >= 2 {
+                next
+            } else {
+                last
+            }
+        })
+    }
+
     fn require(&mut self, section: String, revision: u64) {
         let floor = self.sections.entry(section).or_default();
         *floor = (*floor).max(revision);
@@ -57,8 +92,9 @@ impl Suspension {
         previous: Option<&GuildDocument>,
         global: u64,
         announced: impl Iterator<Item = &'a str>,
-        stamps: impl Iterator<Item = (&'a str, u64)>,
-        tts: Option<(bool, u64)>,
+        stamps: impl Iterator<Item = (&'a str, Option<u64>)>,
+        enabled: Option<bool>,
+        cut: Option<u64>,
     ) {
         self.global = self.global.max(global);
         let known = previous.map_or(0, |doc| doc.dashboard_revision);
@@ -66,11 +102,18 @@ impl Suspension {
             return;
         }
         // A lista pode anunciar uma seção cujo carimbo individual ainda falta.
+        let mut announced_tts = false;
         for name in announced.filter(|name| !name.trim().is_empty()) {
+            announced_tts |= name == "tts";
             self.require(name.to_owned(), global);
         }
         let mut tts_revision = 0;
-        for (name, revision) in stamps {
+        let mut missing_or_old_tts = true;
+        for (name, stamp) in stamps {
+            if name == "tts" {
+                missing_or_old_tts = stamp.is_some_and(|revision| revision < global);
+            }
+            let Some(revision) = stamp else { continue };
             if revision > known && revision <= global && !name.trim().is_empty() {
                 self.require(name.to_owned(), revision);
                 if name == "tts" {
@@ -78,17 +121,20 @@ impl Suspension {
                 }
             }
         }
-        // Não inferir um corte do salto global. A evidência de TTS precisa
-        // ser possível por si só, mesmo que outra seção esteja incompleta.
-        if let Some((enabled, cut)) = tts {
+        // Um carimbo ausente, zerado ou atrasado exige confirmação quando
+        // anúncio, valor e marca coincidem. Um salto global sozinho não basta.
+        if missing_or_old_tts && announced_tts && enabled == Some(false) && cut == Some(global) {
+            tts_revision = global;
+        }
+        if let Some(cut) = cut {
             if cut <= known
                 || cut > tts_revision
-                || (enabled && cut == tts_revision)
+                || (enabled == Some(true) && cut == tts_revision)
                 || (previous.is_some_and(|doc| !doc.tts_enabled) && cut == known + 1)
             {
                 return;
             }
-            self.cut = self.cut.max(cut);
+            self.cuts.insert(cut);
         }
     }
 
@@ -103,9 +149,11 @@ impl Suspension {
             document
                 .dashboard_section_revisions
                 .iter()
-                .map(|(s, &r)| (s.as_str(), r)),
-            (document.enabled_present || !document.tts_enabled)
-                .then_some((document.tts_enabled, document.tts_last_disabled_revision)),
+                .map(|(s, &r)| (s.as_str(), Some(r))),
+            document.enabled_present.then_some(document.tts_enabled),
+            document
+                .cut_present
+                .then_some(document.tts_last_disabled_revision),
         );
     }
 
@@ -143,11 +191,15 @@ impl Suspension {
                 .as_object()
                 .into_iter()
                 .flatten()
-                .filter_map(|(name, rev)| Some((name.as_str(), rev.as_u64()?)));
-            let tts = record["tts_enabled"]
-                .as_bool()
-                .zip(record["tts_last_disabled_revision"].as_u64());
-            floor.record(previous, global, announced, stamps, tts);
+                .map(|(name, rev)| (name.as_str(), rev.as_u64()));
+            floor.record(
+                previous,
+                global,
+                announced,
+                stamps,
+                record["tts_enabled"].as_bool(),
+                record["tts_last_disabled_revision"].as_u64(),
+            );
         }
         typed.or(legacy).unwrap_or_else(|| Self {
             global: known,
@@ -157,14 +209,16 @@ impl Suspension {
 
     pub fn merge(&mut self, hints: Self) {
         self.global = self.global.max(hints.global);
-        self.cut = self.cut.max(hints.cut);
+        self.cuts.extend(hints.cuts);
         for (section, revision) in hints.sections {
             self.require(section, revision);
         }
     }
 
     pub fn covered_by(&self, document: &GuildDocument) -> bool {
-        document.tts_last_disabled_revision >= self.cut
+        let required = self.required_cut();
+        let cut = document.tts_last_disabled_revision;
+        (required == 0 || cut == required || cut.saturating_sub(required) >= 2)
             && self.sections.iter().all(|(section, &minimum)| {
                 document.section_revision(section) >= minimum
                     && (section != "tts" || document.cut_present)
