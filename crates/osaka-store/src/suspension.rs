@@ -75,10 +75,9 @@ impl From<Suspension> for Snapshot {
 }
 
 impl Suspension {
-    // O leitor antigo conserva o corte efetivo, mas pode perder outras
-    // marcas. Só o chamador conhece a procedência da cópia.
-    pub fn after_legacy_rewrite(&mut self) {
-        self.needs_confirmation |= !self.cuts.is_empty();
+    // O leitor antigo pode ter consumido eventos e removido todas as marcas.
+    pub fn require_confirmation(&mut self) {
+        self.needs_confirmation = true;
     }
 
     pub fn needs_confirmation(&self) -> bool {
