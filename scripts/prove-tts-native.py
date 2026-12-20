@@ -2,8 +2,9 @@
 """Exercise two trusted, prebuilt local workers in a disposable A -> B -> A installation.
 
 Supply the SHA-256 of each original manifest independently. Use a trusted local
-osaka-release binary. The proof is limited to private HTTP status requests.
-It uses a fresh cache and never requests speech or audio playback.
+osaka-release binary. By default the proof uses private HTTP status requests.
+Use --cache to exercise only private cache reads and writes on each serving child.
+No mode requests provider synthesis or audio playback.
 """
 
 import argparse
@@ -97,11 +98,8 @@ def worker_identity(process, directory, manifest):
         return worker_digest(image, manifest)
 
 
-def request_json(process, path, task=False):
-    body = b'{"task":"tts_agent_status"}' if task else b""
-    route = "POST /task" if task else "GET /health"
-    headers = (f"{route} HTTP/1.1\r\nHost: local\r\nConnection: close\r\n"
-               f"Content-Type: application/json\r\nContent-Length: {len(body)}\r\n\r\n")
+@contextlib.contextmanager
+def peer_socket(process, path):
     with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as client:
         client.settimeout(3)
         client.connect(str(path))
@@ -109,6 +107,15 @@ def request_json(process, path, task=False):
         pid, uid, _ = struct.unpack("iII", cred)
         if pid != process.pid or uid != os.getuid():
             raise ValueError("unexpected socket peer PID or UID")
+        yield client
+
+
+def request_json(process, path, task=False):
+    body = b'{"task":"tts_agent_status"}' if task else b""
+    route = "POST /task" if task else "GET /health"
+    headers = (f"{route} HTTP/1.1\r\nHost: local\r\nConnection: close\r\n"
+               f"Content-Type: application/json\r\nContent-Length: {len(body)}\r\n\r\n")
+    with peer_socket(process, path) as client:
         client.sendall(headers.encode("ascii") + body)
         with http.client.HTTPResponse(client) as response:
             response.begin()
@@ -142,8 +149,206 @@ def verify_responder(process, path, directory, manifest, task=False):
             "response": "POST /task tts_agent_status" if task else "GET /health"}
 
 
+# Small, bounded wire format for the local cache fixtures. Require the complete
+# terminal chunk and a closed connection, including when the payload matches.
+CACHE_WIRE_LIMIT = 65536
+
+
+def parse_cache_response(raw: bytes):
+    if len(raw) > CACHE_WIRE_LIMIT:
+        raise ValueError("oversized cache response")
+    head, separator, body = raw.partition(b"\r\n\r\n")
+    if not separator or len(head) > 8192:
+        raise ValueError("invalid cache response header")
+    status, *lines = head.decode("ascii").split("\r\n")
+    match = re.fullmatch(r"HTTP/1\.1 ([1-5][0-9]{2}) [ -~]+", status)
+    if not match:
+        raise ValueError("invalid cache response status")
+    code = int(match[1])
+    headers = {}
+    for line in lines:
+        field = re.fullmatch(r"([A-Za-z0-9-]+):([ -~]*)", line)
+        if not field or field[1].lower() in headers:
+            raise ValueError("ambiguous cache response header")
+        headers[field[1].lower()] = field[2].strip()
+    if headers.get("connection") != "close" or "content-encoding" in headers or "trailer" in headers:
+        raise ValueError("unexpected cache response headers")
+    if "transfer-encoding" not in headers:
+        if headers.get("content-length") != str(len(body)):
+            raise ValueError("cache response length mismatch")
+        return code, headers, body
+    if headers["transfer-encoding"] != "chunked" or "content-length" in headers:
+        raise ValueError("ambiguous cache response framing")
+    payload = bytearray()
+    pos = 0
+    while True:
+        end = body.find(b"\r\n", pos, pos + 6)
+        if end < 0 or not re.fullmatch(rb"0|[1-9A-Fa-f][0-9A-Fa-f]{0,3}", body[pos:end]):
+            raise ValueError("invalid or missing cache chunk length")
+        length = int(body[pos:end], 16)
+        start = end + 2
+        pos = start + length + 2
+        if body[pos - 2:pos] != b"\r\n":
+            raise ValueError("incomplete cache chunk")
+        if not length:
+            if pos != len(body):
+                raise ValueError("trailing bytes after cache stream")
+            return code, headers, bytes(payload)
+        payload.extend(body[start:pos - 2])
+
+
+def cache_exchange(process, path, directory, manifest, route, body, headers):
+    fields = {name.lower(): value for name, value in headers.items()}
+    if route == "/tts-agent/synthesize.stream":
+        query = json.loads(body)
+        if (not isinstance(query, dict) or query.get("engine") not in ("edge", "gtts")
+                or query.get("cache_mode") != "only" or query.get("cache_only") is not True):
+            raise ValueError("cache-only request required")
+        allowed = {"content-type"}
+    elif route == "/tts-agent/cache.raw":
+        allowed = {"content-type", "x-core-cache-key", "x-core-audio-format", "x-core-sha256"}
+    else:
+        raise ValueError("unexpected cache route")
+    if (len(fields) != len(headers) or not fields.keys() <= allowed
+            or not all(re.fullmatch(r"[ -~]+", value) for value in fields.values())):
+        raise ValueError("invalid cache request headers")
+    request = (f"POST {route} HTTP/1.1\r\nHost: local\r\nConnection: close\r\n"
+               f"Content-Length: {len(body)}\r\n")
+    request += "".join(f"{name}: {value}\r\n" for name, value in fields.items())
+    digest = worker_identity(process, directory, manifest)
+    with peer_socket(process, path) as client:
+        deadline = time.monotonic() + 3
+        client.sendall((request + "\r\n").encode("ascii") + body)
+        raw = bytearray()
+        while True:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise TimeoutError("cache response timeout")
+            client.settimeout(remaining)
+            part = client.recv(8192)
+            if not part:
+                break
+            raw.extend(part)
+            if len(raw) > CACHE_WIRE_LIMIT:
+                raise ValueError("oversized cache response")
+    if worker_identity(process, directory, manifest) != digest or process.poll() is not None:
+        raise RuntimeError("worker changed during cache exchange")
+    status, response, payload = parse_cache_response(bytes(raw))
+    streaming = route == "/tts-agent/synthesize.stream" and status == 200
+    if ("transfer-encoding" in response) != streaming:
+        raise ValueError("wrong cache response framing for route")
+    return status, response, payload
+
+
+def cache_fixtures(pid):
+    key = "u3-cache-proof-legacy-0001"
+    variant = hashlib.sha256(b"tts-startup-segments-v1\0" + key.encode("ascii")).hexdigest()
+    # The Rust worker reads at most 16 KiB per chunk. The distinguishing byte
+    # follows a common first chunk and an embedded chunk terminator lookalike.
+    prefix = bytes(range(256)) * 64 + b"\r\n0\r\n\r\n" + str(pid).encode("ascii")
+    return (("legacy", False, key, prefix + b"\x00"), ("startup_segments", True, variant, prefix + b"\x01"))
+
+
+def verify_cache_files(cache, expected):
+    if not stat.S_ISDIR(cache.lstat().st_mode) or set(cache.iterdir()) != set(expected):
+        raise RuntimeError("unexpected private cache files")
+    for entry, content in expected.items():
+        info = entry.lstat()
+        if not stat.S_ISREG(info.st_mode) or info.st_size != len(content) or entry.read_bytes() != content:
+            raise RuntimeError("private cache entry changed")
+
+
+def exercise_cache(process, path, directory, manifest):
+    """Require two independent cache hits and intact entries after a bad write."""
+    cache = path.parent / "cache"
+    if not stat.S_ISDIR(cache.lstat().st_mode) or any(cache.iterdir()):
+        raise RuntimeError("expected empty private worker cache")
+    expected = {}
+    cases = cache_fixtures(process.pid)
+    _, _, base_key, _ = cases[0]
+    _, _, variant_key, variant_data = cases[1]
+
+    def exchange(route, data, headers):
+        return cache_exchange(process, path, directory, manifest, route, data, headers)
+
+    def json_receipt(status, headers, data, wanted):
+        if status != wanted or headers.get("content-type", "").split(";")[0] != "application/json":
+            raise ValueError("unexpected cache HTTP response")
+        reply = json.loads(data)
+        if not isinstance(reply, dict) or reply.get("ok") is not (wanted == 200):
+            raise ValueError("invalid cache JSON receipt")
+        return reply
+
+    def stream(segmented, payload=None):
+        # Reads always use the base key. The worker must derive its own variant.
+        data = json.dumps({"engine": "gtts", "text": "cache proof", "cache_key": base_key,
+                           "cache_mode": "only", "cache_only": True, "startup_segments": segmented}).encode()
+        status, headers, body = exchange("/tts-agent/synthesize.stream", data, {"Content-Type": "application/json"})
+        if payload is None:
+            reply = json_receipt(status, headers, body, 409)
+            if (reply.get("error") != "cache_miss" or reply.get("cache_hit") is not False
+                    or reply.get("cache_only") is not True or reply.get("engine") != "gtts"):
+                raise ValueError("missing cache-only miss")
+        else:
+            required = {"transfer-encoding": "chunked", "content-type": "audio/mpeg",
+                        "x-core-worker-audio-format": "mp3", "x-core-worker-engine": "gtts",
+                        "x-core-worker-cache-hit": "true", "x-core-worker-stream-protocol": "2",
+                        "x-core-worker-version": manifest["version"]}
+            if status != 200 or body != payload or any(headers.get(k) != v for k, v in required.items()):
+                raise ValueError("unexpected cache stream or bytes")
+        return status
+
+    def store(name, payload, invalid=False):
+        headers = {"Content-Type": "application/octet-stream", "X-Core-Cache-Key": name,
+                   "X-Core-Audio-Format": "mp3", "X-Core-Sha256": hashlib.sha256(payload).hexdigest()}
+        data = payload[:-1] + b"!" if invalid else payload
+        status, fields, body = exchange("/tts-agent/cache.raw", data, headers)
+        reply = json_receipt(status, fields, body, 400 if invalid else 200)
+        if invalid:
+            if not isinstance(reply.get("error"), str) or "SHA-256" not in reply["error"]:
+                raise ValueError("invalid cache write rejection")
+        else:
+            if (reply.get("cache_stored") is not True or type(reply.get("size")) is not int
+                    or reply["size"] != len(payload)):
+                raise ValueError("invalid cache write receipt")
+            expected[cache / (name + ".mp3")] = payload
+        verify_cache_files(cache, expected)
+        return status
+
+    worker, = (item for item in manifest["artifacts"] if item["name"] == "tts-worker")
+    result = {"pid": process.pid, "worker_sha256": worker["sha256"]}
+    for label, segmented, name, payload in cases:
+        miss = stream(segmented)
+        written = store(name, payload)
+        hit = stream(segmented, payload)
+        result[label] = {"key": name, "format": "mp3", "bytes": len(payload),
+                         "sha256": hashlib.sha256(payload).hexdigest(), "miss_status": miss,
+                         "write_status": written, "hit_status": hit, "eof": True}
+    result["invalid_write_status"] = store(variant_key, variant_data, invalid=True)
+    for label, segmented, _, payload in cases:
+        result[label]["reread_status"] = stream(segmented, payload)
+    return result
+
+
+def verify_cache_receipt(serving):
+    """Bind both complete readbacks to this stage's serving child."""
+    proof = serving.get("cache")
+    if (not isinstance(proof, dict) or type(proof.get("pid")) is not int
+            or proof["pid"] != serving["pid"] or proof.get("worker_sha256") != serving["worker_sha256"]
+            or proof.get("invalid_write_status") != 400):
+        raise RuntimeError("inconsistent cache process or write receipt")
+    for label, _, key, data in cache_fixtures(serving["pid"]):
+        entry = proof.get(label)
+        if (not isinstance(entry, dict) or entry.get("eof") is not True or entry.get("key") != key
+                or entry.get("format") != "mp3" or entry.get("bytes") != len(data)
+                or entry.get("sha256") != hashlib.sha256(data).hexdigest()
+                or entry.get("miss_status") != 409 or entry.get("write_status") != 200
+                or entry.get("hit_status") != 200 or entry.get("reread_status") != 200):
+            raise RuntimeError("incomplete cache evidence: " + label)
+
+
 @contextlib.contextmanager
-def worker_child(directory, manifest):
+def worker_child(directory, manifest, *, cache_proof=False):
     worker = (directory / "tts-worker").absolute()
     if not stat.S_ISREG(worker.lstat().st_mode):
         raise ValueError("expected regular worker executable")
@@ -182,8 +387,13 @@ def worker_child(directory, manifest):
                 process.kill()
                 process.wait(timeout=5)
                 raise
-        if process.returncode != 0 or os.path.lexists(path) or any(cache.iterdir()):
-            raise RuntimeError("worker exit, socket or empty cache check failed")
+        if process.returncode != 0 or os.path.lexists(path):
+            raise RuntimeError("worker exit or socket check failed")
+        # Check the final files again after shutdown, before the private directory is discarded.
+        expected = {}
+        if cache_proof:
+            expected = {cache / (key + ".mp3"): data for _, _, key, data in cache_fixtures(process.pid)}
+        verify_cache_files(cache, expected)
         with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as client:
             client.settimeout(1)
             try:
@@ -200,14 +410,16 @@ def probe(directory, manifest):
     return dict(result, role="probe", exited=True, socket_closed=True, cache_empty=True)
 
 
-def serve(directory, manifest):
-    with worker_child(directory, manifest) as (process, path):
+def serve(directory, manifest, *, cache=False):
+    with worker_child(directory, manifest, cache_proof=cache) as (process, path):
         verify_responder(process, path, directory, manifest)
         result = verify_responder(process, path, directory, manifest, task=True)
-    return dict(result, role="serve", exited=True, socket_closed=True, cache_empty=True)
+        if cache:
+            result["cache"] = exercise_cache(process, path, directory, manifest)
+    return dict(result, role="serve", exited=True, socket_closed=True, cache_empty=not cache)
 
 
-def select(root, pkg, previous, verifier, pids=None):
+def select(root, pkg, previous, verifier, pids=None, *, cache=False):
     if pids is None:
         pids = set()
     probes = []
@@ -222,9 +434,11 @@ def select(root, pkg, previous, verifier, pids=None):
                 or type(receipt.get("protocol")) is not int or receipt["protocol"] != 1
                 or receipt.get("worker_sha256") != pkg.worker_sha256 or receipt.get("worker_health") != "ready"
                 or receipt.get("exited") is not True or receipt.get("socket_closed") is not True
-                or receipt.get("cache_empty") is not True
+                or receipt.get("cache_empty") is not (role == "probe" or not cache)
                 or receipt.get("http_status") != 200 or receipt.get("response") != response):
             raise RuntimeError("inconsistent worker receipt")
+        if cache and role == "serve":
+            verify_cache_receipt(receipt)
         pids.add(pid)
         return receipt
 
@@ -249,7 +463,8 @@ def select(root, pkg, previous, verifier, pids=None):
     installer.verify_selection(root, expected, backup, status)
     if previous is not None:
         audit(verifier, pkg.target, pkg, previous, root)
-    serving = record(serve(root / "current", pkg.manifest), "serve")
+    options = {"cache": True} if cache else {}
+    serving = record(serve(root / "current", pkg.manifest, **options), "serve")
     return {"release": pkg.release, "previous": previous.release if previous else None,
             "pair_verified": previous is not None, "probes": probes, "serving": serving}
 
@@ -260,6 +475,9 @@ def prove(args, report=None):
     report.clear()
     report.update(ok=False, stage="preflight", stages=[], http_verified=False,
                   cache_read_verified=False, synthesis_verified=False, playback_verified=False)
+    cache = getattr(args, "cache", False) is True
+    if cache:
+        report["cache_requested"] = True
     target = installer.current_target()
     if args.target is not None and args.target != target:
         raise ValueError("host target mismatch")
@@ -277,13 +495,13 @@ def prove(args, report=None):
         root = Path(temp).resolve() / "runtime"
         for label, pkg, previous in (("A", a, None), ("B", b, a), ("return-A", a, b)):
             report["stage"] = label
-            step = select(root, pkg, previous, args.verifier, pids)
+            step = select(root, pkg, previous, args.verifier, pids, cache=cache)
             if label == "A":
                 first = (root / "current" / "tts-worker").stat()
             elif label == "return-A" and not os.path.samestat(first, (root / "current" / "tts-worker").stat()):
                 raise RuntimeError("return did not reuse the original worker")
             report["stages"].append({"stage": label, **step})
-    report.update(ok=True, stage="complete", http_verified=True)
+    report.update(ok=True, stage="complete", http_verified=True, cache_read_verified=cache)
     return report
 
 
@@ -294,6 +512,8 @@ def main():
         parser.add_argument("--sha-" + label, required=True, help="trusted SHA-256 of the original manifest")
     parser.add_argument("--verifier", type=Path, required=True, help="path to the local osaka-release executable")
     parser.add_argument("--target", help="expected host target")
+    parser.add_argument("--cache", action="store_true",
+                        help="also verify cache-only misses, writes and exact streaming hits for each worker")
     report = {}
     try:
         prove(parser.parse_args(), report)
