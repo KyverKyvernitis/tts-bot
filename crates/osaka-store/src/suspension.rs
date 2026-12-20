@@ -11,6 +11,7 @@ pub(super) struct Suspension {
     pub global: u64,
     sections: BTreeMap<String, u64>,
     cuts: BTreeSet<u64>,
+    needs_confirmation: bool,
 }
 
 // Os ensaios anteriores registravam só a revisão global de cada servidor.
@@ -25,6 +26,8 @@ enum Snapshot {
         cut: u64,
         #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
         other_cuts: BTreeSet<u64>,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        needs_confirmation: bool,
     },
 }
 
@@ -40,6 +43,7 @@ impl From<Snapshot> for Suspension {
                 sections,
                 cut,
                 mut other_cuts,
+                needs_confirmation,
             } => {
                 if cut != 0 {
                     other_cuts.insert(cut);
@@ -48,6 +52,7 @@ impl From<Snapshot> for Suspension {
                     global,
                     sections,
                     cuts: other_cuts,
+                    needs_confirmation,
                 }
             }
         }
@@ -64,11 +69,22 @@ impl From<Suspension> for Snapshot {
             sections: floor.sections,
             cut,
             other_cuts: floor.cuts,
+            needs_confirmation: floor.needs_confirmation,
         }
     }
 }
 
 impl Suspension {
+    // O leitor antigo conserva o corte efetivo, mas pode perder outras
+    // marcas. Só o chamador conhece a procedência da cópia.
+    pub fn after_legacy_rewrite(&mut self) {
+        self.needs_confirmation |= !self.cuts.is_empty();
+    }
+
+    pub fn needs_confirmation(&self) -> bool {
+        self.needs_confirmation
+    }
+
     // Dois desligamentos precisam de uma revisão entre eles para religar.
     // Avaliar por revisão, inclusive após juntar lotes. Se 9 e 10 chegaram
     // antes de 8, a 8 invalida a 9 e torna a 10 possível novamente.
@@ -92,7 +108,7 @@ impl Suspension {
         previous: Option<&GuildDocument>,
         global: u64,
         announced: impl Iterator<Item = &'a str>,
-        stamps: impl Iterator<Item = (&'a str, Option<u64>)>,
+        stamps: impl Iterator<Item = (&'a str, u64)>,
         enabled: Option<bool>,
         cut: Option<u64>,
     ) {
@@ -108,12 +124,7 @@ impl Suspension {
             self.require(name.to_owned(), global);
         }
         let mut tts_revision = 0;
-        let mut missing_or_old_tts = true;
-        for (name, stamp) in stamps {
-            if name == "tts" {
-                missing_or_old_tts = stamp.is_some_and(|revision| revision < global);
-            }
-            let Some(revision) = stamp else { continue };
+        for (name, revision) in stamps {
             if revision > known && revision <= global && !name.trim().is_empty() {
                 self.require(name.to_owned(), revision);
                 if name == "tts" {
@@ -121,9 +132,9 @@ impl Suspension {
                 }
             }
         }
-        // Um carimbo ausente, zerado ou atrasado exige confirmação quando
-        // anúncio, valor e marca coincidem. Um salto global sozinho não basta.
-        if missing_or_old_tts && announced_tts && enabled == Some(false) && cut == Some(global) {
+        // Anúncio, desligamento e marca da mesma escrita exigem confirmação
+        // mesmo com carimbo ilegível ou futuro. Só a revisão global vale aqui.
+        if announced_tts && enabled == Some(false) && cut == Some(global) {
             tts_revision = global;
         }
         if let Some(cut) = cut {
@@ -149,7 +160,7 @@ impl Suspension {
             document
                 .dashboard_section_revisions
                 .iter()
-                .map(|(s, &r)| (s.as_str(), Some(r))),
+                .map(|(s, &r)| (s.as_str(), r)),
             document.enabled_present.then_some(document.tts_enabled),
             document
                 .cut_present
@@ -191,7 +202,7 @@ impl Suspension {
                 .as_object()
                 .into_iter()
                 .flatten()
-                .map(|(name, rev)| (name.as_str(), rev.as_u64()));
+                .filter_map(|(name, rev)| Some((name.as_str(), rev.as_u64()?)));
             floor.record(
                 previous,
                 global,
@@ -215,10 +226,19 @@ impl Suspension {
         }
     }
 
-    pub fn covered_by(&self, document: &GuildDocument) -> bool {
-        let required = self.required_cut();
+    /// A imagem já foi validada contra o último estado confirmado. Reunir
+    /// apenas o corte antes de decidir permite corrigir 9 para 8 na primeira
+    /// leitura, sem exigir carimbos retroativos de uma primeira base legada.
+    pub fn reconcile(
+        &mut self,
+        document: &GuildDocument,
+        previous: Option<&GuildDocument>,
+    ) -> bool {
         let cut = document.tts_last_disabled_revision;
-        (required == 0 || cut == required || cut.saturating_sub(required) >= 2)
+        if document.cut_present && cut > previous.map_or(0, |doc| doc.dashboard_revision) {
+            self.cuts.insert(cut);
+        }
+        (self.cuts.is_empty() || cut == self.required_cut())
             && self.sections.iter().all(|(section, &minimum)| {
                 document.section_revision(section) >= minimum
                     && (section != "tts" || document.cut_present)
