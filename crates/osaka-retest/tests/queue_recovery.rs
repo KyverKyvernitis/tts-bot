@@ -534,3 +534,171 @@ fn a_complete_eight_cannot_unlock_a_partial_nine_or_spend_another_guilds_receipt
         assert_eq!(store.pending(id), repaired[1..]);
     }
 }
+
+// Um carimbo ilegível exige uma leitura íntegra. Sem evidência do
+// desligamento nessa guilda, a releitura pode preservar a reserva de B.
+fn invalid_maps() -> impl Iterator<Item = Value> {
+    [
+        json!(null),
+        json!("7"),
+        json!(true),
+        json!([]),
+        json!(-1),
+        json!(9),
+    ]
+    .into_iter()
+    .flat_map(|bad| [bad.clone(), json!({"tts":bad})])
+}
+
+#[test]
+fn invalid_stamp_alone_preserves_the_reserved_speech_after_repair() {
+    for map in invalid_maps() {
+        for (field, value) in [
+            ("dashboard_changed_sections", None),
+            ("tts_enabled", None),
+            ("tts_enabled", Some(json!(true))),
+            ("tts_last_disabled_revision", None),
+            ("tts_last_disabled_revision", Some(json!(0))),
+            ("tts_last_disabled_revision", Some(json!(9))),
+            ("guild_id", Some(json!(CONTROL))),
+        ] {
+            let mut store = Store::default();
+            let (id, mut q) = seed(&mut store, GUILD);
+            let mut eight = partial(id, 8, 8);
+            eight["tts_enabled"] = json!(false);
+            eight["dashboard_section_revisions"] = map.clone();
+            if let Some(replacement) = value {
+                eight[field] = replacement;
+            } else {
+                eight.as_object_mut().unwrap().remove(field).unwrap();
+            }
+            assert!(store.observe_records(id, [eight]).is_err());
+            restart(&mut store);
+            blocked(&store, id, &mut q, 8);
+            let [tts, _] = recover_ten(&mut store, id, Input::Raw, 0);
+            replay(&mut store, &mut q, &tts, &[]);
+            let state = snap(store.voice(id).unwrap());
+            assert!(q.try_start(state, B).unwrap(), "{field}, {map}");
+            assert_eq!(q.current(), Some(B));
+            assert_eq!(q.pending(), [C]);
+            assert!(q.discarded().is_empty());
+        }
+    }
+}
+
+#[test]
+fn both_orders_of_incomplete_disables_accept_the_first_valid_repair() {
+    for via in [Input::Raw, Input::Typed] {
+        for reverse in [false, true] {
+            let mut store = Store::default();
+            let (id, mut q) = seed(&mut store, GUILD);
+            let eight = json!({
+                "type":"guild", "guild_id":id, "dashboard_revision":8,
+                "dashboard_changed_sections":["tts"],
+                "tts_enabled":false, "tts_last_disabled_revision":8
+            });
+            let mut repair = ten(id, 9);
+            repair["dashboard_changed_sections"] = json!(["general", "birthday"]);
+            repair["tts_enabled"] = json!(false);
+            let mut reads = [eight, repair.clone()];
+            if reverse {
+                reads.reverse();
+            }
+            for image in reads {
+                assert_eq!(
+                    observe(&mut store, id, via, image),
+                    Err(Error::InvalidRevision)
+                );
+                restart(&mut store);
+                assert_eq!(store.voice(id), Err(Error::Suspended));
+                assert!(store.pending(id).is_empty());
+            }
+            blocked(&store, id, &mut q, 10);
+            repair["dashboard_section_revisions"]["general"] = json!(10);
+            repair["tts_last_disabled_revision"] = json!(8);
+            let keys = store.observe_records(id, [repair.clone()]).unwrap();
+            assert_eq!(keys.len(), 3);
+            assert_eq!((keys[0].section.as_str(), keys[0].revision), ("tts", 9));
+            assert!(store.observe_records(id, [repair]).unwrap().is_empty());
+            assert_eq!(store.pending(id), keys);
+            assert_eq!(store.voice(id).unwrap().tts_last_disabled_revision, 8);
+        }
+    }
+}
+
+#[test]
+fn legacy_and_versioned_queues_require_the_announced_cut_before_first_frame() {
+    for via in [Input::Raw, Input::Typed] {
+        for versioned in [false, true] {
+            for stamp in [None, Some(0), Some(7), Some(8)] {
+                let mut store = Store::default();
+                let id: GuildId = GUILD.parse().unwrap();
+                let mut seven = json!({
+                    "type":"guild", "guild_id":id, "dashboard_revision":7, "tts_enabled":true
+                });
+                if versioned {
+                    seven["dashboard_section_revisions"] = json!({"tts":7});
+                    seven["tts_last_disabled_revision"] = json!(0);
+                }
+                store.observe_records(id, [seven]).unwrap();
+                let mut q = GuildQueue::new(3).unwrap();
+                let state = snap(store.voice(id).unwrap());
+                assert!(q.admit(state, vec![entry(B), entry(C)]).unwrap().accepted);
+                assert_eq!(q.reserve(), Some(B));
+                assert!(q.prepared(B));
+                let mut eight = partial(id, 8, 8);
+                eight["tts_enabled"] = json!(false);
+                eight["dashboard_changed_sections"] = json!(["birthday", "tts"]);
+                eight["dashboard_section_revisions"] = json!({"birthday":8});
+                if let Some(n) = stamp {
+                    eight["dashboard_section_revisions"]["tts"] = json!(n);
+                }
+                let result = observe(&mut store, id, via, eight);
+                if stamp == Some(8) {
+                    assert_eq!(result.unwrap().len(), 2);
+                } else {
+                    assert_eq!(result, Err(Error::InvalidRevision));
+                    blocked(&store, id, &mut q, 8);
+                }
+                restart(&mut store);
+                assert_eq!(
+                    store.observe_records(id, [ten(id, 0)]),
+                    Err(Error::InvalidRevision)
+                );
+                assert_eq!(store.voice(id), Err(Error::Suspended));
+                q.invalidate(10);
+                assert!(q.try_start(state, B).is_err());
+                let keys = store.observe_records(id, [ten(id, 8)]).unwrap();
+                assert_eq!(keys.len(), 2);
+                let repaired = snap(store.voice(id).unwrap());
+                q.observe(repaired).unwrap();
+                assert!(!q.try_start(repaired, B).unwrap());
+                assert_eq!(q.discarded(), [B, C]);
+                resume_d(&store, id, &mut q);
+            }
+        }
+    }
+}
+
+#[test]
+fn explicit_disable_must_block_b_even_with_invalid_stamp() {
+    for map in invalid_maps() {
+        let mut store = Store::default();
+        let (id, mut q) = seed(&mut store, GUILD);
+        let mut eight = partial(id, 8, 8);
+        eight["tts_enabled"] = json!(false);
+        eight["dashboard_section_revisions"] = map.clone();
+        assert!(store.observe_records(id, [eight]).is_err());
+        restart(&mut store);
+        blocked(&store, id, &mut q, 8);
+        assert_eq!(
+            store.observe_records(id, [ten(id, 0)]),
+            Err(Error::InvalidRevision),
+            "{map}"
+        );
+        blocked(&store, id, &mut q, 10);
+        let [tts, _] = recover_ten(&mut store, id, Input::Raw, 8);
+        replay(&mut store, &mut q, &tts, &[B, C]);
+        resume_d(&store, id, &mut q);
+    }
+}

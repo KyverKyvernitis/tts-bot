@@ -49,9 +49,19 @@ Por servidor, o `Store` guarda a maior revisão global observada e a maior revis
 | A 9 traz TTS 9 sem a marca de corte | A 10 traz aniversário 10, TTS 7 e corte zero | A própria 10 com aniversário 10, TTS 9 e a marca explícita |
 | A 8 anuncia geral e aniversário, mas só carimba geral | A 9 traz TTS 9 e geral 8 | A própria 9 com aniversário 8 também |
 | A 8 parcial informa TTS 8 desligado e corte 8 | A 9 traz todas as seções, TTS ligado e corte zero | A própria 9 com corte 8 |
+| Na 8, o registro anuncia TTS, informa desligado e traz corte 8, mas o mapa ou o carimbo é inválido | A 10 traz aniversário 10, TTS 9 ligado e corte zero | A própria 10 com corte 8 |
+| A 10 parcial traz TTS 9 desligado e corte 9, mas falta o carimbo de geral | A 10 continua sem geral | A primeira 10 completa com corte 8 entrega TTS 9, geral 10 e aniversário 10 |
 
-Uma marca explícita compatível com o estado e o carimbo de TTS da leitura parcial é um limite para a reconciliação. Ela não dispara descartes. O salto de revisão por si só não indica desligamento. Se não houve transição, o zero explícito preserva a fila. Os limites sobrevivem à serialização e à restauração do ensaio.
+Com carimbo TTS válido, uma marca de corte plausível exige confirmação mesmo quando falta o valor de `tts_enabled`. Se o carimbo faltar, estiver atrasado, ilegível ou no futuro, o anúncio de TTS, o valor `false` e a marca igual à revisão global precisam vir do mesmo registro para sustentar o corte naquela revisão. O carimbo inválido por si só não eleva o limite. Um salto global também não indica desligamento. A imagem parcial não produz recibos nem descartes.
+
+Os cortes pendentes são avaliados por revisão, incluindo a marca da imagem válida em análise. Dois desligamentos exigem uma revisão intermediária para religar. Assim, entre as marcas pendentes 8 e 9 prevalece a 8, em qualquer ordem. Uma 10 pode representar novo corte. A imagem recebida precisa cobrir todas as seções exigidas e não pode rebaixar o estado já confirmado.
 
 Na entrega de TTS, devolva ao `try_apply` o tamanho de `discarded` do recibo da fila. Sem fila, o resultado pode ser zero. Uma falha anterior ao efeito mantém a chave pendente. Após perder a confirmação, consulte `pending` e repita a mesma chave para recuperar a contagem antes de `confirm`. Efeitos já aplicados conservam o resultado. Uma entrega superada ainda sem efeito perde a validade.
+
+### Reversão do comparador
+
+Preserve o arquivo original do `Store` e entregue à versão antiga apenas uma cópia isolada. Ao retornar, restaure o original por desserialização normal. O leitor antigo pode conservar o corte efetivo em `cut` e descartar outras marcas em `other_cuts` ao regravar a cópia. O resultado pode ser idêntico a um estado antigo legítimo. A procedência do arquivo precisa ser conhecida pelo chamador.
+
+Se só restar a cópia regravada, use `Store::from_rewritten_snapshot` com os bytes desse arquivo. Servidores com cortes pendentes continuam suspensos mesmo que uma leitura comum pareça completa. O bloqueio sobrevive a outro reinício. Obtenha uma leitura nova da fonte do servidor, construa o `GuildDocument` e chame `reconfirm_voice(guild_id, document)`. Se a fonte estiver indisponível ou a confirmação falhar, mantenha a fila bloqueada. Em caso de sucesso, entregue os recibos pendentes e consulte `voice` antes de promover falas.
 
 O ensaio serializa uma imagem confiável do próprio `Store`. A autorização vem do chamador e a atomicidade vale para os dados em memória. Persistência, recuperação de quedas entre efeito e recibo e ordenação entre processos ainda dependem de validação conjunta. O comparador não abre conexões, não grava em MongoDB e pode ser removido sem migrar dados.

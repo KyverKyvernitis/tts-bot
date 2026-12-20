@@ -301,6 +301,36 @@ pub struct Store {
 }
 
 impl Store {
+    /// Ao voltar de uma versão antiga, prefira a imagem original preservada.
+    /// Se só restar uma cópia regravada, o JSON não permite distinguir a
+    /// perda de outras marcas de um estado legítimo com um único corte.
+    /// Mantenha esses servidores suspensos até uma leitura direta da fonte.
+    pub fn from_rewritten_snapshot(bytes: &[u8]) -> Result<Self, Error> {
+        let mut store: Self = serde_json::from_slice(bytes).map_err(|_| Error::InvalidDocument)?;
+        for floor in store.suspended.values_mut() {
+            floor.after_legacy_rewrite();
+        }
+        Ok(store)
+    }
+
+    /// O chamador deve obter esta imagem da fonte atual do servidor,
+    /// sem reutilizar a cópia regravada nem uma resposta em cache.
+    pub fn reconfirm_voice(
+        &mut self,
+        guild_id: GuildId,
+        document: GuildDocument,
+    ) -> Result<Vec<ReceiptKey>, Error> {
+        if document.guild_id != guild_id {
+            return Err(Error::NotGuild);
+        }
+        if !document.enabled_present || !document.cut_present || document.tts_revision() == 0 {
+            return Err(Error::InvalidRevision);
+        }
+        let keys = self.observe_document(document, true)?;
+        self.voice(guild_id)?;
+        Ok(keys)
+    }
+
     /// Última imagem válida para inspeção. Para admitir ou promover uma fala,
     /// o consumidor deve consultar `voice` na mesma ordem das escritas.
     pub fn get(&self, guild_id: GuildId) -> Option<&GuildDocument> {
@@ -343,6 +373,14 @@ impl Store {
 
     /// Devolve apenas novas notificações. As pendentes sobrevivem à releitura.
     pub fn observe(&mut self, document: GuildDocument) -> Result<Vec<ReceiptKey>, Error> {
+        self.observe_document(document, false)
+    }
+
+    fn observe_document(
+        &mut self,
+        document: GuildDocument,
+        from_source: bool,
+    ) -> Result<Vec<ReceiptKey>, Error> {
         let guild_id = document.guild_id;
         let revision = document.dashboard_revision;
         let previous = self
@@ -367,7 +405,11 @@ impl Store {
                 floor.include(&document, previous);
                 return Ok(Vec::new());
             }
-            if !floor.covered_by(&document) {
+            if floor.needs_confirmation() && !from_source {
+                floor.include(&document, previous);
+                return Err(Error::Suspended);
+            }
+            if !floor.reconcile(&document, previous) {
                 floor.include(&document, previous);
                 return Err(Error::InvalidRevision);
             }
