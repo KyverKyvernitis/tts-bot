@@ -105,7 +105,7 @@ async def prepare(uri, case):
                         pass
                     else:
                         raise AssertionError("erro de transporte ocultado")
-                model.guild.pop("tts_voice_channel_id")
+                model.guild["tts_voice_channel_id"] = 0
             if case != "alone":
                 await dashboard()
             if case == "fresh":
@@ -115,7 +115,7 @@ async def prepare(uri, case):
                 model.guild["bot_prefix"] = "!"
             else:
                 await bot.set_tts_voice_channel_id(GUILD, None)
-                model.guild.pop("tts_voice_channel_id", None)
+                model.guild["tts_voice_channel_id"] = 0
                 if case == "late_voice":
                     await other.set_guild_tts_defaults(GUILD, voice=VOICE)
                     model.guild["tts_defaults"]["voice"] = VOICE

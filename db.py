@@ -131,6 +131,19 @@ class _UserProfile(dict):
         return self[key] if key in self else default
 
 
+_VOICE_CHANNEL = "tts_voice_channel_id"
+_VOICE_SESSION = "tts_voice_session_id"
+_UNSPECIFIED = object()
+
+
+def _voice_session(doc):
+    try:
+        channel = int(doc.get(_VOICE_CHANNEL) or 0)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    return (channel, doc.get(_VOICE_SESSION)) if channel > 0 else None
+
+
 class SettingsDB:
     def __init__(self, uri: str, db_name: str, coll_name: str):
         self.client = AsyncIOMotorClient(uri)
@@ -369,7 +382,8 @@ class SettingsDB:
             return
         # Identidade e acesso têm escritores próprios. Só a transição abaixo
         # pode publicar os carimbos do painel a partir de uma leitura atual.
-        protected = {"_id", "type", "guild_id", "user_id", "tts_access", "tts_last_disabled_revision"}
+        protected = {"_id", "type", "guild_id", "user_id", "tts_access", "tts_last_disabled_revision",
+                     _VOICE_CHANNEL, _VOICE_SESSION}
         for path in (*updates, *unset):
             root = path.split(".", 1)[0]
             if (root in protected or root.startswith("dashboard_")
@@ -388,9 +402,8 @@ class SettingsDB:
     async def _write_guild_changes(self, gid, changes, removals):
         identity = {"type": "guild", "guild_id": gid}
         enabled = changes.pop("tts_enabled", None)
-        channel = "tts_voice_channel_id"
         nested = {path.split(".", 1)[0] for path in (*changes, *removals) if "." in path}
-        needs_source = enabled is not None or bool(nested) or channel in removals
+        needs_source = enabled is not None or bool(nested)
 
         # Repetir apenas em conflito confirmado. Uma exceção pode ser uma
         # resposta perdida após o efeito e deve chegar ao chamador.
@@ -406,11 +419,6 @@ class SettingsDB:
                     for key in ("dashboard_revision", "dashboard_section_revisions", "dashboard_changed_sections",
                                 "tts_enabled", "tts_last_disabled_revision"):
                         query[key] = typed.get(key, {"$exists": False})
-
-                if channel in unsets and legacy.get(channel):
-                    # $unset revelaria o canal do legado na mesclagem rasa.
-                    del unsets[channel]
-                    values[channel] = 0
 
                 # Se o objeto só existe no legado, o primeiro campo tipado
                 # ocultaria seus irmãos. Inicializar só enquanto ele faltar.
@@ -444,13 +452,13 @@ class SettingsDB:
                 return
         raise RuntimeError("Conflito persistente na edição da guild")
 
+    def get_tts_voice_session(self, guild_id: int) -> tuple[int, str | None] | None:
+        """Capturar sem esperar. Registros sem identidade continuam legíveis como (canal, None)."""
+        return _voice_session(self.guild_cache.get(guild_id, {}))
+
     def get_tts_voice_channel_id(self, guild_id: int) -> int:
-        g = self.guild_cache.get(guild_id, {})
-        raw = g.get("tts_voice_channel_id", 0)
-        try:
-            return max(0, int(raw or 0))
-        except Exception:
-            return 0
+        session = self.get_tts_voice_session(guild_id)
+        return session[0] if session else 0
 
     def iter_tts_voice_channel_ids(self) -> Dict[int, int]:
         result: Dict[int, int] = {}
@@ -460,15 +468,77 @@ class SettingsDB:
                 result[int(guild_id)] = channel_id
         return result
 
-    async def set_tts_voice_channel_id(self, guild_id: int, channel_id: int | None):
-        try:
-            parsed = max(0, int(channel_id or 0))
-        except Exception:
-            parsed = 0
-        if parsed > 0:
-            await self._save_guild_doc(guild_id, {"tts_voice_channel_id": parsed})
+    async def set_tts_voice_channel_id(
+        self, guild_id: int, channel_id: int | None, *,
+        session_id: str | None = None, expected_session=_UNSPECIFIED,
+    ) -> bool:
+        """Registrar uma conexão ou encerrar apenas a sessão que motivou a saída.
+
+        Uma conexão nova sem identidade recebe uma aqui. Notificações da mesma
+        conexão reutilizam session_id. Reentregas de saída e restaurações devem
+        passar o par original, inclusive quando a decisão foi tomada sem canal.
+        """
+        gid = int(guild_id)
+        channel = max(0, int(channel_id or 0))
+        if channel:
+            if session_id is None:
+                session_id = uuid.uuid4().hex
+            if not isinstance(session_id, str) or not session_id.strip():
+                raise ValueError("Identidade de sessão de voz inválida")
+            update = {"$set": {_VOICE_CHANNEL: channel, _VOICE_SESSION: session_id}}
         else:
-            await self._save_guild_doc(guild_id, {}, unset=("tts_voice_channel_id",))
+            # O zero tem precedência até sobre um legado inserido depois da saída.
+            update = {"$set": {_VOICE_CHANNEL: 0}, "$unset": {_VOICE_SESSION: ""}}
+            if expected_session is _UNSPECIFIED and gid in self.guild_cache:
+                expected_session = self.get_tts_voice_session(gid)
+
+        lock = self._guild_write_locks.setdefault(gid, asyncio.Lock())
+        async with lock:
+            applied = await self._write_voice_session(gid, channel, update, expected_session)
+            await self.reload_guild_cache(gid)
+            return applied
+
+    async def _write_voice_session(self, gid, channel, update, expected):
+        identity = {"type": "guild", "guild_id": gid}
+        if channel and expected is _UNSPECIFIED:
+            await self.coll.update_one(identity, update, upsert=True)
+            return True
+
+        # O filtro da voz é independente das revisões do painel. Nunca repetir
+        # um conflito trocando a sessão esperada pela que acabou de entrar.
+        if expected is not _UNSPECIFIED and expected is not None and expected[1] is not None:
+            if not isinstance(expected[1], str) or not expected[1]:
+                raise ValueError("Identidade de sessão de voz inválida")
+            query = {**identity, _VOICE_CHANNEL: int(expected[0]), _VOICE_SESSION: expected[1]}
+        else:
+            # Na primeira escrita, o canal pode vir de um documento sem tipo.
+            # Uma inserção simultânea da guild tipada nunca pode ser sobrescrita.
+            typed, legacy = await self._guild_sources(gid)
+            current = _voice_session({**legacy, **(typed or {})})
+            if expected is _UNSPECIFIED:
+                # A chamada antiga sem cache só pode remover um registro sem
+                # identidade. Nunca adotar uma sessão nova para apagá-la.
+                if current and current[1] is not None:
+                    return False
+                expected = current
+            if current != expected or (not channel and current is None):
+                return False
+            if typed is None:
+                result = await self.coll.update_one(
+                    identity, {"$setOnInsert": update["$set"]}, upsert=True,
+                )
+                if result.upserted_id is not None:
+                    return True
+                # Outra configuração pode ter criado a guild sem alterar a
+                # sessão herdada. Manter a condição original na guild recém-criada.
+                typed, legacy = await self._guild_sources(gid)
+                if typed is None or _voice_session({**legacy, **typed}) != expected:
+                    return False
+            query = dict(identity)
+            for key in (_VOICE_CHANNEL, _VOICE_SESSION):
+                query[key] = typed.get(key, {"$exists": False})
+        result = await self.coll.update_one(query, update)
+        return bool(result.matched_count)
 
     def _invalidate_resolved_tts_cache(self, *, guild_id: int | None = None, user_id: int | None = None):
         if guild_id is None and user_id is None:

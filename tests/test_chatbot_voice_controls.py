@@ -3,7 +3,7 @@ import asyncio
 from pathlib import Path
 import tempfile
 import unittest
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, Mock
 
 from cogs.tts.audio import QueueItem
 from test_chatbot_voice_actions import _Probe, _Source
@@ -76,13 +76,14 @@ class ChatbotVoiceControlsTests(unittest.IsolatedAsyncioTestCase):
         probe = _Probe()
         voice = probe.guild.voice_client
         token = probe.chatbot_voice_session_ref(1)
+        original = (20, "original")
+        probe._capture_voice_session = Mock(return_value=original)
+
         async def disconnect(**kwargs):
+            probe._capture_voice_session.return_value = (20, "next")
             voice.connected = False
             probe.guild.me.voice.channel = None
         voice.disconnect = AsyncMock(side_effect=disconnect)
-        probe._mark_manual_voice_disconnect = AsyncMock()  # helper é síncrono em produção
-        # Use função síncrona observável, para não criar corrotina não aguardada.
-        from unittest.mock import Mock
         probe._mark_manual_voice_disconnect = Mock()
         probe._clear_remembered_voice_channel = AsyncMock()
         result = await probe.chatbot_leave_voice(guild_id=1, user_id=2, channel_id=20,
@@ -91,7 +92,8 @@ class ChatbotVoiceControlsTests(unittest.IsolatedAsyncioTestCase):
         voice.disconnect.assert_awaited_once_with(force=False)
         probe._mark_manual_voice_disconnect.assert_called_once_with(1)
         probe._cancel_runtime_voice_restore.assert_called_once_with(1)
-        probe._clear_remembered_voice_channel.assert_awaited_once_with(1)
+        probe._capture_voice_session.assert_called_once_with(1, 20)
+        probe._clear_remembered_voice_channel.assert_awaited_once_with(1, expected_session=original)
         self.assertIsNone(probe.chatbot_voice_session_ref(1))
         probe.channel.connect.assert_not_awaited()
 
@@ -103,6 +105,7 @@ class ChatbotVoiceControlsTests(unittest.IsolatedAsyncioTestCase):
         result = await probe.chatbot_move_voice(guild_id=1, user_id=2, channel_id=21, request_id="move")
         self.assertEqual(result["status"], "uncertain")
         probe.guild.voice_client.move_to.assert_awaited_once()
+        self.assertEqual(probe._chatbot_temporary_voice_channels, {})
 
     async def test_interrupt_own_active_chatbot_source_without_waiting_for_playback_lock(self):
         probe = _Probe()

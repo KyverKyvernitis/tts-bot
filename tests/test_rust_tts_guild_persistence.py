@@ -71,16 +71,21 @@ async def test_manual_leave_forgets_the_channel_even_without_another_writer():
     coll = Collection()
     db = await open_bot(coll)
     await db.set_tts_voice_channel_id(GUILD, CHANNEL)
-    await check_channel_after_restart(coll, dict(seven(), tts_voice_channel_id=CHANNEL))
+    channel, token = db.get_tts_voice_session(GUILD)
+    assert channel == CHANNEL and token
+    await check_channel_after_restart(coll, dict(seven(), tts_voice_channel_id=CHANNEL,
+                                                 tts_voice_session_id=token))
 
     # Caminho persistente de _clear_remembered_voice_channel em uma guild tipada.
     before = len(coll.writes)
     await db.set_tts_voice_channel_id(GUILD, None)
     assert db.get_tts_voice_channel_id(GUILD) == 0
     assert GUILD not in db.iter_tts_voice_channel_ids()
-    await check_channel_after_restart(coll, seven())
-    assert "tts_voice_channel_id" not in coll.guild
-    assert any("tts_voice_channel_id" in update.get("$unset", {})
+    # O zero impede que um documento legado tardio reintroduza o canal.
+    await check_channel_after_restart(coll, dict(seven(), tts_voice_channel_id=0))
+    assert "tts_voice_session_id" not in coll.guild
+    assert any(update.get("$set", {}).get("tts_voice_channel_id") == 0
+               and "tts_voice_session_id" in update.get("$unset", {})
                for _, update, _ in coll.writes[before:])
 
 
@@ -94,7 +99,7 @@ async def test_manual_leave_and_voice_edit_from_independent_caches(leave_first):
     await settings.set_guild_tts_defaults(GUILD, voice=VOICE)
     if not leave_first:
         await session.set_tts_voice_channel_id(GUILD, None)
-    expected = seven()
+    expected = dict(seven(), tts_voice_channel_id=0)
     expected["tts_defaults"]["voice"] = VOICE
     await check_channel_after_restart(coll, expected)
 
@@ -106,14 +111,17 @@ async def test_lost_channel_reply_then_repeat_keeps_the_intervening_cut(leave):
         coll.guild["tts_voice_channel_id"] = CHANNEL
     db = await open_bot(coll)
     target = None if leave else CHANNEL
+    # Reentregar a mesma operação, sem criar uma reconexão artificial.
+    args = {"expected_session": db.get_tts_voice_session(GUILD)} if leave else {"session_id": "original"}
     coll.timeout = "after"
     with pytest.raises(TimeoutError):
-        await db.set_tts_voice_channel_id(GUILD, target)
+        await db.set_tts_voice_channel_id(GUILD, target, **args)
     persisted = deepcopy(coll.guild)
     publish(coll, 10)
     confirmed = deepcopy(coll.guild)
-    await db.set_tts_voice_channel_id(GUILD, target)
-    assert persisted == (seven() if leave else dict(seven(), tts_voice_channel_id=CHANNEL))
+    await db.set_tts_voice_channel_id(GUILD, target, **args)
+    assert persisted == (dict(seven(), tts_voice_channel_id=0) if leave else
+                         dict(seven(), tts_voice_channel_id=CHANNEL, tts_voice_session_id="original"))
     assert coll.birthday["announce_hour"] == 10
     await check_channel_after_restart(coll, confirmed)
 
@@ -320,7 +328,7 @@ async def test_cold_cache_can_forget_current_channel_without_touching_old_dashbo
     db.guild_cache.clear()
     coll.guild.update(dashboard_revision=8, tts_enabled=False)
     expected = deepcopy(coll.guild)
-    del expected["tts_voice_channel_id"]
+    expected["tts_voice_channel_id"] = 0
     await db.set_tts_voice_channel_id(GUILD, None)
     await check_channel_after_restart(coll, expected)
 
