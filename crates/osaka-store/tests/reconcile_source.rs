@@ -102,6 +102,86 @@ fn invalid_second_cut_must_not_replace_a_pending_one() {
 }
 
 #[test]
+fn partial_cuts_reconcile_in_both_orders_and_in_a_duplicate_batch() {
+    for reverse in [false, true] {
+        for batch in [false, true] {
+            for typed in [false, true] {
+                let (mut store, id) = setup();
+                let eight = json!({"type":"guild","guild_id":id,"dashboard_revision":8,
+                    "dashboard_changed_sections":["tts"],"tts_enabled":false,
+                    "tts_last_disabled_revision":8});
+                let mut next = ten(id, false, 9);
+                next["dashboard_changed_sections"] = json!(["general", "birthday"]);
+                let mut pair = [eight, next.clone()];
+                if reverse {
+                    pair.reverse();
+                }
+                if batch {
+                    assert_eq!(store.observe_records(id, pair), Err(Error::InvalidDocument));
+                    store = from_slice(&to_vec(&store).unwrap()).unwrap();
+                    assert_eq!(store.voice(id), Err(Error::Suspended));
+                    assert!(store.pending(id).is_empty());
+                } else {
+                    for image in pair {
+                        reject(&mut store, id, image, typed);
+                    }
+                }
+                next["dashboard_section_revisions"]["general"] = json!(10);
+                reject(&mut store, id, next.clone(), !typed);
+                next["tts_last_disabled_revision"] = json!(8);
+                let keys = store.observe_records(id, [next.clone()]).unwrap();
+                assert_eq!(keys.len(), 3);
+                assert_eq!(store.voice(id).unwrap().tts_last_disabled_revision, 8);
+                assert!(store.observe_records(id, [next]).unwrap().is_empty());
+                assert_eq!(store.pending(id), keys);
+            }
+        }
+    }
+}
+
+#[test]
+fn late_eight_makes_ten_possible_again_after_nine_and_restart() {
+    for order in [
+        [8, 9, 10],
+        [8, 10, 9],
+        [9, 8, 10],
+        [9, 10, 8],
+        [10, 8, 9],
+        [10, 9, 8],
+    ] {
+        let (mut store, id) = setup();
+        for rev in order {
+            let partial = json!({"type":"guild","guild_id":id,"dashboard_revision":rev,
+                "dashboard_changed_sections":["tts"],"tts_enabled":false,
+                "tts_last_disabled_revision":rev});
+            reject(&mut store, id, partial, rev == 9);
+        }
+        let mut fixed = ten(id, false, 8);
+        fixed["dashboard_section_revisions"]["tts"] = json!(10);
+        reject(&mut store, id, fixed.clone(), false);
+        fixed["tts_last_disabled_revision"] = json!(10);
+        assert_eq!(store.observe_records(id, [fixed]).unwrap().len(), 2);
+        assert_eq!(store.voice(id).unwrap().tts_last_disabled_revision, 10);
+    }
+}
+
+#[test]
+fn malformed_or_future_stamp_is_not_an_explicit_disable_at_eight() {
+    for stamp in [json!(null), json!("7"), json!(-1), json!(9)] {
+        let (mut store, id) = setup();
+        let partial = json!({"type":"guild","guild_id":id,"dashboard_revision":8,
+            "dashboard_changed_sections":["tts"],"dashboard_section_revisions":{"tts":stamp},
+            "tts_enabled":false,"tts_last_disabled_revision":8});
+        assert!(store.observe_records(id, [partial]).is_err());
+        assert_eq!(store.voice(id), Err(Error::Suspended));
+        assert_eq!(
+            store.observe_records(id, [ten(id, true, 0)]).unwrap().len(),
+            2
+        );
+    }
+}
+
+#[test]
 fn stamped_legacy_owns_tts_but_not_unrelated_preferences() {
     for reverse in [false, true] {
         let (_, id) = setup();

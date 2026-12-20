@@ -267,6 +267,36 @@ fn successive_incomplete_reads_preserve_the_same_cut() {
     }
 }
 
+#[test]
+fn stale_tts_stamp_cannot_release_b_after_an_announced_disable() {
+    for via in [Input::Raw, Input::Typed] {
+        for stamp in [0, 7] {
+            let mut store = Store::default();
+            let (id, mut q) = seed(&mut store, GUILD);
+            let mut eight = partial(id, 8, 8);
+            eight["tts_enabled"] = json!(false);
+            eight["dashboard_changed_sections"] = json!(["birthday", "tts"]);
+            eight["dashboard_section_revisions"] = json!({"birthday":8, "tts":stamp});
+            assert_eq!(
+                observe(&mut store, id, via, eight),
+                Err(Error::InvalidRevision)
+            );
+            restart(&mut store);
+            blocked(&store, id, &mut q, 8);
+            assert_eq!(
+                observe(&mut store, id, via, ten(id, 0)),
+                Err(Error::InvalidRevision)
+            );
+            restart(&mut store);
+            blocked(&store, id, &mut q, 10);
+            let [tts, _] = recover_ten(&mut store, id, via, 8);
+            replay(&mut store, &mut q, &tts, &[B, C]);
+            assert!(!q.try_start(snap(store.voice(id).unwrap()), B).unwrap());
+            resume_d(&store, id, &mut q);
+        }
+    }
+}
+
 fn check_replay(via: Input, cut: u64, missing: &str) {
     let mut store = Store::default();
     let (id, mut q) = seed(&mut store, GUILD);
