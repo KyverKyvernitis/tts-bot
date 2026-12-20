@@ -165,19 +165,96 @@ fn late_eight_makes_ten_possible_again_after_nine_and_restart() {
     }
 }
 
+fn invalid_maps() -> impl Iterator<Item = Value> {
+    [
+        json!(null),
+        json!("7"),
+        json!(true),
+        json!([]),
+        json!(-1),
+        json!(9),
+    ]
+    .into_iter()
+    .flat_map(|bad| [bad.clone(), json!({"tts":bad})])
+}
+
+fn announced_disable(id: GuildId, map: Value) -> Value {
+    json!({"type":"guild","guild_id":id,"dashboard_revision":8,
+        "dashboard_changed_sections":["tts"],"dashboard_section_revisions":map,
+        "tts_enabled":false,"tts_last_disabled_revision":8})
+}
+
 #[test]
-fn malformed_or_future_stamp_is_not_an_explicit_disable_at_eight() {
-    for stamp in [json!(null), json!("7"), json!(-1), json!(9)] {
+fn explicit_disable_requires_confirmation_even_with_an_invalid_map_or_stamp() {
+    for map in invalid_maps() {
         let (mut store, id) = setup();
-        let partial = json!({"type":"guild","guild_id":id,"dashboard_revision":8,
-            "dashboard_changed_sections":["tts"],"dashboard_section_revisions":{"tts":stamp},
-            "tts_enabled":false,"tts_last_disabled_revision":8});
-        assert!(store.observe_records(id, [partial]).is_err());
+        assert!(store
+            .observe_records(id, [announced_disable(id, map)])
+            .is_err());
+        store = from_slice(&to_vec(&store).unwrap()).unwrap();
         assert_eq!(store.voice(id), Err(Error::Suspended));
-        assert_eq!(
-            store.observe_records(id, [ten(id, true, 0)]).unwrap().len(),
-            2
-        );
+        assert_eq!(store.get(id).unwrap().dashboard_revision, 7);
+        assert!(store.pending(id).is_empty());
+
+        reject(&mut store, id, ten(id, true, 0), false);
+        let fixed = ten(id, true, 8);
+        let keys = store.observe_records(id, [fixed.clone()]).unwrap();
+        assert_eq!(keys.len(), 2);
+        assert_eq!(store.voice(id).unwrap().tts_last_disabled_revision, 8);
+        assert!(store.observe_records(id, [fixed]).unwrap().is_empty());
+        assert_eq!(store.pending(id), keys);
+    }
+}
+
+#[test]
+fn invalid_stamp_alone_cannot_require_a_cut_or_delay_a_clean_eight() {
+    for map in invalid_maps() {
+        for (field, replacement) in [
+            ("dashboard_changed_sections", None),
+            ("tts_enabled", None),
+            ("tts_enabled", Some(json!(true))),
+            ("tts_last_disabled_revision", None),
+            ("tts_last_disabled_revision", Some(json!(0))),
+            ("tts_last_disabled_revision", Some(json!(9))),
+            ("guild_id", Some(json!("123456789012345679"))),
+        ] {
+            let (mut store, id) = setup();
+            let mut partial = announced_disable(id, map.clone());
+            if let Some(value) = replacement {
+                partial[field] = value;
+            } else {
+                partial.as_object_mut().unwrap().remove(field);
+            }
+            assert!(store.observe_records(id, [partial]).is_err());
+            store = from_slice(&to_vec(&store).unwrap()).unwrap();
+            assert_eq!(store.voice(id), Err(Error::Suspended));
+            assert!(store.pending(id).is_empty());
+            let seven = store.get(id).unwrap();
+            let clean = match field {
+                "dashboard_changed_sections" | "guild_id" => seven.advance(7, "birthday", None),
+                _ => seven.advance(7, "tts", Some(true)),
+            }
+            .unwrap();
+            assert_eq!(store.observe(clean).unwrap().len(), 1);
+            assert_eq!(store.voice(id).unwrap().tts_last_disabled_revision, 0);
+        }
+    }
+}
+
+#[test]
+fn a_future_stamp_cannot_raise_the_revision_of_an_announced_disable() {
+    for typed in [false, true] {
+        let (mut store, id) = setup();
+        let partial = announced_disable(id, json!({"tts":99}));
+        reject(&mut store, id, partial, typed);
+        let seven = store.get(id).unwrap();
+        let zero = seven.advance(7, "tts", Some(true)).unwrap();
+        let eight = seven.advance(7, "tts", Some(false)).unwrap();
+        assert_eq!(store.observe(zero), Err(Error::InvalidRevision));
+        assert_eq!(store.voice(id), Err(Error::Suspended));
+        assert!(store.pending(id).is_empty());
+        assert_eq!(store.observe(eight).unwrap().len(), 1);
+        assert_eq!(store.voice(id).unwrap().tts_last_disabled_revision, 8);
     }
 }
 

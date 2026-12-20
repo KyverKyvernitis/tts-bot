@@ -200,7 +200,8 @@ fn first_coherent_snapshot_after_a_failed_load_creates_no_old_effects() {
 
 #[test]
 fn impossible_or_foreign_marks_do_not_force_a_cut_on_a_clean_repair() {
-    for (enabled, stamp, cut) in [(true, 8, 8), (false, 8, 9), (false, 99, 8)] {
+    // Sem marca plausível, nem o carimbo futuro nem a outra guilda exigem corte.
+    for (enabled, stamp, cut) in [(true, 8, 8), (false, 8, 9), (false, 99, 0)] {
         let (mut store, seven, control) = baseline(json!({"tts": 7}));
         let id = seven.guild_id;
         let partial = json!({
