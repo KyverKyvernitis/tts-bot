@@ -204,3 +204,42 @@ fn replaying_only_bot_changes_does_not_resolve_a_voice_conflict() {
         .is_empty());
     assert_eq!(store.voice(id), Ok(&current));
 }
+
+#[test]
+fn a_calendar_update_cannot_erase_an_explicit_zero_and_bypass_a_later_conflict() {
+    let current = GuildDocument::from_records([image(true, 0)]).unwrap();
+    let id = current.guild_id;
+    let calendar = current.advance(12, "birthday", None).unwrap();
+    let mut partial = json!(calendar);
+    partial
+        .as_object_mut()
+        .unwrap()
+        .remove("tts_last_disabled_revision");
+    let mut conflict = image(false, 13);
+    conflict["dashboard_revision"] = json!(13);
+    conflict["dashboard_changed_sections"] = json!(["birthday", "tts"]);
+    conflict["dashboard_section_revisions"] = json!({"tts":13,"birthday":13});
+    let conflict = GuildDocument::from_records([conflict]).unwrap();
+
+    for typed in [false, true] {
+        let mut store = Store::default();
+        store.reconfirm_voice(id, current.clone()).unwrap();
+        let first = if typed {
+            store.observe(from_value(partial.clone()).unwrap())
+        } else {
+            store.observe_records(id, [partial.clone()])
+        };
+        assert_eq!(first, Err(Error::InvalidRevision));
+        assert_eq!(store.get(id), Some(&current));
+        assert!(store.pending(id).is_empty());
+        // A 13 corrigida ainda é uma atualização comum de aniversário.
+        assert_eq!(store.observe(calendar.clone()).unwrap().len(), 1);
+        assert_eq!(store.observe(conflict.clone()), Err(Error::InvalidRevision));
+        store = from_slice(&to_vec(&store).unwrap()).unwrap();
+        assert_eq!(store.observe(calendar.clone()), Err(Error::Suspended));
+        assert!(store
+            .reconfirm_voice(id, calendar.clone())
+            .unwrap()
+            .is_empty());
+    }
+}
