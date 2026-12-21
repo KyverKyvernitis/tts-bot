@@ -4,6 +4,7 @@
 Supply the SHA-256 of each original manifest independently. Use a trusted local
 osaka-release binary. By default the proof uses private HTTP status requests.
 Use --cache to exercise only private cache reads and writes on each serving child.
+Use --shared-cache to read A's entry in B and both entries on return to A.
 No mode requests provider synthesis or audio playback.
 """
 
@@ -258,19 +259,15 @@ def verify_cache_files(cache, expected):
             raise RuntimeError("private cache entry changed")
 
 
-def exercise_cache(process, path, directory, manifest):
-    """Require two independent cache hits and intact entries after a bad write."""
-    cache = path.parent / "cache"
-    if not stat.S_ISDIR(cache.lstat().st_mode) or any(cache.iterdir()):
-        raise RuntimeError("expected empty private worker cache")
-    expected = {}
-    cases = cache_fixtures(process.pid)
-    _, _, base_key, _ = cases[0]
-    _, _, variant_key, variant_data = cases[1]
+class CacheClient:
+    """Both experiments use the same cache-only transport and strict receipts."""
 
-    def exchange(route, data, headers):
-        return cache_exchange(process, path, directory, manifest, route, data, headers)
+    def __init__(self, process, path, directory, manifest):
+        self.target = process, path, directory, manifest
+        self.version = manifest["version"]
+        self.base_key = cache_fixtures(process.pid)[0][2]
 
+    @staticmethod
     def json_receipt(status, headers, data, wanted):
         if status != wanted or headers.get("content-type", "").split(";")[0] != "application/json":
             raise ValueError("unexpected cache HTTP response")
@@ -279,13 +276,14 @@ def exercise_cache(process, path, directory, manifest):
             raise ValueError("invalid cache JSON receipt")
         return reply
 
-    def stream(segmented, payload=None):
+    def stream(self, segmented, payload=None):
         # Reads always use the base key. The worker must derive its own variant.
-        data = json.dumps({"engine": "gtts", "text": "cache proof", "cache_key": base_key,
+        data = json.dumps({"engine": "gtts", "text": "cache proof", "cache_key": self.base_key,
                            "cache_mode": "only", "cache_only": True, "startup_segments": segmented}).encode()
-        status, headers, body = exchange("/tts-agent/synthesize.stream", data, {"Content-Type": "application/json"})
+        status, headers, body = cache_exchange(*self.target, "/tts-agent/synthesize.stream", data,
+                                               {"Content-Type": "application/json"})
         if payload is None:
-            reply = json_receipt(status, headers, body, 409)
+            reply = self.json_receipt(status, headers, body, 409)
             if (reply.get("error") != "cache_miss" or reply.get("cache_hit") is not False
                     or reply.get("cache_only") is not True or reply.get("engine") != "gtts"):
                 raise ValueError("missing cache-only miss")
@@ -293,17 +291,17 @@ def exercise_cache(process, path, directory, manifest):
             required = {"transfer-encoding": "chunked", "content-type": "audio/mpeg",
                         "x-core-worker-audio-format": "mp3", "x-core-worker-engine": "gtts",
                         "x-core-worker-cache-hit": "true", "x-core-worker-stream-protocol": "2",
-                        "x-core-worker-version": manifest["version"]}
+                        "x-core-worker-version": self.version}
             if status != 200 or body != payload or any(headers.get(k) != v for k, v in required.items()):
                 raise ValueError("unexpected cache stream or bytes")
         return status
 
-    def store(name, payload, invalid=False):
+    def store(self, name, payload, invalid=False):
         headers = {"Content-Type": "application/octet-stream", "X-Core-Cache-Key": name,
                    "X-Core-Audio-Format": "mp3", "X-Core-Sha256": hashlib.sha256(payload).hexdigest()}
         data = payload[:-1] + b"!" if invalid else payload
-        status, fields, body = exchange("/tts-agent/cache.raw", data, headers)
-        reply = json_receipt(status, fields, body, 400 if invalid else 200)
+        status, fields, body = cache_exchange(*self.target, "/tts-agent/cache.raw", data, headers)
+        reply = self.json_receipt(status, fields, body, 400 if invalid else 200)
         if invalid:
             if not isinstance(reply.get("error"), str) or "SHA-256" not in reply["error"]:
                 raise ValueError("invalid cache write rejection")
@@ -311,22 +309,33 @@ def exercise_cache(process, path, directory, manifest):
             if (reply.get("cache_stored") is not True or type(reply.get("size")) is not int
                     or reply["size"] != len(payload)):
                 raise ValueError("invalid cache write receipt")
-            expected[cache / (name + ".mp3")] = payload
-        verify_cache_files(cache, expected)
         return status
 
+
+def exercise_cache(process, path, directory, manifest):
+    """Require two independent cache hits and intact entries after a bad write."""
+    cache = path.parent / "cache"
+    if not stat.S_ISDIR(cache.lstat().st_mode) or any(cache.iterdir()):
+        raise RuntimeError("expected empty private worker cache")
+    expected = {}
+    cases = cache_fixtures(process.pid)
+    _, _, variant_key, variant_data = cases[1]
+    client = CacheClient(process, path, directory, manifest)
     worker, = (item for item in manifest["artifacts"] if item["name"] == "tts-worker")
     result = {"pid": process.pid, "worker_sha256": worker["sha256"]}
     for label, segmented, name, payload in cases:
-        miss = stream(segmented)
-        written = store(name, payload)
-        hit = stream(segmented, payload)
+        miss = client.stream(segmented)
+        written = client.store(name, payload)
+        expected[cache / (name + ".mp3")] = payload
+        verify_cache_files(cache, expected)
+        hit = client.stream(segmented, payload)
         result[label] = {"key": name, "format": "mp3", "bytes": len(payload),
                          "sha256": hashlib.sha256(payload).hexdigest(), "miss_status": miss,
                          "write_status": written, "hit_status": hit, "eof": True}
-    result["invalid_write_status"] = store(variant_key, variant_data, invalid=True)
+    result["invalid_write_status"] = client.store(variant_key, variant_data, invalid=True)
+    verify_cache_files(cache, expected)
     for label, segmented, _, payload in cases:
-        result[label]["reread_status"] = stream(segmented, payload)
+        result[label]["reread_status"] = client.stream(segmented, payload)
     return result
 
 
@@ -347,8 +356,95 @@ def verify_cache_receipt(serving):
             raise RuntimeError("incomplete cache evidence: " + label)
 
 
+# The second column selects startup_segments. Only the two writers publish.
+SHARED_STEPS = {
+    "A": (("miss", False), ("write", False), ("hit", False), ("miss", True)),
+    "B": (("hit", False), ("miss", True), ("write", True), ("hit", True), ("hit", False)),
+    "return-A": (("hit", False), ("hit", True)),
+}
+
+
+def cache_event(action, segmented, actor, writer, status):
+    """Keep the origin of the bytes separate from the child answering the request."""
+    label, _, key, payload = cache_fixtures(writer[0] if writer else actor[0])[segmented]
+    event = {"operation": action, "variant": label, "key": key, "http_status": status,
+             "pid": actor[0], "worker_sha256": actor[1]}
+    if writer:
+        event.update(writer_pid=writer[0], writer_sha256=writer[1], bytes=len(payload),
+                     sha256=hashlib.sha256(payload).hexdigest())
+    if action == "hit":
+        event["eof"] = True
+    return event
+
+
+class SharedCache:
+    """One new directory for the serving children only. Never import an existing cache."""
+
+    def __init__(self, parent):
+        self.directory = parent / "shared-cache"
+        self.directory.mkdir(mode=0o700)
+        self.original = self.directory.lstat()
+        self.expected = {}
+        self.identities = {}
+        self.writers = {}
+        self.check_files()
+
+    def check_files(self):
+        info = self.directory.lstat()
+        if (not os.path.samestat(info, self.original) or not stat.S_ISDIR(info.st_mode)
+                or stat.S_IMODE(info.st_mode) != 0o700 or info.st_uid != os.getuid()):
+            raise RuntimeError("shared cache directory changed")
+        verify_cache_files(self.directory, self.expected)
+        for entry in self.expected:
+            info = entry.lstat()
+            # atime can move on a read. A replacement with identical bytes must still fail.
+            identity = (info.st_dev, info.st_ino, info.st_mtime_ns, info.st_ctime_ns)
+            if info.st_nlink != 1 or self.identities.setdefault(entry, identity) != identity:
+                raise RuntimeError("shared cache entry rewritten")
+
+    def exercise(self, stage, process, path, directory, manifest):
+        self.check_files()
+        client = CacheClient(process, path, directory, manifest)
+        worker, = (item for item in manifest["artifacts"] if item["name"] == "tts-worker")
+        actor = process.pid, worker["sha256"]
+        events = []
+        for action, segmented in SHARED_STEPS[stage]:
+            _, _, key, data = cache_fixtures(process.pid)[segmented]
+            entry = self.directory / (key + ".mp3")
+            if action == "write":
+                if entry in self.expected:
+                    raise RuntimeError("duplicate shared cache publication")
+                status = client.store(key, data)
+                self.expected[entry] = data
+                self.writers[segmented] = actor
+            else:
+                if (entry in self.expected) != (action == "hit"):
+                    raise RuntimeError("unexpected shared cache state")
+                status = client.stream(segmented, self.expected.get(entry))
+            self.check_files()
+            events.append(cache_event(action, segmented, actor, self.writers.get(segmented), status))
+        return events
+
+
+def verify_shared_receipt(stage, serving, completed):
+    """Reconstruct each expected read from the accepted writer PID and pinned executable."""
+    if [step["stage"] for step in completed] + [stage] != list(SHARED_STEPS)[:len(completed) + 1]:
+        raise RuntimeError("unexpected shared cache stage")
+    actors = [(s["serving"]["pid"], s["serving"]["worker_sha256"]) for s in completed]
+    actors.append((serving["pid"], serving["worker_sha256"]))
+    expected = []
+    for action, segmented in SHARED_STEPS[stage]:
+        writer = None if action == "miss" else actors[int(segmented)]
+        expected.append(cache_event(action, segmented, actors[-1], writer, 409 if action == "miss" else 200))
+    events = serving.get("shared_cache")
+    if (events != expected or serving.get("files_preserved") is not True
+            or any(type(value) is not type(wanted[key])
+                   for event, wanted in zip(events, expected) for key, value in event.items())):
+        raise RuntimeError("inconsistent shared cache receipt")
+
+
 @contextlib.contextmanager
-def worker_child(directory, manifest, *, cache_proof=False):
+def worker_child(directory, manifest, *, cache_proof=False, shared=None):
     worker = (directory / "tts-worker").absolute()
     if not stat.S_ISREG(worker.lstat().st_mode):
         raise ValueError("expected regular worker executable")
@@ -364,8 +460,13 @@ def worker_child(directory, manifest, *, cache_proof=False):
         raise OSError(exc.errno, "private AF_UNIX socket unavailable") from exc
     with tempfile.TemporaryDirectory(prefix="u3-") as tmp:
         root = Path(tmp).resolve()
-        path, cache = root / "s", root / "cache"
-        cache.mkdir(mode=0o700)
+        path = root / "s"
+        if shared is None:
+            cache = root / "cache"
+            cache.mkdir(mode=0o700)
+        else:
+            shared.check_files()
+            cache = shared.directory
         command = [str(worker), "--socket", str(path), "--cache-dir", str(cache), "--owner-stdin"]
         process = subprocess.Popen(command, cwd=root, env={"HOME": str(root), "TMPDIR": str(root)},
                                    stdin=subprocess.PIPE, stdout=subprocess.DEVNULL,
@@ -390,10 +491,11 @@ def worker_child(directory, manifest, *, cache_proof=False):
         if process.returncode != 0 or os.path.lexists(path):
             raise RuntimeError("worker exit or socket check failed")
         # Check the final files again after shutdown, before the private directory is discarded.
-        expected = {}
-        if cache_proof:
-            expected = {cache / (key + ".mp3"): data for _, _, key, data in cache_fixtures(process.pid)}
-        verify_cache_files(cache, expected)
+        if shared is None:
+            expected = {}
+            if cache_proof:
+                expected = {cache / (key + ".mp3"): data for _, _, key, data in cache_fixtures(process.pid)}
+            verify_cache_files(cache, expected)
         with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as client:
             client.settimeout(1)
             try:
@@ -410,16 +512,21 @@ def probe(directory, manifest):
     return dict(result, role="probe", exited=True, socket_closed=True, cache_empty=True)
 
 
-def serve(directory, manifest, *, cache=False):
-    with worker_child(directory, manifest, cache_proof=cache) as (process, path):
+def serve(directory, manifest, *, cache=False, shared=None, stage=None):
+    with worker_child(directory, manifest, cache_proof=cache, shared=shared) as (process, path):
         verify_responder(process, path, directory, manifest)
         result = verify_responder(process, path, directory, manifest, task=True)
         if cache:
             result["cache"] = exercise_cache(process, path, directory, manifest)
-    return dict(result, role="serve", exited=True, socket_closed=True, cache_empty=not cache)
+        if shared is not None:
+            result["shared_cache"] = shared.exercise(stage, process, path, directory, manifest)
+    if shared is not None:
+        shared.check_files()
+        result["files_preserved"] = True
+    return dict(result, role="serve", exited=True, socket_closed=True, cache_empty=not cache and shared is None)
 
 
-def select(root, pkg, previous, verifier, pids=None, *, cache=False):
+def select(root, pkg, previous, verifier, pids=None, *, cache=False, shared=None, stage=None):
     if pids is None:
         pids = set()
     probes = []
@@ -434,7 +541,7 @@ def select(root, pkg, previous, verifier, pids=None, *, cache=False):
                 or type(receipt.get("protocol")) is not int or receipt["protocol"] != 1
                 or receipt.get("worker_sha256") != pkg.worker_sha256 or receipt.get("worker_health") != "ready"
                 or receipt.get("exited") is not True or receipt.get("socket_closed") is not True
-                or receipt.get("cache_empty") is not (role == "probe" or not cache)
+                or receipt.get("cache_empty") is not (role == "probe" or (not cache and shared is None))
                 or receipt.get("http_status") != 200 or receipt.get("response") != response):
             raise RuntimeError("inconsistent worker receipt")
         if cache and role == "serve":
@@ -464,9 +571,27 @@ def select(root, pkg, previous, verifier, pids=None, *, cache=False):
     if previous is not None:
         audit(verifier, pkg.target, pkg, previous, root)
     options = {"cache": True} if cache else {}
+    if shared is not None:
+        options.update(shared=shared, stage=stage)
     serving = record(serve(root / "current", pkg.manifest, **options), "serve")
     return {"release": pkg.release, "previous": previous.release if previous else None,
             "pair_verified": previous is not None, "probes": probes, "serving": serving}
+
+
+@contextlib.contextmanager
+def proof_directory(report, shared_cache):
+    temp = tempfile.TemporaryDirectory(prefix="tts-aba-")
+    try:
+        with temp as name:
+            yield Path(name).resolve()
+    finally:
+        if shared_cache:
+            try:
+                os.lstat(temp.name)
+            except FileNotFoundError:
+                report["shared_cache_cleaned"] = True
+            else:
+                raise RuntimeError("shared cache cleanup failed")
 
 
 def prove(args, report=None):
@@ -476,6 +601,11 @@ def prove(args, report=None):
     report.update(ok=False, stage="preflight", stages=[], http_verified=False,
                   cache_read_verified=False, synthesis_verified=False, playback_verified=False)
     cache = getattr(args, "cache", False) is True
+    shared_cache = getattr(args, "shared_cache", False) is True
+    if shared_cache:
+        report.update(shared_cache_requested=True, shared_cache_verified=False, shared_cache_cleaned=False)
+        if cache:
+            raise ValueError("choose only one cache proof")
     if cache:
         report["cache_requested"] = True
     target = installer.current_target()
@@ -491,17 +621,22 @@ def prove(args, report=None):
         for label, pkg in (("A", a), ("B", b))
     })
     pids = set()
-    with tempfile.TemporaryDirectory(prefix="tts-aba-") as temp:
-        root = Path(temp).resolve() / "runtime"
+    with proof_directory(report, shared_cache) as temp:
+        root = temp / "runtime"
+        shared = SharedCache(temp) if shared_cache else None
         for label, pkg, previous in (("A", a, None), ("B", b, a), ("return-A", a, b)):
             report["stage"] = label
-            step = select(root, pkg, previous, args.verifier, pids, cache=cache)
+            step = select(root, pkg, previous, args.verifier, pids, cache=cache, shared=shared, stage=label)
+            if shared is not None:
+                verify_shared_receipt(label, step["serving"], report["stages"])
             if label == "A":
                 first = (root / "current" / "tts-worker").stat()
             elif label == "return-A" and not os.path.samestat(first, (root / "current" / "tts-worker").stat()):
                 raise RuntimeError("return did not reuse the original worker")
             report["stages"].append({"stage": label, **step})
-    report.update(ok=True, stage="complete", http_verified=True, cache_read_verified=cache)
+    if shared_cache:
+        report["shared_cache_verified"] = True
+    report.update(ok=True, stage="complete", http_verified=True, cache_read_verified=cache or shared_cache)
     return report
 
 
@@ -512,8 +647,11 @@ def main():
         parser.add_argument("--sha-" + label, required=True, help="trusted SHA-256 of the original manifest")
     parser.add_argument("--verifier", type=Path, required=True, help="path to the local osaka-release executable")
     parser.add_argument("--target", help="expected host target")
-    parser.add_argument("--cache", action="store_true",
-                        help="also verify cache-only misses, writes and exact streaming hits for each worker")
+    modes = parser.add_mutually_exclusive_group()
+    modes.add_argument("--cache", action="store_true",
+                       help="verify cache-only misses, writes and exact streaming hits for each worker")
+    modes.add_argument("--shared-cache", action="store_true",
+                       help="verify A to B and B to A reads in one disposable private cache")
     report = {}
     try:
         prove(parser.parse_args(), report)
