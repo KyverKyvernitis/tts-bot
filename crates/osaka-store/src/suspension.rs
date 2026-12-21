@@ -107,13 +107,27 @@ impl Suspension {
         previous: Option<&GuildDocument>,
         global: u64,
         announced: impl Iterator<Item = &'a str>,
-        stamps: impl Iterator<Item = (&'a str, u64)>,
+        mut stamps: impl Iterator<Item = (&'a str, u64)>,
         enabled: Option<bool>,
         cut: Option<u64>,
     ) {
         self.global = self.global.max(global);
         let known = previous.map_or(0, |doc| doc.dashboard_revision);
         if global <= known {
+            // Na mesma revisão, uma contradição explícita de TTS exige
+            // nova consulta à fonte. Campos ausentes não são valores novos.
+            if let Some(old) = previous.filter(|old| {
+                global == known && old.enabled_present && old.cut_present && old.tts_revision() > 0
+            }) {
+                if enabled.is_some_and(|value| value != old.tts_enabled)
+                    || cut.is_some_and(|rev| rev <= global && rev != old.tts_last_disabled_revision)
+                    || stamps.any(|(name, rev)| {
+                        name == "tts" && rev > 0 && rev <= global && rev != old.tts_revision()
+                    })
+                {
+                    self.require_confirmation();
+                }
+            }
             return;
         }
         // A lista pode anunciar uma seção cujo carimbo individual ainda falta.
@@ -219,6 +233,7 @@ impl Suspension {
 
     pub fn merge(&mut self, hints: Self) {
         self.global = self.global.max(hints.global);
+        self.needs_confirmation |= hints.needs_confirmation;
         self.cuts.extend(hints.cuts);
         for (section, revision) in hints.sections {
             self.require(section, revision);

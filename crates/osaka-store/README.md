@@ -58,6 +58,18 @@ Os cortes pendentes são avaliados por revisão, incluindo a marca da imagem vá
 
 Na entrega de TTS, devolva ao `try_apply` o tamanho de `discarded` do recibo da fila. Sem fila, o resultado pode ser zero. Uma falha anterior ao efeito mantém a chave pendente. Após perder a confirmação, consulte `pending` e repita a mesma chave para recuperar a contagem antes de `confirm`. Efeitos já aplicados conservam o resultado. Uma entrega superada ainda sem efeito perde a validade.
 
+### Conflito de voz na mesma revisão
+
+Se uma imagem completa já aceita traz o valor, o carimbo de TTS e a marca de corte, uma contradição explícita desses dados na mesma revisão global suspende a voz até nova confirmação da fonte. Isso vale para `observe` e `observe_records`, inclusive se outro campo impedir a conversão do documento. O bloqueio sobrevive à serialização, a reinícios e a repetições do cache. Os recibos pendentes não executam efeitos durante a suspensão.
+
+O Store compara o booleano explícito, a marca entre zero e a revisão global e o carimbo positivo de TTS até essa revisão. Com registros brutos, só contam os dados da origem que fornece a revisão. Um campo ausente ou ilegível, uma preferência sem revisão própria ou uma alteração isolada de prefixo, canal ou sessão não bastam para exigir essa confirmação.
+
+Para lotes, use `observe_records` diretamente. Mesclar os documentos antes de chamar `observe` pode fazer uma preferência herdada parecer explícita e exigir uma consulta adicional à fonte.
+
+Obtenha uma imagem atual e íntegra do servidor e chame `reconfirm_voice`. Se já chegou uma parcial 13, uma 12 coerente ainda é insuficiente. Sem conflito, a correção completa de uma leitura parcial continua pelo caminho comum. Consulte `voice` mesmo quando a observação não devolver recibos novos.
+
+Uma atualização de outra seção precisa conservar a marca explícita do TTS versionado, inclusive quando vale zero. Se faltar a marca na 13 de aniversário, o Store preserva a 12 e aguarda a 13 completa. Depois de aceitar a 13, continua ignorando observações comuns de revisões globais anteriores.
+
 ### Reversão do comparador
 
 Preserve o arquivo original do `Store` e entregue à versão antiga apenas uma cópia isolada. Ao retornar, restaure o original por desserialização normal. O leitor antigo pode perder `other_cuts` ao regravar a cópia. Se também processar eventos, pode eliminar a suspensão inteira. O JSON resultante pode ser idêntico a um estado antigo legítimo.

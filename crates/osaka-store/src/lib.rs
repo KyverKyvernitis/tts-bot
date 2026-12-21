@@ -242,6 +242,11 @@ impl GuildDocument {
         {
             return Err(Error::InvalidRevision);
         }
+        // Até uma atualização de outra seção precisa conservar o zero
+        // explícito. O valor padrão de um campo ausente também seria zero.
+        if old.tts_revision() > 0 && old.cut_present && !self.cut_present {
+            return Err(Error::InvalidRevision);
+        }
         let cut_changed = self.tts_last_disabled_revision != old.tts_last_disabled_revision;
         if (cut_changed && self.tts_last_disabled_revision <= old.dashboard_revision)
             || (cut_changed
@@ -300,6 +305,12 @@ pub struct Store {
     suspended: BTreeMap<u64, Suspension>,
 }
 
+enum Observation {
+    Typed,
+    Records(Suspension),
+    Confirmation,
+}
+
 impl Store {
     /// Ao voltar de uma versão antiga, prefira a imagem original preservada.
     /// Se o leitor antigo regravou uma cópia, ele pode ter consumido eventos
@@ -333,7 +344,7 @@ impl Store {
             .entry(guild_id.get())
             .or_default()
             .require_confirmation();
-        let keys = self.observe_document(document, true)?;
+        let keys = self.observe_document(document, Observation::Confirmation)?;
         self.voice(guild_id)?;
         Ok(keys)
     }
@@ -365,7 +376,9 @@ impl Store {
         let known = previous.map_or(0, |doc| doc.dashboard_revision);
         let hints = Suspension::from_records(guild_id, previous, &records);
         let error = match GuildDocument::from_records(records) {
-            Ok(doc) if doc.guild_id == guild_id => return self.observe(doc),
+            Ok(doc) if doc.guild_id == guild_id => {
+                return self.observe_document(doc, Observation::Records(hints));
+            }
             Ok(_) => Error::NotGuild,
             Err(error) => error,
         };
@@ -380,13 +393,13 @@ impl Store {
 
     /// Devolve apenas novas notificações. As pendentes sobrevivem à releitura.
     pub fn observe(&mut self, document: GuildDocument) -> Result<Vec<ReceiptKey>, Error> {
-        self.observe_document(document, false)
+        self.observe_document(document, Observation::Typed)
     }
 
     fn observe_document(
         &mut self,
         document: GuildDocument,
-        from_source: bool,
+        origin: Observation,
     ) -> Result<Vec<ReceiptKey>, Error> {
         let guild_id = document.guild_id;
         let revision = document.dashboard_revision;
@@ -394,6 +407,7 @@ impl Store {
             .guilds
             .get(&guild_id.get())
             .map(|guild| &guild.document);
+        let from_source = matches!(origin, Observation::Confirmation);
         let mut validation = match previous {
             Some(old) if revision < old.dashboard_revision => {
                 return if from_source {
@@ -420,7 +434,11 @@ impl Store {
         }
         if let Err(error) = validation {
             let floor = self.suspended.entry(guild_id.get()).or_default();
-            if error != Error::NotGuild {
+            if let Observation::Records(hints) = origin {
+                // A imagem mesclada pode ter herdado uma preferência sem
+                // revisão. Só o registro que forneceu a revisão dá evidência.
+                floor.merge(hints);
+            } else if error != Error::NotGuild {
                 floor.include(&document, previous);
             }
             return Err(error);
