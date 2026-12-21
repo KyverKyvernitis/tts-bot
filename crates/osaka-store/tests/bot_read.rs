@@ -171,3 +171,76 @@ fn a_conflicting_tts_value_cannot_be_accepted_as_a_local_edit() {
     assert_eq!(restored.voice(id), Err(Error::Suspended));
     assert!(restored.reconfirm_voice(id, old).unwrap().is_empty());
 }
+
+#[test]
+fn malformed_old_record_invalidates_only_the_in_flight_read_for_that_guild() {
+    let (mut store, id, old) = setup();
+    let control = initial(2);
+    let other = control.guild_id;
+    store.observe(control.clone()).unwrap();
+    let read = store.begin_bot_read(id).unwrap();
+    let independent = store.begin_bot_read(other).unwrap();
+    let mut broken = json!(old);
+    broken["dashboard_revision"] = json!(6);
+    broken["dashboard_section_revisions"]["tts"] = json!(6);
+    broken["tts_enabled"] = json!(null);
+    assert!(store.observe_records(id, [broken]).is_err());
+    let mut delayed = old.clone();
+    delayed.extra.insert("bot_prefix".into(), json!("?"));
+    delayed
+        .extra
+        .insert("tts_voice_channel_id".into(), json!(422));
+    delayed
+        .extra
+        .insert("tts_voice_session_id".into(), json!("Y"));
+    assert_eq!(store.finish_bot_read(read, delayed), Err(Error::Conflict));
+    assert_eq!(store.voice(id), Ok(&old));
+    assert!(store.pending(id).is_empty());
+    store.finish_bot_read(independent, control).unwrap();
+}
+
+#[test]
+fn fresh_request_cannot_publish_below_a_pending_revision_even_after_restart() {
+    for restart in [false, true] {
+        let (mut store, id, old) = setup();
+        let off = old.advance(7, "tts", Some(false)).unwrap();
+        let read = store.begin_bot_read(id).unwrap();
+        assert_eq!(
+            store.finish_bot_read(read, off.clone()),
+            Err(Error::Conflict)
+        );
+        if restart {
+            store = from_slice(&to_vec(&store).unwrap()).unwrap();
+        }
+        let mut stale = old.clone();
+        stale.extra.insert("bot_prefix".into(), json!("?"));
+        stale.extra.remove("tts_voice_channel_id");
+        stale.extra.remove("tts_voice_session_id");
+        let fresh = store.begin_bot_read(id).unwrap();
+        assert_eq!(store.finish_bot_read(fresh, stale), Err(Error::Conflict));
+        assert_eq!(store.get(id), Some(&old));
+        assert!(store.pending(id).is_empty());
+        assert_eq!(store.voice(id), Err(Error::Suspended));
+        assert_eq!(store.observe(off.clone()).unwrap().len(), 1);
+        assert_eq!(store.voice(id), Ok(&off));
+        assert!(store.observe(off).unwrap().is_empty());
+    }
+}
+
+#[test]
+fn bot_read_cannot_hide_a_late_conflict_that_still_matches_the_tts_section() {
+    let (mut store, id, old) = setup();
+    let calendar = old.advance(7, "birthday", None).unwrap();
+    store.observe(calendar.clone()).unwrap();
+    let mut off = old;
+    off.tts_enabled = false;
+    off.tts_last_disabled_revision = 7;
+    let request = store.begin_bot_read(id).unwrap();
+    assert_eq!(
+        store.finish_bot_read(request, off),
+        Err(Error::InvalidRevision)
+    );
+    assert_eq!(store.voice(id), Err(Error::Suspended));
+    assert_eq!(store.observe(calendar.clone()), Err(Error::Suspended));
+    assert!(store.reconfirm_voice(id, calendar).unwrap().is_empty());
+}

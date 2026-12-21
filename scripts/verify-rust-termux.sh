@@ -5,7 +5,7 @@ set -euo pipefail
 umask 077
 
 osaka_termux_verify() {
-    local rev=${1:-} target=aarch64-linux-android lab log n tool rc=0
+    local rev=${1:-} target=aarch64-linux-android lab log n tool mode rc=0
     [[ $rev =~ ^[0-9a-f]{40}$ && $(git rev-parse --verify "$rev^{commit}") == "$rev" ]] || {
         echo "Informe um SHA de commit completo disponível neste clone." >&2
         return 1
@@ -17,8 +17,8 @@ osaka_termux_verify() {
     for tool in python cargo sha256sum ffmpeg; do
         command -v "$tool" >/dev/null || { echo "Falta o comando $tool." >&2; return 1; }
     done
-    lab=$(mktemp -d "$HOME/osaka-v10.XXXXXX")
-    log="$lab/termux-v10.log"
+    lab=$(mktemp -d "$HOME/osaka-v11.XXXXXX")
+    log="$lab/termux-v11.log"
     echo "Log em $log"
     git worktree add --quiet --detach "$lab/src" "$rev"
     cd "$lab/src"
@@ -55,12 +55,15 @@ osaka_termux_verify() {
     python -B scripts/build-tts-native.py --binaries-only --no-install --profile release --out "$lab/B" 2>&1 | tee -a "$log"
     TTS_PROOF_SHA_B=$(sha256sum "$TTS_PROOF_PACKAGE_B/manifest.json" | cut -d' ' -f1)
     export TTS_PROOF_SHA_A TTS_PROOF_SHA_B TTS_PROOF_LIVE=1
-    osaka_termux_check python -B scripts/prove-tts-native.py --cache --target "$target" \
-        --verifier "$OSAKA_RELEASE_BIN" \
-        --package-a "$TTS_PROOF_PACKAGE_A" --sha-a "$TTS_PROOF_SHA_A" \
-        --package-b "$TTS_PROOF_PACKAGE_B" --sha-b "$TTS_PROOF_SHA_B"
+    for mode in --cache --shared-cache; do
+        osaka_termux_check python -B scripts/prove-tts-native.py "$mode" --target "$target" \
+            --verifier "$OSAKA_RELEASE_BIN" \
+            --package-a "$TTS_PROOF_PACKAGE_A" --sha-a "$TTS_PROOF_SHA_A" \
+            --package-b "$TTS_PROOF_PACKAGE_B" --sha-b "$TTS_PROOF_SHA_B"
+    done
     osaka_termux_check env PYTHONPATH=tests python -B -m unittest -v \
-        test_tts_native_process.PinnedControls.test_old_worker_still_responding_on_its_private_socket
+        test_tts_native_process.PinnedControls.test_old_worker_still_responding_on_its_private_socket \
+        test_tts_native_shared_cache.LiveSharedCache.test_shortened_file_before_first_read_in_b
     echo "Resultado geral = $rc | Log = $log" | tee -a "$log"
     return "$rc"
 }

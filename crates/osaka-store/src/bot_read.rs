@@ -60,6 +60,9 @@ impl Store {
         }
         let old = &mut state.document;
         if source.dashboard_revision < old.dashboard_revision {
+            if source.contradicts_active_tts(old) {
+                self.suspended.entry(id).or_default().require_confirmation();
+            }
             return Err(Error::InvalidRevision);
         }
         if source.dashboard_revision > old.dashboard_revision {
@@ -82,6 +85,15 @@ impl Store {
             return Err(Error::InvalidRevision);
         }
 
+        // A revisão aceita ainda pode estar abaixo de uma leitura pendente.
+        // Não publicar uma sessão antiga enquanto a fonte resolve essa diferença.
+        if self
+            .suspended
+            .get(&id)
+            .is_some_and(|floor| floor.global > source.dashboard_revision)
+        {
+            return Err(Error::Conflict);
+        }
         validate_fields(&source)?;
         for key in [PREFIX, CHANNEL, SESSION] {
             if let Some(value) = source.extra.get(key) {

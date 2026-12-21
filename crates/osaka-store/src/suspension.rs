@@ -74,6 +74,36 @@ impl From<Suspension> for Snapshot {
     }
 }
 
+impl GuildDocument {
+    // Uma marca mais antiga não revoga um corte confirmado. Um corte posterior
+    // ou um estado oposto na mesma revisão de TTS exige nova leitura da fonte.
+    fn late_tts_conflict(
+        &self,
+        global: u64,
+        tts: u64,
+        enabled: Option<bool>,
+        cut: Option<u64>,
+    ) -> bool {
+        self.enabled_present
+            && self.cut_present
+            && tts > 0
+            && tts <= global
+            && tts == self.tts_revision()
+            && (enabled.is_some_and(|on| on != self.tts_enabled)
+                || cut.is_some_and(|rev| rev > self.tts_last_disabled_revision && rev <= tts))
+    }
+
+    pub(super) fn contradicts_active_tts(&self, old: &Self) -> bool {
+        self.is_guild_record()
+            && old.late_tts_conflict(
+                self.dashboard_revision,
+                self.tts_revision(),
+                self.enabled_present.then_some(self.tts_enabled),
+                self.cut_present.then_some(self.tts_last_disabled_revision),
+            )
+    }
+}
+
 impl Suspension {
     // O leitor antigo pode ter consumido eventos e removido todas as marcas.
     pub fn require_confirmation(&mut self) {
@@ -107,13 +137,37 @@ impl Suspension {
         previous: Option<&GuildDocument>,
         global: u64,
         announced: impl Iterator<Item = &'a str>,
-        stamps: impl Iterator<Item = (&'a str, u64)>,
+        mut stamps: impl Iterator<Item = (&'a str, u64)>,
         enabled: Option<bool>,
         cut: Option<u64>,
     ) {
         self.global = self.global.max(global);
         let known = previous.map_or(0, |doc| doc.dashboard_revision);
-        if global <= known {
+        if global < known {
+            if let Some(old) = previous {
+                if stamps.any(|(name, rev)| {
+                    name == "tts" && old.late_tts_conflict(global, rev, enabled, cut)
+                }) {
+                    self.require_confirmation();
+                }
+            }
+            return;
+        }
+        if global == known {
+            // Na mesma revisão, uma contradição explícita de TTS exige
+            // nova consulta à fonte. Campos ausentes não são valores novos.
+            if let Some(old) = previous
+                .filter(|old| old.enabled_present && old.cut_present && old.tts_revision() > 0)
+            {
+                if enabled.is_some_and(|value| value != old.tts_enabled)
+                    || cut.is_some_and(|rev| rev <= global && rev != old.tts_last_disabled_revision)
+                    || stamps.any(|(name, rev)| {
+                        name == "tts" && rev > 0 && rev <= global && rev != old.tts_revision()
+                    })
+                {
+                    self.require_confirmation();
+                }
+            }
             return;
         }
         // A lista pode anunciar uma seção cujo carimbo individual ainda falta.
@@ -219,6 +273,7 @@ impl Suspension {
 
     pub fn merge(&mut self, hints: Self) {
         self.global = self.global.max(hints.global);
+        self.needs_confirmation |= hints.needs_confirmation;
         self.cuts.extend(hints.cuts);
         for (section, revision) in hints.sections {
             self.require(section, revision);

@@ -747,3 +747,51 @@ fn bot_refresh_neither_bypasses_a_new_cut_nor_invents_one() {
         }
     }
 }
+
+#[test]
+fn birthday_does_not_supersede_contradictory_evidence_for_the_current_tts_revision() {
+    for via in [Input::Raw, Input::Typed] {
+        for reboot in [false, true] {
+            let mut store = Store::default();
+            let (id, mut q) = seed(&mut store, GUILD);
+            let mut twelve = json!(store.get(id).unwrap());
+            twelve["dashboard_revision"] = json!(12);
+            twelve["dashboard_section_revisions"] = json!({"tts":12});
+            let on = GuildDocument::from_records([twelve.clone()]).unwrap();
+            let calendar = on.advance(12, "birthday", None).unwrap();
+            store.observe(on.clone()).unwrap();
+            store.observe(calendar.clone()).unwrap();
+            let pending = store.pending(id);
+            q.observe(snap(&calendar)).unwrap();
+            // A 12 confirma a mesma seção TTS ainda vigente na 13.
+            twelve["tts_enabled"] = json!(false);
+            twelve["tts_last_disabled_revision"] = json!(12);
+            let result = observe(&mut store, id, via, twelve);
+            if reboot {
+                restart(&mut store);
+            }
+            if store.voice(id).is_err() {
+                q.invalidate(calendar.dashboard_revision);
+            }
+            assert!(
+                q.try_start(snap(&calendar), B).is_err(),
+                "B não pode iniciar antes da fonte"
+            );
+            assert_eq!(result, Err(Error::InvalidRevision));
+            assert_eq!(store.get(id), Some(&calendar));
+            assert_eq!(store.voice(id), Err(Error::Suspended));
+            assert_eq!(store.observe(calendar.clone()), Err(Error::Suspended));
+            assert_eq!(store.pending(id), pending);
+            assert_eq!(store.reconfirm_voice(id, on), Err(Error::InvalidRevision));
+            assert!(store
+                .reconfirm_voice(id, calendar.clone())
+                .unwrap()
+                .is_empty());
+            q.observe(snap(store.voice(id).unwrap())).unwrap();
+            assert!(q.try_start(snap(&calendar), B).unwrap());
+            assert_eq!(q.pending(), [C]);
+            assert!(q.discarded().is_empty());
+            assert_eq!(store.pending(id), pending);
+        }
+    }
+}

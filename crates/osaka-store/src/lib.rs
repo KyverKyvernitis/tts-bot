@@ -189,10 +189,13 @@ impl GuildDocument {
         Ok(())
     }
 
+    fn is_guild_record(&self) -> bool {
+        self.extra.get("type").is_none_or(|kind| kind == "guild")
+            && self.extra.get("user_id").is_none_or(Value::is_null)
+    }
+
     fn validate(&self) -> Result<(), Error> {
-        if self.extra.get("type").is_some_and(|kind| kind != "guild")
-            || self.extra.get("user_id").is_some_and(|id| !id.is_null())
-        {
+        if !self.is_guild_record() {
             return Err(Error::NotGuild);
         }
         self.validate_sections()?;
@@ -242,6 +245,11 @@ impl GuildDocument {
         if self.tts_revision() > old.dashboard_revision
             && (!self.cut_present || !self.enabled_present)
         {
+            return Err(Error::InvalidRevision);
+        }
+        // Até uma atualização de outra seção precisa conservar o zero
+        // explícito. O valor padrão de um campo ausente também seria zero.
+        if old.tts_revision() > 0 && old.cut_present && !self.cut_present {
             return Err(Error::InvalidRevision);
         }
         let cut_changed = self.tts_last_disabled_revision != old.tts_last_disabled_revision;
@@ -304,6 +312,12 @@ pub struct Store {
     suspended: BTreeMap<u64, Suspension>,
 }
 
+enum Observation {
+    Typed,
+    Records(Suspension),
+    Confirmation,
+}
+
 impl Store {
     /// Ao voltar de uma versão antiga, prefira a imagem original preservada.
     /// Se o leitor antigo regravou uma cópia, ele pode ter consumido eventos
@@ -337,7 +351,7 @@ impl Store {
             .entry(guild_id.get())
             .or_default()
             .require_confirmation();
-        let keys = self.observe_document(document, true)?;
+        let keys = self.observe_document(document, Observation::Confirmation)?;
         self.voice(guild_id)?;
         Ok(keys)
     }
@@ -369,12 +383,16 @@ impl Store {
         let known = previous.map_or(0, |doc| doc.dashboard_revision);
         let hints = Suspension::from_records(guild_id, previous, &records);
         let error = match GuildDocument::from_records(records) {
-            Ok(doc) if doc.guild_id == guild_id => return self.observe(doc),
+            Ok(doc) if doc.guild_id == guild_id => {
+                return self.observe_document(doc, Observation::Records(hints));
+            }
             Ok(_) => Error::NotGuild,
             Err(error) => error,
         };
-        if hints.global >= known {
-            self.cancel_bot_read(guild_id);
+        // A observação interrompe a consulta mesmo quando a imagem é antiga
+        // e falha na conversão antes de chegar a observe_document.
+        self.cancel_bot_read(guild_id);
+        if hints.global >= known || hints.needs_confirmation() {
             self.suspended
                 .entry(guild_id.get())
                 .or_default()
@@ -385,13 +403,13 @@ impl Store {
 
     /// Devolve apenas novas notificações. As pendentes sobrevivem à releitura.
     pub fn observe(&mut self, document: GuildDocument) -> Result<Vec<ReceiptKey>, Error> {
-        self.observe_document(document, false)
+        self.observe_document(document, Observation::Typed)
     }
 
     fn observe_document(
         &mut self,
         document: GuildDocument,
-        from_source: bool,
+        origin: Observation,
     ) -> Result<Vec<ReceiptKey>, Error> {
         let guild_id = document.guild_id;
         self.cancel_bot_read(guild_id);
@@ -400,9 +418,22 @@ impl Store {
             .guilds
             .get(&guild_id.get())
             .map(|guild| &guild.document);
+        let from_source = matches!(origin, Observation::Confirmation);
         let mut validation = match previous {
             Some(old) if revision < old.dashboard_revision => {
-                return if from_source {
+                // Uma mudança de outra seção pode ter avançado a revisão global
+                // sem substituir a revisão de voz que esta imagem contradiz.
+                let conflict = match &origin {
+                    Observation::Records(hints) => hints.needs_confirmation(),
+                    _ => document.contradicts_active_tts(old),
+                };
+                if conflict {
+                    self.suspended
+                        .entry(guild_id.get())
+                        .or_default()
+                        .require_confirmation();
+                }
+                return if from_source || conflict {
                     Err(Error::InvalidRevision)
                 } else {
                     Ok(Vec::new())
@@ -426,7 +457,11 @@ impl Store {
         }
         if let Err(error) = validation {
             let floor = self.suspended.entry(guild_id.get()).or_default();
-            if error != Error::NotGuild {
+            if let Observation::Records(hints) = origin {
+                // A imagem mesclada pode ter herdado uma preferência sem
+                // revisão. Só o registro que forneceu a revisão dá evidência.
+                floor.merge(hints);
+            } else if error != Error::NotGuild {
                 floor.include(&document, previous);
             }
             return Err(error);
