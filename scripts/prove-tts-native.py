@@ -277,6 +277,10 @@ class CacheClient:
         return reply
 
     def stream(self, segmented, payload=None):
+        return self.read_stream(segmented, payload)[0]
+
+    def read_stream(self, segmented, payload):
+        """Return the verified response itself for the optional PCM consumer."""
         # Reads always use the base key. The worker must derive its own variant.
         data = json.dumps({"engine": "gtts", "text": "cache proof", "cache_key": self.base_key,
                            "cache_mode": "only", "cache_only": True, "startup_segments": segmented}).encode()
@@ -294,7 +298,7 @@ class CacheClient:
                         "x-core-worker-version": self.version}
             if status != 200 or body != payload or any(headers.get(k) != v for k, v in required.items()):
                 raise ValueError("unexpected cache stream or bytes")
-        return status
+        return status, body
 
     def store(self, name, payload, invalid=False):
         headers = {"Content-Type": "application/octet-stream", "X-Core-Cache-Key": name,
@@ -364,12 +368,14 @@ SHARED_STEPS = {
 }
 
 
-def cache_event(action, segmented, actor, writer, status):
+def cache_event(action, segmented, actor, writer, status, samples=None):
     """Keep the origin of the bytes separate from the child answering the request."""
     label, _, key, payload = cache_fixtures(writer[0] if writer else actor[0])[segmented]
     event = {"operation": action, "variant": label, "key": key, "http_status": status,
              "pid": actor[0], "worker_sha256": actor[1]}
     if writer:
+        if samples is not None:
+            payload = samples[segmented]
         event.update(writer_pid=writer[0], writer_sha256=writer[1], bytes=len(payload),
                      sha256=hashlib.sha256(payload).hexdigest())
     if action == "hit":
@@ -380,7 +386,9 @@ def cache_event(action, segmented, actor, writer, status):
 class SharedCache:
     """One new directory for the serving children only. Never import an existing cache."""
 
-    def __init__(self, parent):
+    def __init__(self, parent, samples=None, on_hit=None):
+        self.samples = samples
+        self.on_hit = on_hit
         self.directory = parent / "shared-cache"
         self.directory.mkdir(mode=0o700)
         self.original = self.directory.lstat()
@@ -414,19 +422,23 @@ class SharedCache:
             if action == "write":
                 if entry in self.expected:
                     raise RuntimeError("duplicate shared cache publication")
+                if self.samples is not None:
+                    data = self.samples[segmented]
                 status = client.store(key, data)
                 self.expected[entry] = data
                 self.writers[segmented] = actor
             else:
                 if (entry in self.expected) != (action == "hit"):
                     raise RuntimeError("unexpected shared cache state")
-                status = client.stream(segmented, self.expected.get(entry))
+                status, body = client.read_stream(segmented, self.expected.get(entry))
             self.check_files()
-            events.append(cache_event(action, segmented, actor, self.writers.get(segmented), status))
+            if action == "hit" and self.on_hit is not None:
+                self.on_hit(stage, segmented, body)
+            events.append(cache_event(action, segmented, actor, self.writers.get(segmented), status, self.samples))
         return events
 
 
-def verify_shared_receipt(stage, serving, completed):
+def verify_shared_receipt(stage, serving, completed, samples=None):
     """Reconstruct each expected read from the accepted writer PID and pinned executable."""
     if [step["stage"] for step in completed] + [stage] != list(SHARED_STEPS)[:len(completed) + 1]:
         raise RuntimeError("unexpected shared cache stage")
@@ -435,7 +447,7 @@ def verify_shared_receipt(stage, serving, completed):
     expected = []
     for action, segmented in SHARED_STEPS[stage]:
         writer = None if action == "miss" else actors[int(segmented)]
-        expected.append(cache_event(action, segmented, actors[-1], writer, 409 if action == "miss" else 200))
+        expected.append(cache_event(action, segmented, actors[-1], writer, 409 if action == "miss" else 200, samples))
     events = serving.get("shared_cache")
     if (events != expected or serving.get("files_preserved") is not True
             or any(type(value) is not type(wanted[key])
@@ -594,7 +606,7 @@ def proof_directory(report, shared_cache):
                 raise RuntimeError("shared cache cleanup failed")
 
 
-def prove(args, report=None):
+def prove(args, report=None, *, samples=None, on_hit=None):
     if report is None:
         report = {}
     report.clear()
@@ -623,12 +635,12 @@ def prove(args, report=None):
     pids = set()
     with proof_directory(report, shared_cache) as temp:
         root = temp / "runtime"
-        shared = SharedCache(temp) if shared_cache else None
+        shared = SharedCache(temp, samples, on_hit) if shared_cache else None
         for label, pkg, previous in (("A", a, None), ("B", b, a), ("return-A", a, b)):
             report["stage"] = label
             step = select(root, pkg, previous, args.verifier, pids, cache=cache, shared=shared, stage=label)
             if shared is not None:
-                verify_shared_receipt(label, step["serving"], report["stages"])
+                verify_shared_receipt(label, step["serving"], report["stages"], samples)
             if label == "A":
                 first = (root / "current" / "tts-worker").stat()
             elif label == "return-A" and not os.path.samestat(first, (root / "current" / "tts-worker").stat()):
@@ -640,13 +652,17 @@ def prove(args, report=None):
     return report
 
 
-def main():
-    parser = argparse.ArgumentParser(description=__doc__)
+def add_package_arguments(parser):
     for label in ("a", "b"):
         parser.add_argument("--package-" + label, type=Path, required=True)
         parser.add_argument("--sha-" + label, required=True, help="trusted SHA-256 of the original manifest")
     parser.add_argument("--verifier", type=Path, required=True, help="path to the local osaka-release executable")
     parser.add_argument("--target", help="expected host target")
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    add_package_arguments(parser)
     modes = parser.add_mutually_exclusive_group()
     modes.add_argument("--cache", action="store_true",
                        help="verify cache-only misses, writes and exact streaming hits for each worker")

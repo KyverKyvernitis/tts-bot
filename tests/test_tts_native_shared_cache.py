@@ -47,7 +47,9 @@ def stream(data):
     return head + b"%x\r\n" % len(data) + data + b"\r\n0\r\n\r\n"
 
 
-class SharedProof(unittest.TestCase):
+class SimulatedWorkers:
+    """A/B/A fixtures shared by the byte and PCM proofs."""
+
     def setUp(self):
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)
@@ -142,7 +144,8 @@ class SharedProof(unittest.TestCase):
         if len(self.calls) == self.change_stage:
             self.change_at_exit()
 
-    def simulate(self, fault=None, change_stage=2):
+    @contextmanager
+    def simulated_workers(self, fault=None, change_stage=2):
         self.fault, self.change_stage = fault, change_stage
         self.calls, self.servers, self.probes = [], [], []
         self.pids = iter(range(101, 109))
@@ -160,6 +163,12 @@ class SharedProof(unittest.TestCase):
                 patch.object(proof, "audit"), patch.object(proof, "worker_child", side_effect=self.child), \
                 patch.object(proof, "verify_responder", side_effect=status), \
                 patch.object(proof, "worker_identity", side_effect=identity):
+            yield
+
+
+class SharedProof(SimulatedWorkers, unittest.TestCase):
+    def simulate(self, fault=None, change_stage=2):
+        with self.simulated_workers(fault, change_stage):
             return proof.prove(self.args, self.report)
 
     def check_cleanup(self, success):
