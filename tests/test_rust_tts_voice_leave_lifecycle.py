@@ -359,3 +359,76 @@ async def test_panel_failure_preserves_connection_and_releases_timers_on_unload(
     cog.cog_unload()
     assert command_timer.cancelled() and gateway_timer.cancelled()
     assert not cog._voice_leave_commands and not cog._pending_voice_exits
+
+
+@pytest.mark.parametrize("change", ["client", "session", "gateway"])
+async def test_retry_before_new_connection_listener_preserves_queue(change):
+    events = await connected()
+    client = events.guild.voice_client
+    original = events.db.get_tts_voice_session(GUILD)
+    client.disconnect.side_effect = TimeoutError()
+    events.guild.change_voice_state.side_effect = TimeoutError()
+    await leave(events, 901)
+
+    # O estado do Discord pode mudar antes de o listener atualizar o vínculo.
+    if change == "client":
+        client = events.guild.voice_client = SimpleNamespace(
+            guild=events.guild, channel=client.channel, connected=True, session_id="first",
+        )
+    elif change == "session":
+        client.session_id = "second"
+    else:
+        events.me.voice = state(client.channel, "second")
+    client.disconnect = AsyncMock()
+    async with running_queue(events, pending=True) as (current, worker):
+        await leave(events, 901)
+        client.disconnect.assert_not_awaited()
+        assert current.queue.qsize() == 1 and not worker.done()
+        client.session_id = "second"
+        events.me.voice = state(client.channel, "second")
+        await events.cog.on_voice_state_update(events.me, state(None, "second"), events.me.voice)
+        winner = events.db.get_tts_voice_session(GUILD)
+        assert winner[0] == X and winner[1] and winner != original
+        release_on_disconnect(events)
+        await leave(events, 902)
+        client.disconnect.assert_awaited_once()
+        assert worker.cancelled() and current.queue.empty()
+        await assert_absent(events)
+
+
+@pytest.mark.parametrize("action", ["manual", "idle", "alone"])
+async def test_same_client_reconnected_while_waiting(action):
+    events = await connected()
+    client = events.guild.voice_client
+    clear = events.cog._clear_queue_only
+
+    async def switch(*args, **kwargs):
+        result = await clear(*args, **kwargs) if action == "manual" else True
+        client.session_id = "new"
+        events.me.voice = state(client.channel, "new")
+        return result
+
+    if action == "manual":
+        with patch.object(events.cog, "_clear_queue_only", switch):
+            await leave(events, 1001)
+    else:
+        client.channel.members.clear()
+        events.cog._get_guild_toggle_value = switch
+        if action == "idle":
+            await events.cog._disconnect_idle(events.guild)
+        else:
+            with patch.object(voice, "atualizar_ocupacao_ou_agendar_idle", AsyncMock(return_value=False)), \
+                    patch.object(voice.asyncio, "sleep", AsyncMock()):
+                await events.cog._disconnect_if_alone_or_only_bots(events.guild)
+    assert client.session_id == "new"
+    client.disconnect.assert_not_awaited()
+    events.guild.change_voice_state.assert_not_awaited()
+    client.channel.members.append(SimpleNamespace(bot=False))
+    await events.cog.on_voice_state_update(events.me, state(None, "new"), events.me.voice)
+    if action == "manual":
+        await replay_then_leave(events, 1001, 1002)
+    else:
+        release_on_disconnect(events)
+        await leave(events, 1002)
+        client.disconnect.assert_awaited_once()
+        await assert_absent(events)
