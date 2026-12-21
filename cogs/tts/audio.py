@@ -867,12 +867,9 @@ class TTSAudioMixin(ArrangementAudioMixin, SharedSynthesisMixin):
 
         self.guild_states.pop(guild_id, None)
 
-        cleanup = getattr(self, "_cleanup_guild_runtime_state", None)
-        if cleanup is not None:
-            try:
-                cleanup(guild_id)
-            except Exception:
-                logger.exception("[tts_voice] Falha ao limpar estado runtime da guild=%s", guild_id)
+        # A fila pode terminar, inclusive por _clear, com a conexão ainda
+        # ativa ou em restauração. Só o estado de reprodução termina aqui.
+        getattr(self, "_last_announced_author_by_guild", {}).pop(guild_id, None)
 
         return True
 
@@ -8507,7 +8504,8 @@ class TTSAudioMixin(ArrangementAudioMixin, SharedSynthesisMixin):
 
         if (self._get_voice_client_for_guild(guild) is not vc
                 or getattr(self._voice_client_channel(vc), "id", None) != channel_id
-                or (capture and capture(guild.id, channel_id) != expected)):
+                or (capture and capture(guild.id, channel_id) != expected)
+                or (expected and expected[1] and not self._matches_voice_binding(guild, vc, expected))):
             return False
         if vc is None or not self._voice_client_is_connected(vc) or self._voice_client_channel(vc) is None:
             return True
@@ -8541,7 +8539,12 @@ class TTSAudioMixin(ArrangementAudioMixin, SharedSynthesisMixin):
                     await self._clear_remembered_voice_channel(guild.id, expected_session=expected)
             logger.info("[tts_voice] Desconectado por inatividade | guild=%s", guild.id)
             return True
-        except Exception as e:
+        except (asyncio.CancelledError, Exception) as e:
+            current = self._get_voice_client_for_guild(guild)
+            if expected is not None and (current is not vc or not self._voice_client_is_connected(vc)):
+                self._release_voice_binding(guild.id, expected, uncertain=True)
+            if isinstance(e, asyncio.CancelledError):
+                raise
             logger.warning("[tts_voice] Erro ao desconectar por inatividade | guild=%s erro=%s", guild.id, e)
             return False
 
