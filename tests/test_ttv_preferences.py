@@ -182,15 +182,24 @@ async def test_message_preparation_transports_language_and_keeps_original_messag
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("independent_engine", ["edge", "gtts", "android_native"])
-async def test_unknown_ttv_language_rejects_ttv_but_does_not_block_other_engines(independent_engine):
+@pytest.mark.parametrize(
+    ("independent_engine", "queued_engine"),
+    [
+        ("edge", "edge"),
+        ("gtts", "gtts"),
+        ("piper", "piper"),
+        # A preparação da mensagem trata a seleção antiga como alias de Piper.
+        ("android_native", "piper"),
+    ],
+)
+async def test_unknown_ttv_language_rejects_ttv_but_does_not_block_other_engines(independent_engine, queued_engine):
     from test_tts_message_flow import FakeCog, FakeDB, make_message
     from cogs.tts.mensagens.preparacao import preparar_payload_tts_mensagem
     cog = FakeCog(db=FakeDB(resolved={"engine": "edge", "voice": "EdgeVoice", "ttv_language": "ja-JP"}))
     teto = await preparar_payload_tts_mensagem(cog, make_message("'olá"), guild_defaults={}, active_prefix="'", forced_engine="teto")
     assert teto is None
     independent = await preparar_payload_tts_mensagem(cog, make_message(",olá"), guild_defaults={}, active_prefix=",", forced_engine=independent_engine)
-    assert independent.queue_item.engine == independent_engine
+    assert independent.queue_item.engine == queued_engine
 
 
 def test_missing_voice_uses_pururu_without_overwriting_explicit_choices_or_storage(settings):

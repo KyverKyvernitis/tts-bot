@@ -4,6 +4,7 @@
 #![forbid(unsafe_code)]
 
 mod batch;
+mod bot_read;
 mod guild_id;
 mod suspension;
 #[cfg(test)]
@@ -11,6 +12,7 @@ mod tests;
 mod wire;
 
 pub use batch::*;
+pub use bot_read::BotRead;
 pub use guild_id::GuildId;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
@@ -286,6 +288,8 @@ enum Receipt {
 #[derive(Clone, Debug, Deserialize, Serialize)]
 struct GuildState {
     document: GuildDocument,
+    #[serde(skip)]
+    bot_read: bot_read::PendingRead,
     receipts: BTreeMap<String, BTreeMap<u64, Receipt>>,
 }
 
@@ -302,13 +306,17 @@ pub struct Store {
 
 impl Store {
     /// Ao voltar de uma versão antiga, prefira a imagem original preservada.
-    /// Se só restar uma cópia regravada, o JSON não permite distinguir a
-    /// perda de outras marcas de um estado legítimo com um único corte.
-    /// Mantenha esses servidores suspensos até uma leitura direta da fonte.
+    /// Se o leitor antigo regravou uma cópia, ele pode ter consumido eventos
+    /// e eliminado a suspensão. Cada servidor restaurado aguarda a fonte.
     pub fn from_rewritten_snapshot(bytes: &[u8]) -> Result<Self, Error> {
         let mut store: Self = serde_json::from_slice(bytes).map_err(|_| Error::InvalidDocument)?;
+        for (&id, state) in &store.guilds {
+            let floor = store.suspended.entry(id).or_default();
+            floor.global = floor.global.max(state.document.dashboard_revision);
+        }
+        // Uma primeira leitura parcial pode existir sem documento aceito.
         for floor in store.suspended.values_mut() {
-            floor.after_legacy_rewrite();
+            floor.require_confirmation();
         }
         Ok(store)
     }
@@ -323,9 +331,12 @@ impl Store {
         if document.guild_id != guild_id {
             return Err(Error::NotGuild);
         }
-        if !document.enabled_present || !document.cut_present || document.tts_revision() == 0 {
-            return Err(Error::InvalidRevision);
-        }
+        // Uma divergência, inclusive depois de uma confirmação bem-sucedida,
+        // só pode ser resolvida por outra leitura direta da fonte.
+        self.suspended
+            .entry(guild_id.get())
+            .or_default()
+            .require_confirmation();
         let keys = self.observe_document(document, true)?;
         self.voice(guild_id)?;
         Ok(keys)
@@ -363,6 +374,7 @@ impl Store {
             Err(error) => error,
         };
         if hints.global >= known {
+            self.cancel_bot_read(guild_id);
             self.suspended
                 .entry(guild_id.get())
                 .or_default()
@@ -382,16 +394,36 @@ impl Store {
         from_source: bool,
     ) -> Result<Vec<ReceiptKey>, Error> {
         let guild_id = document.guild_id;
+        self.cancel_bot_read(guild_id);
         let revision = document.dashboard_revision;
         let previous = self
             .guilds
             .get(&guild_id.get())
             .map(|guild| &guild.document);
-        let validation = match previous {
-            Some(old) if revision < old.dashboard_revision => return Ok(Vec::new()),
+        let mut validation = match previous {
+            Some(old) if revision < old.dashboard_revision => {
+                return if from_source {
+                    Err(Error::InvalidRevision)
+                } else {
+                    Ok(Vec::new())
+                };
+            }
             Some(old) => document.validate_after(old),
             None => document.validate(),
         };
+        // A confirmação exige uma imagem completa. Na mesma revisão ela não
+        // pode atestar um conteúdo diferente daquele que ficará disponível.
+        // Conservar os indícios de uma leitura incompleta no caminho de erro.
+        if from_source
+            && validation.is_ok()
+            && (!document.enabled_present
+                || !document.cut_present
+                || document.tts_revision() == 0
+                || previous
+                    .is_some_and(|old| old.dashboard_revision == revision && old != &document))
+        {
+            validation = Err(Error::InvalidRevision);
+        }
         if let Err(error) = validation {
             let floor = self.suspended.entry(guild_id.get()).or_default();
             if error != Error::NotGuild {
@@ -421,6 +453,7 @@ impl Store {
                 guild_id.get(),
                 GuildState {
                     document,
+                    bot_read: Default::default(),
                     receipts: BTreeMap::new(),
                 },
             );

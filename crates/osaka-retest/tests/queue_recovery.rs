@@ -702,3 +702,48 @@ fn explicit_disable_must_block_b_even_with_invalid_stamp() {
         resume_d(&store, id, &mut q);
     }
 }
+
+#[test]
+fn bot_refresh_neither_bypasses_a_new_cut_nor_invents_one() {
+    for cut in [false, true] {
+        let mut store = Store::default();
+        let (id, mut queue) = seed(&mut store, GUILD);
+        let old = store.get(id).unwrap().clone();
+        let mut current = if cut {
+            old.advance(7, "tts", Some(false)).unwrap()
+        } else {
+            old.clone()
+        };
+        current.extra.insert("bot_prefix".into(), json!("!"));
+        current
+            .extra
+            .insert("tts_voice_channel_id".into(), json!(411));
+        current
+            .extra
+            .insert("tts_voice_session_id".into(), json!("new"));
+        let read = store.begin_bot_read(id).unwrap();
+        let outcome = store.finish_bot_read(read, current.clone());
+        assert!(store.pending(id).is_empty());
+        if cut {
+            assert_eq!(outcome, Err(Error::Conflict));
+            assert_eq!(store.voice(id), Err(Error::Suspended));
+            restart(&mut store);
+            store.observe(old).unwrap();
+            assert_eq!(store.voice(id), Err(Error::Suspended));
+            assert_eq!(store.observe(current.clone()).unwrap().len(), 1);
+        } else {
+            outcome.unwrap();
+            store.observe(old).unwrap();
+        }
+        let doc = store.voice(id).unwrap();
+        assert_eq!(doc, &current);
+        let view = snap(doc);
+        queue.observe(view).unwrap();
+        assert_eq!(queue.try_start(view, B).unwrap(), !cut);
+        if cut {
+            assert_eq!(queue.discarded(), [B, C]);
+        } else {
+            assert_eq!(queue.pending(), [C]);
+        }
+    }
+}

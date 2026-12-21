@@ -60,8 +60,19 @@ Na entrega de TTS, devolva ao `try_apply` o tamanho de `discarded` do recibo da 
 
 ### Reversão do comparador
 
-Preserve o arquivo original do `Store` e entregue à versão antiga apenas uma cópia isolada. Ao retornar, restaure o original por desserialização normal. O leitor antigo pode conservar o corte efetivo em `cut` e descartar outras marcas em `other_cuts` ao regravar a cópia. O resultado pode ser idêntico a um estado antigo legítimo. A procedência do arquivo precisa ser conhecida pelo chamador.
+Preserve o arquivo original do `Store` e entregue à versão antiga apenas uma cópia isolada. Ao retornar, restaure o original por desserialização normal. O leitor antigo pode perder `other_cuts` ao regravar a cópia. Se também processar eventos, pode eliminar a suspensão inteira. O JSON resultante pode ser idêntico a um estado antigo legítimo.
 
-Se só restar a cópia regravada, use `Store::from_rewritten_snapshot` com os bytes desse arquivo. Servidores com cortes pendentes continuam suspensos mesmo que uma leitura comum pareça completa. O bloqueio sobrevive a outro reinício. Obtenha uma leitura nova da fonte do servidor, construa o `GuildDocument` e chame `reconfirm_voice(guild_id, document)`. Se a fonte estiver indisponível ou a confirmação falhar, mantenha a fila bloqueada. Em caso de sucesso, entregue os recibos pendentes e consulte `voice` antes de promover falas.
+Se só restar a cópia regravada ou processada, siga estes passos.
+
+1. Abra a cópia com `Store::from_rewritten_snapshot`. Todos os servidores restaurados aguardam confirmação individual, mesmo sem marcas. A suspensão sobrevive ao reinício. `get` serve para inspeção. Repetir o cache por `observe` ou `observe_records` não libera a voz.
+2. Consulte a fonte atual do servidor e chame `reconfirm_voice(guild_id, document)` com o estado de TTS, seu carimbo e a marca de corte explícitos. A origem e a atualidade da consulta são responsabilidade do chamador. O método não distingue uma cópia idêntica passada como se viesse da fonte.
+3. Respeite a revisão da cópia e os limites da suspensão, inclusive os indícios de leituras incompletas. Na mesma revisão, o documento inteiro precisa coincidir. Monte o `GuildDocument` de forma consistente, inclusive quanto a `type` e à ordem das seções. Se a fonte estiver indisponível ou houver divergência, mantenha a fila bloqueada até obter uma leitura coerente. Preserve o histórico e os recibos.
+4. Após o sucesso, entregue os recibos de `pending`, inclusive quando a confirmação não criar chaves novas. Consulte `voice` antes da admissão e do primeiro quadro. Confirmar um servidor não libera os demais.
+
+### Limites de memória
+
+O reparo remove as marcas da suspensão resolvida. Recibos aplicados e confirmados conservam o resultado para reentrega. Uma marca antiga recebida tarde pode mudar o corte exigido. Remover marcas ou recibos por idade ou quantidade pode perder essa evidência ou duplicar um efeito.
+
+Para uma integração na VPS de 1 GB, limite a concorrência pelos bytes em uso e processe um conjunto pequeno de servidores por vez. Planeje armazenamento durável por servidor e chave antes de retirar dados da memória. O comparador atual materializa a imagem e a lista de pendências inteiras. A paginação e a persistência ficam para a integração. Se faltar memória para uma reconciliação completa, adie a recuperação mantendo a voz suspensa.
 
 O ensaio serializa uma imagem confiável do próprio `Store`. A autorização vem do chamador e a atomicidade vale para os dados em memória. Persistência, recuperação de quedas entre efeito e recibo e ordenação entre processos ainda dependem de validação conjunta. O comparador não abre conexões, não grava em MongoDB e pode ser removido sem migrar dados.
