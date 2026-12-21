@@ -11,7 +11,7 @@ import type { DashboardDocs } from "./dashboardConfigModel.js";
 export interface DashboardConfigRepository {
   readAll(guildId: string): Promise<DashboardDocs>;
   readGuild(guildId: string): Promise<Record<string, unknown>>;
-  saveDocs(guildId: string, patches: Map<DashboardFieldScope, Record<string, unknown>>, changedSections: string[]): Promise<number | undefined>;
+  saveDocs(guildId: string, patches: Map<DashboardFieldScope, Record<string, unknown>>, changedSections: string[], authorizePublication: () => Promise<void>): Promise<number | undefined>;
 }
 
 export function createDashboardConfigRepository(options: CreateDashboardConfigServiceOptions): DashboardConfigRepository {
@@ -58,10 +58,13 @@ export function createDashboardConfigRepository(options: CreateDashboardConfigSe
     async readGuild(guildId: string) {
       return (await readDoc(guildId, "guild", defaultGuildDoc(guildId))).merged;
     },
-    async saveDocs(guildId, patches, changedSections) {
+    async saveDocs(guildId, patches, changedSections, authorizePublication) {
       const collection = await getCollection();
       const guildIdValue = snowflakeToLong(guildId);
       const jobs: Promise<unknown>[] = [];
+      // Cada tentativa deve revalidar o acesso antes de disparar a primeira
+      // escrita. A leitura dos documentos e o catálogo podem ter demorado.
+      await authorizePublication();
       for (const [scope, patch] of patches.entries()) {
         if (!Object.keys(patch).length) continue;
         const type = scope === "guild" ? "guild" : scope === "welcome" ? WELCOME_DOC_CONFIG : BIRTHDAY_DOC_CONFIG;

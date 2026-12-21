@@ -28,12 +28,12 @@ export function createDashboardConfigService(options: CreateDashboardConfigServi
     async getCommandContext(guildId: string) {
       return dashboardCommandContextFromGuild(await repository.readGuild(guildId));
     },
-    async updateSettings(guildId: string, updates: Record<string, unknown>) {
+    async updateSettings(guildId, updates, authorizePublication) {
       const docs = await repository.readAll(guildId);
       const catalog = Object.prototype.hasOwnProperty.call(updates, "tts.voice") ? await loadDashboardEdgeVoices() : null;
       const plan = planDashboardUpdates(docs, updates, catalog?.voices.map(voice => voice.value));
       const revision = plan.saved.length
-        ? await repository.saveDocs(guildId, plan.patches, plan.changedSections)
+        ? await repository.saveDocs(guildId, plan.patches, plan.changedSections, authorizePublication)
         : undefined;
       return {
         ok: true as const,
