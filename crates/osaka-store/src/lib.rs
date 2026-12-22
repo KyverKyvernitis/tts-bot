@@ -335,6 +335,17 @@ impl Store {
         Ok(store)
     }
 
+    /// Exija uma nova leitura direta se uma conversão externa perdeu os
+    /// registros. Se ainda estiverem disponíveis, prefira observe_records
+    /// para preservar a revisão mínima e os indícios específicos de corte.
+    pub fn require_voice_confirmation(&mut self, guild_id: GuildId) {
+        self.cancel_bot_read(guild_id);
+        self.suspended
+            .entry(guild_id.get())
+            .or_default()
+            .require_confirmation();
+    }
+
     /// O chamador deve obter esta imagem da fonte atual do servidor,
     /// sem reutilizar a cópia regravada nem uma resposta em cache.
     pub fn reconfirm_voice(
@@ -347,10 +358,7 @@ impl Store {
         }
         // Uma divergência, inclusive depois de uma confirmação bem-sucedida,
         // só pode ser resolvida por outra leitura direta da fonte.
-        self.suspended
-            .entry(guild_id.get())
-            .or_default()
-            .require_confirmation();
+        self.require_voice_confirmation(guild_id);
         let keys = self.observe_document(document, Observation::Confirmation)?;
         self.voice(guild_id)?;
         Ok(keys)

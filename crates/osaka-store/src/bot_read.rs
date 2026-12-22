@@ -65,6 +65,11 @@ impl Store {
             }
             return Err(Error::InvalidRevision);
         }
+        // Um perfil pode compartilhar guild_id, mas sua revisão não dá
+        // evidência sobre o painel nem sobre um possível corte de voz.
+        if !source.is_guild_record() {
+            return Err(Error::NotGuild);
+        }
         if source.dashboard_revision > old.dashboard_revision {
             // Não ignorar a possível evidência de um corte enquanto o chamador
             // encaminha a imagem completa ao observador do painel.
