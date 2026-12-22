@@ -861,6 +861,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "osaka-voice"
+version = "0.1.0"
+dependencies = [
+ "osaka-store",
+ "osaka-tts",
+ "serde_json",
+ "tts-policy",
+]
+
+[[package]]
 name = "percent-encoding"
 version = "2.3.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"

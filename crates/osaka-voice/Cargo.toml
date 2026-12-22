@@ -1,0 +1,12 @@
+[package]
+name = "osaka-voice"
+version = "0.1.0"
+edition = "2021"
+publish = false
+description = "Coordenação em memória entre o Store e a fila de voz por servidor"
+
+[dependencies]
+osaka-store = { path = "../osaka-store" }
+osaka-tts = { path = "../osaka-tts" }
+serde_json = "1"
+tts-policy = { path = "../tts-policy" }

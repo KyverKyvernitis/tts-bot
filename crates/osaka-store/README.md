@@ -68,7 +68,7 @@ Para lotes, use `observe_records` diretamente. Mesclar os documentos antes de ch
 
 Obtenha uma imagem atual e íntegra do servidor e chame `reconfirm_voice`. Se já chegou uma parcial 13, uma 12 coerente ainda é insuficiente. Sem conflito, a correção completa de uma leitura parcial continua pelo caminho comum. Consulte `voice` mesmo quando a observação não devolver recibos novos.
 
-Uma atualização de outra seção precisa conservar a marca explícita do TTS versionado, inclusive quando vale zero. Se faltar a marca na 13 de aniversário, o Store preserva a 12 e aguarda a 13 completa. Depois de aceitar a 13, continua ignorando observações comuns de revisões globais anteriores.
+Uma atualização de outra seção precisa conservar a marca explícita do TTS versionado, inclusive quando vale zero. Se faltar a marca na 13 de aniversário, o Store preserva a 12 e aguarda a 13 completa. Depois de aceitar a 13, o TTS 12 continua vigente. Uma 12 atrasada com esse carimbo explícito e estado oposto ou corte posterior válido exige confirmação da fonte. Um carimbo já superado ou um corte anterior não substitui o estado aceito. O [consumidor de voz](../osaka-voice/README.md) invalida a fila na revisão vigente até a reconciliação.
 
 ### Reversão do comparador
 
