@@ -48,6 +48,7 @@ test("o PATCH confirma a sessão e o acesso após o planejamento, antes da prime
         limit() { return this; },
         async toArray() {
           planned = true;
+          if (scenario === "legacy") return [{ guild_id: Long.fromString(guildId), _id: "old", dashboard_revision: 7 }];
           return [{ type: "guild", guild_id: Long.fromString(guildId), _id: "one", dashboard_revision: 7 }];
         },
       };
@@ -108,6 +109,7 @@ test("o PATCH confirma a sessão e o acesso após o planejamento, antes da prime
   assert.equal(writes, 0);
   assert.equal(revisions, 0);
   assert.deepEqual(await save("standalone"), [503]);
+  assert.deepEqual(await save("legacy"), [409]);
   assert.equal(writes, 0);
   assert.deepEqual(await save("allowed"), [200]);
   assert.equal(writes, 2);

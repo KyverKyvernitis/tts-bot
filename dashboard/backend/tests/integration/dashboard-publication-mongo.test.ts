@@ -271,3 +271,72 @@ test("dois lotes mistos sobrepostos replanejam a versão perdedora antes de resp
   assert.deepEqual([day?.announce_hour, day?.announce_minute], [9, 15]);
   assert.deepEqual(await lab.coll.findOne({ guild_id: other.guild_id }, noId), other);
 });
+
+test("a primeira gravação cria campos aninhados e a releitura preserva os irmãos herdados", async t => {
+  const lab = await mongoLab(false);
+  t.after(lab.close);
+  const change = { "tts.rate": "+5%" };
+  const first = await lab.service.updateSettings(id, change, allow);
+  const inserted = await lab.coll.findOne(guild);
+  assert.equal(inserted?.tts_defaults?.rate, "+5%");
+  assert.equal(Object.prototype.hasOwnProperty.call(inserted, "tts_defaults.rate"), false);
+  assert.equal((await lab.service.getSettings(id)).values["tts.rate"], first.values["tts.rate"]);
+
+  const legacyId = "123456789012345699";
+  const key = Long.fromString(legacyId);
+  const legacy = { guild_id: key, tts_defaults: { voice: "local", rate: "+1%", language: "pt-BR", extra: guild_id } };
+  await lab.coll.insertMany([{ ...legacy }, { type: "guild", guild_id: key, dashboard_revision: 7 }]);
+  const saved = await lab.service.updateSettings(legacyId, change, allow);
+  await lab.restart();
+  const read = await lab.service.getSettings(legacyId);
+  assert.equal(saved.values["tts.voice"], "local");
+  assert.equal(read.values["tts.voice"], saved.values["tts.voice"]);
+  assert.equal(read.values["tts.rate"], "+5%");
+  assert.deepEqual((await lab.coll.findOne({ type: "guild", guild_id: key }))?.tts_defaults,
+    { ...legacy.tts_defaults, rate: "+5%" });
+  assert.deepEqual(await lab.coll.findOne({ guild_id: key, type: { $exists: false } }, noId), legacy);
+});
+
+test("se o bot criar a guild ou alterar a voz após a leitura, recalcula sem duplicar a guild", async t => {
+  const lab = await mongoLab(false);
+  t.after(lab.close);
+  // Sem índice composto, a primeira gravação do bot já terá um _id próprio.
+  for (const [index, state] of [undefined, {}, { tts_defaults: null }, { tts_defaults: { voice: "antiga" } }].entries()) {
+    const key = guild_id.add(Long.fromNumber(index));
+    const identity = { type: "guild", guild_id: key };
+    await lab.coll.insertOne({ guild_id: key, tts_defaults: { voice: "legada" } });
+    if (state) await lab.coll.insertOne({ ...initial, ...identity, ...state });
+    let checks = 0;
+    const result = await lab.service.updateSettings(key.toString(), { "tts.rate": "+5%" }, async () => {
+      if (++checks === 1) {
+        await lab.coll.updateOne(identity, { $set: { tts_defaults: { voice: "nova" } } }, { upsert: true });
+      }
+    });
+    assert.equal(checks, 2);
+    assert.equal(await lab.coll.countDocuments(identity), 1);
+    assert.equal(result.revision, state ? 8 : 1);
+    assert.equal(result.values["tts.voice"], "nova");
+    assert.deepEqual((await lab.coll.findOne(identity))?.tts_defaults, { voice: "nova", rate: "+5%" });
+  }
+});
+
+test("revisão exclusiva do legado permite leitura, mas impede a escrita em outro documento", async t => {
+  const lab = await mongoLab(false);
+  t.after(lab.close);
+  const legacy = { guild_id, dashboard_revision: 8, tts_enabled: false,
+    tts_last_disabled_revision: 8, dashboard_section_revisions: { tts: 8 } };
+  await lab.coll.insertOne({ ...legacy });
+  for (const typed of [false, true]) {
+    if (typed) await lab.coll.insertOne({ ...guild });
+    assert.equal((await lab.service.getSettings(id)).values["tts.enabled"], false);
+    await assert.rejects(lab.service.updateSettings(id, { "tts.enabled": true }, allow),
+      { code: "legacy_revision_conflict" });
+    assert.deepEqual(await lab.coll.findOne(guild, noId), typed ? guild : null);
+    assert.deepEqual(await lab.coll.findOne({ guild_id, type: { $exists: false } }, noId), legacy);
+  }
+  await lab.coll.updateOne(guild, { $set: { dashboard_revision: 9, dashboard_section_revisions: { tts: 9 },
+    tts_enabled: true, tts_last_disabled_revision: 8 } });
+  const next = await lab.service.updateSettings(id, off, allow);
+  assert.equal(next.revision, 10);
+  assert.equal((await lab.coll.findOne(guild))?.tts_last_disabled_revision, 10);
+});

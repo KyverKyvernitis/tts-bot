@@ -3,7 +3,7 @@ import { isPlainObject } from "../config/dashboardObjectUtils.js";
 import type { DashboardUpdatePlan } from "./dashboardConfigModel.js";
 
 export class DashboardPublicationError extends Error {
-  constructor(readonly code: "invalid_revision" | "revision_conflict" | "transaction_unavailable") {
+  constructor(readonly code: "invalid_revision" | "revision_conflict" | "legacy_revision_conflict" | "transaction_unavailable") {
     super(code);
   }
 }
@@ -39,6 +39,35 @@ export function effectiveGuild(typed: Document, legacy: Document): Document {
     }
   }
   return guild;
+}
+
+// Na primeira escrita da seção, o objeto tipado passa a ocultar o objeto
+// legado inteiro para o bot. Materializar o objeto com todos os seus irmãos.
+export function guildFields(fields: Document, typed: Document | undefined, raw: Document) {
+  const values: Document = {};
+  const guards: Document = {};
+  for (const [path, value] of Object.entries(fields)) {
+    const [root, ...parts] = path.split(".");
+    if (parts.length && typed) {
+      // O bot pode alterar a voz sem avançar a revisão. A resposta precisa
+      // refletir a seção usada na gravação, inclusive se ela acabou de surgir.
+      guards[root] = typed[root] === undefined ? { $exists: false } : { $exists: true, $eq: typed[root] };
+    }
+    if (!parts.length || typed?.[root] != null) {
+      // Uma seção já presente recebe somente as folhas alteradas via $set.
+      values[path] = value;
+      continue;
+    }
+    // Copiar apenas os pais do caminho, preservando os tipos BSON dos irmãos.
+    if (!Object.prototype.hasOwnProperty.call(values, root)) values[root] = isPlainObject(raw[root]) ? { ...raw[root] } : {};
+    let node = values[root];
+    for (const key of parts.slice(0, -1)) {
+      node[key] = isPlainObject(node[key]) ? { ...node[key] } : {};
+      node = node[key];
+    }
+    node[parts[parts.length - 1]] = value;
+  }
+  return { values, guards };
 }
 
 export function publication(raw: Document, plan: DashboardUpdatePlan) {

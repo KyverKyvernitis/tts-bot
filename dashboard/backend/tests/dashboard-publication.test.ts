@@ -1,10 +1,24 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { effectiveGuild, publication } from "../src/services/dashboardPublication.js";
+import { Long } from "mongodb";
+import { effectiveGuild, guildFields, publication } from "../src/services/dashboardPublication.js";
 import { defaultBirthdayDoc, defaultGuildDoc, defaultWelcomeDoc } from "../src/config/dashboardDocumentDefaults.js";
 import { planDashboardUpdates } from "../src/services/dashboardConfigModel.js";
 
 const id = "123456789012345678";
+
+test("materializa só os caminhos ausentes sem mutar o legado nem converter BSON em JSON", () => {
+  const channel = Long.fromString(id);
+  const legacy = { tickets: { panel: { channel, label: "original" } } };
+  const fields = { "tickets.panel.label": "novo", "tickets.panel.visible": true, "tts_defaults.rate": "+5%" };
+  const { values, guards } = guildFields(fields, { tts_defaults: {} }, legacy);
+  assert.deepEqual(guards, { tickets: { $exists: false }, tts_defaults: { $exists: true, $eq: {} } });
+  assert.deepEqual(values, { tickets: { panel: { channel, label: "novo", visible: true } }, "tts_defaults.rate": "+5%" });
+  assert.equal(values.tickets.panel.channel, channel);
+  assert.deepEqual(legacy.tickets.panel, { channel, label: "original" });
+  assert.deepEqual(guildFields(fields, undefined, legacy).values.tts_defaults, { rate: "+5%" });
+  assert.deepEqual(guildFields(fields, { tickets: null }, {}).guards.tickets, { $exists: true, $eq: null });
+});
 
 function write(guild: Record<string, unknown>, updates: Record<string, unknown>) {
   const docs = { guild: { ...defaultGuildDoc(id), ...guild }, birthday: defaultBirthdayDoc(id), welcome: defaultWelcomeDoc(id) };

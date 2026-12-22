@@ -7,7 +7,7 @@ import { snowflakeToLong } from "../config/dashboardSnowflakes.js";
 import { isDashboardTimeZone } from "../config/dashboardValidation.js";
 import type { CreateDashboardConfigServiceOptions } from "../config/dashboardTypes.js";
 import type { DashboardDocs, DashboardUpdatePlan } from "./dashboardConfigModel.js";
-import { DashboardPublicationError, effectiveGuild, publication } from "./dashboardPublication.js";
+import { DashboardPublicationError, effectiveGuild, guildFields, publication } from "./dashboardPublication.js";
 
 type Stored = Document & { _id?: ObjectId | string };
 type Planner = (docs: DashboardDocs) => DashboardUpdatePlan;
@@ -79,7 +79,12 @@ export function createDashboardConfigRepository(options: CreateDashboardConfigSe
   async function saveDocs(guildId: string, planFor: Planner, authorizePublication: () => Promise<void>) {
     async function prepare(session?: ClientSession) {
       const { guild_id, typed, raw, docs } = await read(guildId, session);
-      return { guild_id, typed, raw, plan: planFor(docs) };
+      const plan = planFor(docs);
+      // A condição na guild tipada não protege uma revisão que vive só no legado.
+      if (plan.saved.length && typed?.dashboard_revision === undefined && raw.dashboard_revision !== undefined) {
+        throw new DashboardPublicationError("legacy_revision_conflict");
+      }
+      return { guild_id, typed, raw, plan };
     }
 
     // Valide inclusive no standalone antes de decidir se o lote exige transação.
@@ -94,26 +99,29 @@ export function createDashboardConfigRepository(options: CreateDashboardConfigSe
       const secondary = [...plan.patches].filter(([scope]) => scope !== "guild");
       if (secondary.length && !session) throw new DashboardPublicationError("transaction_unavailable");
       const { revision, fields } = publication(raw, plan);
+      const { values, guards } = guildFields(fields, typed, raw);
       const coll = collection();
       const identity = { type: "guild", guild_id };
       const writeOptions = session ? { session } : { writeConcern: { w: "majority" as const } };
       await authorizePublication();
       if (typed) {
         const result = await coll.updateOne({
-          ...identity, _id: typed._id, user_id: null,
+          ...identity, ...guards, _id: typed._id, user_id: null,
           dashboard_revision: expected(typed.dashboard_revision),
           dashboard_section_revisions: expected(typed.dashboard_section_revisions),
           tts_last_disabled_revision: expected(typed.tts_last_disabled_revision),
           tts_enabled: expected(typed.tts_enabled),
-        }, { $set: fields }, writeOptions);
+        }, { $set: values }, writeOptions);
         if (!result.acknowledged) throw new Error("publication_unconfirmed");
         if (result.matchedCount !== 1) throw new DashboardPublicationError("revision_conflict");
       } else {
-        // Duas primeiras gravações disputam a mesma identidade, mesmo se
-        // ainda não houver índice composto. IDs de documentos existentes ficam intactos.
+        // Se o bot criou a guild desde a leitura, não sobrescrever nem criar
+        // outra com um _id diferente. Replanejar contra a guild encontrada.
         try {
-          const result = await coll.insertOne({ _id: "guild:" + guildId, ...identity, ...fields }, writeOptions);
+          const result = await coll.updateOne(identity,
+            { $setOnInsert: { _id: "guild:" + guildId, ...values } }, { ...writeOptions, upsert: true });
           if (!result.acknowledged) throw new Error("publication_unconfirmed");
+          if (result.upsertedCount !== 1) throw new DashboardPublicationError("revision_conflict");
         } catch (error) {
           if (error instanceof MongoServerError && error.code === 11000) {
             throw new DashboardPublicationError("revision_conflict");
