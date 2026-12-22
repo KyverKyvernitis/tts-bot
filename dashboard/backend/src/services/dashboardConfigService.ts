@@ -14,9 +14,10 @@ export * from "../config/dashboardTypes.js";
 export { resolveDashboardSectionState } from "../config/dashboardSectionState.js";
 export { applyLegacyFeatureFlags } from "../config/dashboardLegacyCompat.js";
 
-export function createDashboardConfigService(options: CreateDashboardConfigServiceOptions): DashboardConfigService {
+export function createDashboardConfigService(options: CreateDashboardConfigServiceOptions): DashboardConfigService & { close(): Promise<void> } {
   const repository = createDashboardConfigRepository(options);
   return {
+    close: repository.close,
     listSections() { return clone(dashboardSections); },
     async getSummary(guildId: string) {
       return dashboardSummaryFromDocs(guildId, await repository.readAll(guildId));
@@ -29,12 +30,11 @@ export function createDashboardConfigService(options: CreateDashboardConfigServi
       return dashboardCommandContextFromGuild(await repository.readGuild(guildId));
     },
     async updateSettings(guildId, updates, authorizePublication) {
-      const docs = await repository.readAll(guildId);
       const catalog = Object.prototype.hasOwnProperty.call(updates, "tts.voice") ? await loadDashboardEdgeVoices() : null;
-      const plan = planDashboardUpdates(docs, updates, catalog?.voices.map(voice => voice.value));
-      const revision = plan.saved.length
-        ? await repository.saveDocs(guildId, plan.patches, plan.changedSections, authorizePublication)
-        : undefined;
+      const voices = catalog?.voices.map(voice => voice.value);
+      const { plan, revision } = await repository.saveDocs(
+        guildId, docs => planDashboardUpdates(docs, updates, voices), authorizePublication,
+      );
       return {
         ok: true as const,
         values: plan.values,

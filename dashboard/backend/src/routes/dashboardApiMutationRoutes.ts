@@ -1,3 +1,4 @@
+import { DashboardPublicationError } from "../services/dashboardPublication.js";
 import { DashboardConfigValidationError, DashboardConfigValueError } from "../services/dashboardConfigService.js";
 import { requireDashboardAccess } from "./dashboardAuthRoutes.js";
 import { mutationOriginAllowed, sendNoStoreJson, takeRateLimit } from "./dashboardRouteUtils.js";
@@ -43,6 +44,10 @@ export function registerDashboardApiMutationRoutes({
       }
     } catch (error) {
       if (error === denied) return;
+      if (error instanceof DashboardPublicationError) {
+        sendNoStoreJson(res, error.code === "transaction_unavailable" ? 503 : 409, { ok: false, error: error.code });
+        return;
+      }
       if (error instanceof DashboardConfigValidationError) {
         sendNoStoreJson(res, 400, { ok: false, error: error.code, message: error.message, section: error.sectionId, issues: error.issues });
         return;

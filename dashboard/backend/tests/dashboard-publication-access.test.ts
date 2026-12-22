@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import type { Request, Response } from "express";
-import { MongoClient } from "mongodb";
+import { Long, MongoClient, MongoServerError } from "mongodb";
 import { registerDashboardApiMutationRoutes } from "../src/routes/dashboardApiMutationRoutes.js";
 import type { RegisterDashboardApiRoutesOptions } from "../src/routes/dashboardApiRouteTypes.js";
 import { createDashboardConfigService } from "../src/services/dashboardConfigService.js";
@@ -43,11 +43,31 @@ test("o PATCH confirma a sessão e o acesso após o planejamento, antes da prime
 
   // A primeira consulta ao banco acontece depois da autorização de entrada.
   const collection = {
-    async findOne() { planned = true; return null; },
-    async updateOne() { writes++; },
-    async findOneAndUpdate() { revisions++; return { dashboard_revision: 8 }; },
+    find() {
+      return {
+        limit() { return this; },
+        async toArray() {
+          planned = true;
+          return [{ type: "guild", guild_id: Long.fromString(guildId), _id: "one", dashboard_revision: 7 }];
+        },
+      };
+    },
+    async updateOne(where: Record<string, unknown>, change: { $set: Record<string, unknown> }) {
+      writes++;
+      if (where.type === "guild") {
+        assert.deepEqual(where.dashboard_revision, { $eq: 7 });
+        assert.equal(change.$set.dashboard_revision, 8);
+        assert.equal(change.$set.tts_last_disabled_revision, 8);
+        if (scenario === "conflict") return { acknowledged: true, matchedCount: 0 };
+        revisions++;
+      }
+      return { acknowledged: true, matchedCount: 1 };
+    },
   };
-  t.mock.method(MongoClient.prototype, "connect", async function (this: MongoClient) { return this; });
+  t.mock.method(MongoClient.prototype, "withSession", async (run: Function) => {
+    if (scenario === "standalone") throw new MongoServerError({ code: 20, message: "transactions unavailable" });
+    return run({ withTransaction: (fn: Function) => fn() });
+  });
   t.mock.method(MongoClient.prototype, "db", () => ({ collection: () => collection }));
   const configService = createDashboardConfigService({
     mongoUri: "mongodb://127.0.0.1:1", mongoDbName: "isolated", mongoCollectionName: "config",
@@ -87,7 +107,15 @@ test("o PATCH confirma a sessão e o acesso após o planejamento, antes da prime
   assert.deepEqual(await save("changed"), [403]);
   assert.equal(writes, 0);
   assert.equal(revisions, 0);
+  assert.deepEqual(await save("standalone"), [503]);
+  assert.equal(writes, 0);
   assert.deepEqual(await save("allowed"), [200]);
   assert.equal(writes, 2);
   assert.equal(revisions, 1);
+  const before = accessReads;
+  assert.deepEqual(await save("conflict"), [409]);
+  assert.equal(writes, 5); // Se falhar a revisão, não tocar no aniversário.
+  assert.equal(revisions, 1);
+  assert.equal(accessReads - before, 4); // Entrada e três revalidações.
+  await configService.close();
 });
