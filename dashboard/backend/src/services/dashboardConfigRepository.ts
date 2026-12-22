@@ -4,7 +4,7 @@ import { defaultBirthdayDoc, defaultGuildDoc, defaultWelcomeDoc } from "../confi
 import { applyLegacyFeatureFlags } from "../config/dashboardLegacyCompat.js";
 import { deepMerge } from "../config/dashboardObjectUtils.js";
 import { snowflakeToLong } from "../config/dashboardSnowflakes.js";
-import { isDashboardTimeZone } from "../config/dashboardValidation.js";
+import { DASHBOARD_PREFIX_KEYS, isDashboardTimeZone } from "../config/dashboardValidation.js";
 import type { CreateDashboardConfigServiceOptions } from "../config/dashboardTypes.js";
 import type { DashboardDocs, DashboardUpdatePlan } from "./dashboardConfigModel.js";
 import { DashboardPublicationError, effectiveGuild, guildFields, publication } from "./dashboardPublication.js";
@@ -14,11 +14,20 @@ type Planner = (docs: DashboardDocs) => DashboardUpdatePlan;
 export type DashboardConfigRepository = ReturnType<typeof createDashboardConfigRepository>;
 
 function expected(value: unknown) {
+  // No MongoDB, igualdade com null também aceitaria um campo removido.
+  if (value === null) return { $exists: true, $eq: null };
   return value === undefined ? { $exists: false } : { $eq: value };
 }
 
 function merge(type: string, raw: Document, defaults: Document) {
   const merged = deepMerge(defaults, raw);
+  if (type === "guild") {
+    // db.py só herda o prefixo antigo quando a chave de gTTS está ausente.
+    if (raw.gtts_prefix === undefined) merged.gtts_prefix = raw.tts_prefix || defaults.gtts_prefix;
+    for (const key of DASHBOARD_PREFIX_KEYS) {
+      if (merged[key] == null || merged[key] === "") merged[key] = defaults[key];
+    }
+  }
   applyLegacyFeatureFlags(type, raw, merged);
   return merged;
 }
@@ -100,6 +109,13 @@ export function createDashboardConfigRepository(options: CreateDashboardConfigSe
       if (secondary.length && !session) throw new DashboardPublicationError("transaction_unavailable");
       const { revision, fields } = publication(raw, plan);
       const { values, guards } = guildFields(fields, typed, raw);
+      // O bot grava sem avançar a revisão. Proteger o conjunto validado e
+      // a voz devolvida na resposta, mesmo se o PATCH alterar só tts.enabled.
+      if (typed) {
+        for (const key of [...DASHBOARD_PREFIX_KEYS, "tts_prefix", "tts_defaults"]) {
+          guards[key] ??= expected(typed[key]);
+        }
+      }
       const coll = collection();
       const identity = { type: "guild", guild_id };
       const writeOptions = session ? { session } : { writeConcern: { w: "majority" as const } };

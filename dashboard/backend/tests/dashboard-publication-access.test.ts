@@ -25,6 +25,7 @@ test("o PATCH confirma a sessão e o acesso após o planejamento, antes da prime
   let scenario = "";
   let writes = 0;
   let revisions = 0;
+  let concurrentPrefix = "!";
   let accessReads = 0;
   t.mock.method(globalThis, "fetch", async (url: string) => {
     if (url.endsWith("/users/@me")) {
@@ -49,7 +50,8 @@ test("o PATCH confirma a sessão e o acesso após o planejamento, antes da prime
         async toArray() {
           planned = true;
           if (scenario === "legacy") return [{ guild_id: Long.fromString(guildId), _id: "old", dashboard_revision: 7 }];
-          return [{ type: "guild", guild_id: Long.fromString(guildId), _id: "one", dashboard_revision: 7 }];
+          const guild = { type: "guild", guild_id: Long.fromString(guildId), _id: "one", dashboard_revision: 7 };
+          return [scenario === "prefix-race" ? { ...guild, bot_prefix: concurrentPrefix } : guild];
         },
       };
     },
@@ -58,6 +60,12 @@ test("o PATCH confirma a sessão e o acesso após o planejamento, antes da prime
       if (where.type === "guild") {
         assert.deepEqual(where.dashboard_revision, { $eq: 7 });
         assert.equal(change.$set.dashboard_revision, 8);
+        if (scenario === "prefix-race") {
+          assert.deepEqual(where.bot_prefix, { $eq: "!" });
+          assert.deepEqual(where.atts_prefix, { $exists: false });
+          concurrentPrefix = "?";
+          return { acknowledged: true, matchedCount: 0 };
+        }
         assert.equal(change.$set.tts_last_disabled_revision, 8);
         if (scenario === "conflict") return { acknowledged: true, matchedCount: 0 };
         revisions++;
@@ -94,10 +102,18 @@ test("o PATCH confirma a sessão e o acesso após o planejamento, antes da prime
     const res = {
       setHeader() {}, type() {},
       status(code: number) { status = code; return this; },
-      json() { responses.push(status); },
+      json(body: { field?: string; error?: string }) {
+        if (mode === "invalid-prefix" || mode === "prefix-race") {
+          assert.equal(body.error, "invalid_setting");
+          assert.equal(body.field, "tts.atts_prefix");
+        }
+        responses.push(status);
+      },
     };
-    const req = { ip: "test", headers: { origin }, params: { guildId }, query: {},
-      body: { updates: { "tts.enabled": false, "birthday.enabled": false } } };
+    const updates = mode === "invalid-prefix" || mode === "prefix-race"
+      ? { "tts.atts_prefix": mode === "prefix-race" ? "?" : "_" }
+      : { "tts.enabled": false, "birthday.enabled": false };
+    const req = { ip: "test", headers: { origin }, params: { guildId }, query: {}, body: { updates } };
     await patch(req as unknown as Request, res as unknown as Response);
     assert.ok(planned);
     return responses;
@@ -110,6 +126,7 @@ test("o PATCH confirma a sessão e o acesso após o planejamento, antes da prime
   assert.equal(revisions, 0);
   assert.deepEqual(await save("standalone"), [503]);
   assert.deepEqual(await save("legacy"), [409]);
+  assert.deepEqual(await save("invalid-prefix"), [400]);
   assert.equal(writes, 0);
   assert.deepEqual(await save("allowed"), [200]);
   assert.equal(writes, 2);
@@ -119,5 +136,8 @@ test("o PATCH confirma a sessão e o acesso após o planejamento, antes da prime
   assert.equal(writes, 5); // Se falhar a revisão, não tocar no aniversário.
   assert.equal(revisions, 1);
   assert.equal(accessReads - before, 4); // Entrada e três revalidações.
+  assert.deepEqual(await save("prefix-race"), [400]);
+  assert.equal(writes, 6); // A releitura rejeitou a colisão antes de uma segunda gravação.
+  assert.equal(revisions, 1);
   await configService.close();
 });
