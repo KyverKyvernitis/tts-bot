@@ -88,6 +88,44 @@ async def test_cache_alone_does_not_authorize_success_or_delete():
     assert (await open_bot(other.db.coll, restart=True)).get_tts_voice_session(GUILD) == original
 
 
+async def test_client_seen_before_listener_does_not_belong_to_cached_session():
+    other = await connected()
+    events = Events(await open_bot(other.db.coll, restart=True))
+    original = events.db.get_tts_voice_session(GUILD)
+    channel = other.guild.voice_client.channel
+    events.me.voice = state(channel, "next")
+    client = events.guild.voice_client = SimpleNamespace(
+        guild=events.guild, channel=channel, connected=True, session_id="next", disconnect=AsyncMock(),
+    )
+    result = await leave(events, 102)
+    client.disconnect.assert_not_awaited()
+    events.guild.change_voice_state.assert_not_awaited()
+    assert "Saí da call" not in reply(result.channel.send)
+    assert (await open_bot(events.db.coll, restart=True)).get_tts_voice_session(GUILD) == original
+    await events.cog.on_voice_state_update(events.me, state(None, "next"), events.me.voice)
+    release_on_disconnect(events)
+    await leave(events, 103)
+    client.disconnect.assert_awaited_once()
+
+
+async def test_gateway_change_during_last_read_prevents_false_success():
+    events, channel, _ = await startup()
+    events.db.coll.guild["tts_voice_channel_id"] = 0
+    events.db.coll.guild.pop("tts_voice_session_id")
+    await events.db.reload_guild_cache(GUILD)
+    reload_cache = events.db.reload_guild_cache
+
+    async def reload_and_arrive(guild_id):
+        document = await reload_cache(guild_id)
+        events.me.voice = state(channel, "next")
+        return document
+
+    with patch.object(events.db, "reload_guild_cache", reload_and_arrive):
+        result = await leave(events, 102)
+    assert "Saí da call" not in reply(result.channel.send)
+    events.guild.change_voice_state.assert_not_awaited()
+
+
 async def test_explicit_leave_revokes_runtime_before_waiting_for_queue():
     events = await connected()
     cog = events.cog
@@ -156,21 +194,40 @@ async def test_leave_during_startup_delay_never_opens_connection():
 
 
 @pytest.mark.parametrize("mode", ["boot", "runtime"])
-@pytest.mark.parametrize("replacement", [False, True])
-async def test_late_connect_after_explicit_leave(mode, replacement):
+@pytest.mark.parametrize("replacement, remote", [
+    pytest.param(None, False, id="alone"), pytest.param(X, False, id="same"),
+    pytest.param(Y, False, id="other"), pytest.param(X, True, id="same-with-winner"),
+])
+async def test_late_connect_after_explicit_leave(mode, replacement, remote):
     events, channel, _ = await startup()
     if mode == "runtime":
         await events.enter(X, "before-drop")
         events.cog._runtime_should_restore_voice = AsyncMock(return_value=True)
     responses, clients = [], []
+    winner = None
 
     async def connect(**kwargs):
+        nonlocal winner
         if not responses:
             responses.append(await leave(events, 102))
         client = visible_client(events, channel)
         clients.append(client)
         await events.cog.on_voice_state_update(events.me, state(None, client.session_id), events.me.voice)
-        if replacement:
+        if replacement == X:
+            # O mesmo canal recebe uma nova sessão antes de connect() devolver
+            # o cliente antigo. O listener não pode confundir as duas chegadas.
+            events.me.voice = state(channel, "replacement")
+            events.guild.voice_client = SimpleNamespace(
+                guild=events.guild, channel=channel, connected=True,
+                session_id="replacement", disconnect=AsyncMock(),
+            )
+            await events.cog.on_voice_state_update(events.me, state(None, "replacement"), events.me.voice)
+            if remote:
+                other = Events(await open_bot(events.db.coll, restart=True))
+                await other.enter(X, "other-process")
+                winner = other.db.get_tts_voice_session(GUILD)
+                await events.db.reload_guild_cache(GUILD)
+        elif replacement == Y:
             await events.enter(Y, "replacement")
         return client
 
@@ -187,7 +244,10 @@ async def test_late_connect_after_explicit_leave(mode, replacement):
     if replacement:
         clients[0].disconnect.assert_not_awaited()
         events.guild.voice_client.disconnect.assert_not_awaited()
-        assert db.get_tts_voice_channel_id(GUILD) == Y
+        assert db.get_tts_voice_channel_id(GUILD) == replacement
+        assert db.get_tts_voice_session(GUILD)[1]
+        if remote:
+            assert db.get_tts_voice_session(GUILD) == winner
         client = release_on_disconnect(events)
         await leave(events, 103)
         client.disconnect.assert_awaited_once()
@@ -195,9 +255,10 @@ async def test_late_connect_after_explicit_leave(mode, replacement):
         clients[0].disconnect.assert_awaited_once()
         assert events.guild.voice_client is events.me.voice is None
         assert db.get_tts_voice_session(GUILD) is None
-    assert (await open_bot(events.db.coll, restart=True)).get_tts_voice_session(GUILD) is None
+    assert (await open_bot(events.db.coll, restart=True)).get_tts_voice_session(GUILD) == winner
     for mapping in (events.cog._voice_restore_origins, events.cog._voice_restore_reservations,
-                    events.cog._voice_restore_targets, events.cog._voice_disconnecting):
+                    events.cog._voice_restore_targets, events.cog._voice_disconnecting,
+                    getattr(events.cog, "_voice_restore_arrivals", {})):
         assert GUILD not in mapping
 
 
