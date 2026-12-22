@@ -1,7 +1,19 @@
 import discord
 
 from ..common import validate_mode
-from ..prefix import validate_prefix_values
+
+
+async def _report_prefix_error(cog, interaction, db, exc):
+    if isinstance(exc, getattr(type(db), "GuildPrefixError", ())):
+        title, desc = "Prefixo inválido", str(exc)
+    else:
+        title = "Alteração não confirmada"
+        desc = "Não consegui confirmar a mudança de prefixo. Confira o painel antes de tentar de novo."
+    await interaction.response.send_message(
+        embed=cog._make_embed(title, desc, ok=False),
+        ephemeral=True,
+    )
+
 
 async def _apply_server_prefix_from_modal(
     cog,
@@ -39,59 +51,25 @@ async def _apply_server_prefix_from_modal(
         return
 
     cleaned = cleaned[:8]
-    defaults = dict(db.get_guild_tts_defaults(interaction.guild.id) or {})
-    proposed = {
-        "bot_prefix": str(defaults.get("bot_prefix") or "_"),
-        "atts_prefix": str(defaults.get("atts_prefix") or "%"),
-        "teto_prefix": str(defaults.get("teto_prefix") or "'"),
-        "edge_prefix": str(defaults.get("edge_prefix") or ","),
-        "gtts_prefix": str(defaults.get("gtts_prefix") or defaults.get("tts_prefix") or "."),
-    }
-    target_key = "gtts_prefix" if prefix_kind not in {"bot", "atts", "teto", "edge"} else f"{prefix_kind}_prefix"
-    proposed[target_key] = cleaned
-    migration_updates = {}
-    if prefix_kind != "gtts":
-        occupied_without_gtts = {
-            proposed["bot_prefix"],
-            proposed["atts_prefix"],
-            proposed["teto_prefix"],
-            proposed["edge_prefix"],
-        }
-        if proposed["gtts_prefix"] in occupied_without_gtts:
-            replacement = next(
-                (candidate for candidate in (".", "!", ";", "~", "?") if candidate not in occupied_without_gtts),
-                ".",
-            )
-            proposed["gtts_prefix"] = replacement
-            migration_updates = {"gtts_prefix": replacement, "tts_prefix": replacement}
-    valid, validation_error = validate_prefix_values(**proposed)
-    if not valid:
-        await interaction.response.send_message(
-            embed=cog._make_embed("Prefixo inválido", validation_error, ok=False),
-            ephemeral=True,
-        )
+    labels = {"bot": "bot", "atts": "ATTS", "teto": "TTV", "edge": "modo Edge", "gtts": "modo gTTS"}
+    kind = prefix_kind if prefix_kind in labels else "gtts"
+    updates = {f"{kind}_prefix": cleaned}
+    if kind == "gtts":
+        updates["tts_prefix"] = cleaned
+
+    # Só o campo escolhido será enviado para gravação. O gTTS observado
+    # delimita a migração permitida, sem impor o valor do cache ao banco.
+    try:
+        if kind != "gtts":
+            previous = db.get_guild_tts_defaults(interaction.guild.id) or {}
+            updates["migrate_gtts_from"] = previous.get("gtts_prefix", previous.get("tts_prefix")) or "."
+        await cog._maybe_await(db.set_guild_tts_defaults(interaction.guild.id, **updates))
+    except Exception as exc:
+        await _report_prefix_error(cog, interaction, db, exc)
         return
 
-    if prefix_kind == "bot":
-        await cog._maybe_await(db.set_guild_tts_defaults(interaction.guild.id, bot_prefix=cleaned, **migration_updates))
-        desc = f"O prefixo do bot do servidor agora é `{cleaned}`"
-        title = "Prefixo do bot atualizado"
-    elif prefix_kind == "atts":
-        await cog._maybe_await(db.set_guild_tts_defaults(interaction.guild.id, atts_prefix=cleaned, **migration_updates))
-        desc = f"O prefixo do ATTS do servidor agora é `{cleaned}`"
-        title = "Prefixo do ATTS atualizado"
-    elif prefix_kind == "teto":
-        await cog._maybe_await(db.set_guild_tts_defaults(interaction.guild.id, teto_prefix=cleaned, **migration_updates))
-        desc = f"O prefixo do TTV do servidor agora é `{cleaned}`"
-        title = "Prefixo do TTV atualizado"
-    elif prefix_kind == "edge":
-        await cog._maybe_await(db.set_guild_tts_defaults(interaction.guild.id, edge_prefix=cleaned, **migration_updates))
-        desc = f"O prefixo do modo Edge do servidor agora é `{cleaned}`"
-        title = "Prefixo do modo Edge atualizado"
-    else:
-        await cog._maybe_await(db.set_guild_tts_defaults(interaction.guild.id, gtts_prefix=cleaned, tts_prefix=cleaned))
-        desc = f"O prefixo do modo gTTS do servidor agora é `{cleaned}`"
-        title = "Prefixo do modo gTTS atualizado"
+    title = f"Prefixo do {labels[kind]} atualizado"
+    desc = f"O prefixo do {labels[kind]} do servidor agora é `{cleaned}`"
 
     embed = await cog._build_settings_embed(
         interaction.guild.id,

@@ -15,7 +15,27 @@ import uuid
 from motor.motor_asyncio import AsyncIOMotorClient
 
 import config
+from cogs.tts.prefix import validate_prefix_values
 from cogs.tts.ttv import inherit_server_preferences, normalize_language, normalize_pitch, normalize_speech_rate, normalize_voice_id, normalize_voice_language, resolve_preferences
+
+
+_PREFIX_FIELDS = ("bot_prefix", "atts_prefix", "teto_prefix", "edge_prefix", "gtts_prefix", "tts_prefix")
+
+
+def _edits_guild_prefixes(changes, removals, migrate_gtts_from):
+    return migrate_gtts_from is not None or any(k in changes or k in removals for k in _PREFIX_FIELDS)
+
+
+def _guild_prefixes(guild):
+    """Os cinco prefixos efetivos usados tanto na leitura como na gravação."""
+    return {
+        "bot_prefix": str(guild.get("bot_prefix") or "_"),
+        "atts_prefix": str(guild.get("atts_prefix") or getattr(config, "TTS_ATTS_PREFIX", "%")),
+        "teto_prefix": str(guild.get("teto_prefix") or getattr(config, "TTS_TETO_PREFIX", "'")),
+        "edge_prefix": str(guild.get("edge_prefix") or ","),
+        # Só a ausência herda o legado. Um nulo explícito usa o padrão.
+        "gtts_prefix": str(guild.get("gtts_prefix", guild.get("tts_prefix")) or "."),
+    }
 
 
 def _tts_effect_level(value: object) -> int:
@@ -145,6 +165,9 @@ def _voice_session(doc):
 
 
 class SettingsDB:
+    class GuildPrefixError(ValueError):
+        """Recusa de validação que pode ser exibida ao usuário do modal."""
+
     def __init__(self, uri: str, db_name: str, coll_name: str):
         self.client = AsyncIOMotorClient(uri)
         self.db = self.client[db_name]
@@ -344,7 +367,10 @@ class SettingsDB:
             "guild_id": gid,
             "$or": [
                 {"type": "guild"},
-                {"type": {"$exists": False}, "user_id": {"$exists": False}},
+                # Como em load_cache, campos ausentes ou nulos não indicam
+                # perfil de usuário. Bases antigas também podem ter tipo vazio.
+                {"type": None, "user_id": None},
+                {"type": "", "user_id": None},
             ],
         }
         typed = None
@@ -352,7 +378,7 @@ class SettingsDB:
         async for doc in self.coll.find(query, {"_id": 0}):
             if doc.get("type") == "guild":
                 typed = doc
-            else:
+            elif not doc.get("type") and doc.get("user_id") is None:
                 legacy = {**doc, **legacy}
         return typed, legacy
 
@@ -370,7 +396,7 @@ class SettingsDB:
         self._invalidate_resolved_tts_cache(guild_id=gid)
         return merged
 
-    async def _save_guild_doc(self, guild_id: int, updates: Dict[str, Any], *, unset=()):
+    async def _save_guild_doc(self, guild_id: int, updates: Dict[str, Any], *, unset=(), migrate_gtts_from=None):
         """Aplicar a intenção do chamador e publicar somente a releitura confirmada."""
         gid = int(guild_id)
         if isinstance(updates, _GuildEdit):
@@ -378,7 +404,7 @@ class SettingsDB:
                 raise ValueError("Edição de outra guild")
             unset = updates.touched.difference(updates)
             updates = {k: updates[k] for k in updates.touched if k in updates}
-        if not updates and not unset:
+        if not updates and not unset and migrate_gtts_from is None:
             return
         # Identidade e acesso têm escritores próprios. Só a transição abaixo
         # pode publicar os carimbos do painel a partir de uma leitura atual.
@@ -387,6 +413,7 @@ class SettingsDB:
         for path in (*updates, *unset):
             root = path.split(".", 1)[0]
             if (root in protected or root.startswith("dashboard_")
+                    or (root in _PREFIX_FIELDS and root != path)
                     or (root == "tts_enabled" and (path != root or path in unset))):
                 raise ValueError(f"Campo protegido na edição da guild: {root}")
 
@@ -396,24 +423,94 @@ class SettingsDB:
         # também precisa cobrir alterações de outros processos.
         lock = self._guild_write_locks.setdefault(gid, asyncio.Lock())
         async with lock:
-            await self._write_guild_changes(gid, changes, removals)
-            await self.reload_guild_cache(gid)
+            try:
+                expected = await self._write_guild_changes(gid, changes, removals, migrate_gtts_from=migrate_gtts_from)
+            except Exception:
+                if _edits_guild_prefixes(changes, removals, migrate_gtts_from):
+                    # Em recusa ou resposta perdida, reconciliar o cache sem
+                    # reenviar a escrita nem atribuir o estado lido a este pedido.
+                    try:
+                        await self.reload_guild_cache(gid)
+                    except Exception:
+                        # Manter a última imagem confirmada e a exceção original.
+                        pass
+                raise
+            confirmed = await self.reload_guild_cache(gid)
+            if expected is not None:
+                if any(confirmed.get(k, _UNSPECIFIED) != v for k, v in expected.items()):
+                    raise RuntimeError("A releitura não confirmou a mudança de prefixos")
+                self._validate_guild_prefixes(confirmed)
+                if migrate_gtts_from is not None and not updates and not unset:
+                    return bool(expected)
 
-    async def _write_guild_changes(self, gid, changes, removals):
+    def _validate_guild_prefixes(self, proposed, *, migrate_gtts=False):
+        if any(proposed.get(k) is not None and not isinstance(proposed[k], str) for k in _PREFIX_FIELDS):
+            raise self.GuildPrefixError("Um dos prefixos salvos não é texto. Confira os prefixos do servidor.")
+        effective = _guild_prefixes(proposed)
+        migration = {}
+        if migrate_gtts:
+            # O modal de um campo conserva a migração antiga. Calcular a
+            # substituição nesta tentativa, nunca a partir do cache do modal.
+            occupied = {v for k, v in effective.items() if k != "gtts_prefix"}
+            if effective["gtts_prefix"] in occupied:
+                replacement = next(p for p in (".", "!", ";", "~", "?") if p not in occupied)
+                effective["gtts_prefix"] = replacement
+                migration = {"gtts_prefix": replacement, "tts_prefix": replacement}
+        valid, reason = validate_prefix_values(**effective)
+        if not valid:
+            raise self.GuildPrefixError(reason)
+        return migration
+
+    def _plan_guild_prefixes(self, typed, legacy, values, unsets, query, migrate_gtts_from):
+        # O filtro protege o documento tipado. Outro documento legado entra
+        # apenas como fonte de leitura e precisa permanecer estável.
+        proposed = dict(legacy)
+        for key in _PREFIX_FIELDS:
+            if key not in typed:
+                query[key] = {"$exists": False}
+            else:
+                # Igualdade simples com null também aceitaria um campo removido.
+                raw = typed[key]
+                query[key] = raw if isinstance(raw, str) else {"$exists": True, "$eq": raw}
+                if raw is None or isinstance(raw, str):
+                    # A igualdade do Mongo também casa um elemento de array.
+                    # Um escalar nunca tem o primeiro elemento dessa lista.
+                    query[f"{key}.0"] = {"$exists": False}
+                if key not in unsets:
+                    proposed[key] = raw
+        migrate = False
+        explicit_gtts = any(k in values or k in unsets for k in ("tts_prefix", "gtts_prefix"))
+        if migrate_gtts_from is not None and not explicit_gtts:
+            # O modal pode realocar o gTTS que mostrou ou reparar uma
+            # colisão já existente, sem tomar uma escolha nova do painel.
+            current = _guild_prefixes(proposed)
+            gtts = current.pop("gtts_prefix")
+            migrate = gtts == migrate_gtts_from or gtts in current.values()
+        values.update(self._validate_guild_prefixes({**proposed, **values}, migrate_gtts=migrate))
+        # Confirmar inclusive a migração e o valor herdado após um $unset.
+        return {k: values.get(k, legacy.get(k, _UNSPECIFIED))
+                for k in _PREFIX_FIELDS if k in values or k in unsets}
+
+    async def _write_guild_changes(self, gid, changes, removals, *, migrate_gtts_from=None):
+        """Devolver os prefixos a confirmar na releitura, ou None nas demais edições."""
         identity = {"type": "guild", "guild_id": gid}
+        prefixes = _edits_guild_prefixes(changes, removals, migrate_gtts_from)
         enabled = changes.pop("tts_enabled", None)
         nested = {path.split(".", 1)[0] for path in (*changes, *removals) if "." in path}
-        needs_source = enabled is not None or bool(nested)
+        needs_source = enabled is not None or bool(nested) or prefixes
 
         # Repetir apenas em conflito confirmado. Uma exceção pode ser uma
         # resposta perdida após o efeito e deve chegar ao chamador.
         for _ in range(5):
+            expected = None
             values = dict(changes)
             unsets = dict.fromkeys(removals, "")
             query = dict(identity)
             if needs_source:
                 source, legacy = await self._guild_sources(gid)
                 typed = source or {}
+                if prefixes:
+                    expected = self._plan_guild_prefixes(typed, legacy, values, unsets, query, migrate_gtts_from)
                 if enabled is not None:
                     values.update(_tts_transition(typed, legacy, enabled))
                     for key in ("dashboard_revision", "dashboard_section_revisions", "dashboard_changed_sections",
@@ -431,12 +528,27 @@ class SettingsDB:
                         query[root] = None
                         _inherit_guild_section(root, {}, values, unsets)
 
+                if source is None and prefixes and not values:
+                    # Remover um campo ausente não precisa criar a guild.
+                    return expected
                 if source is None and values:
                     # O índice único protege a primeira materialização. Se
                     # alguém chegou antes, refazer o plano em vez de sobrescrever.
-                    result = await self.coll.update_one(identity, {"$setOnInsert": values}, upsert=True)
+                    if prefixes:
+                        # Usar a mesma identidade de criação que o painel.
+                        values["_id"] = f"guild:{gid}"
+                    try:
+                        result = await self.coll.update_one(identity, {"$setOnInsert": values}, upsert=True)
+                    except Exception as exc:
+                        if prefixes and getattr(exc, "code", None) == 11000:
+                            continue  # Chave duplicada na criação concorrente.
+                        raise
+                    if prefixes and not getattr(result, "acknowledged", True):
+                        raise RuntimeError("Criação da guild sem confirmação")
                     if result.upserted_id is not None:
-                        return
+                        return expected
+                    if prefixes and result.matched_count != 1:
+                        raise RuntimeError("Criação da guild sem confirmação")
                     continue
 
             update = {}
@@ -445,11 +557,13 @@ class SettingsDB:
             if unsets:
                 update["$unset"] = unsets
             if not update:
-                return
+                return expected
             conditional = query != identity
             result = await self.coll.update_one(query, update, upsert=bool(values) and not conditional)
+            if prefixes and (not getattr(result, "acknowledged", True) or result.matched_count not in (0, 1)):
+                raise RuntimeError("Gravação de prefixos sem confirmação")
             if not conditional or result.matched_count:
-                return
+                return expected
         raise RuntimeError("Conflito persistente na edição da guild")
 
     def get_tts_voice_session(self, guild_id: int) -> tuple[int, str | None] | None:
@@ -986,12 +1100,8 @@ class SettingsDB:
             "ttv_pitch_semitones": str(tts.get("ttv_pitch_semitones", "") if tts.get("ttv_pitch_semitones") is not None else ""),
             "ttv_speech_rate": str(tts.get("ttv_speech_rate", "") if tts.get("ttv_speech_rate") is not None else ""),
             "teto_pitch_semitones": str(tts.get("teto_pitch_semitones", "") if tts.get("teto_pitch_semitones") is not None else ""),
-            "bot_prefix": str(g.get("bot_prefix", "_") or "_"),
+            **_guild_prefixes(g),
             "tts_prefix": str(g.get("tts_prefix", ",") or ","),
-            "atts_prefix": str(g.get("atts_prefix", getattr(config, "TTS_ATTS_PREFIX", "%")) or getattr(config, "TTS_ATTS_PREFIX", "%")),
-            "teto_prefix": str(g.get("teto_prefix", getattr(config, "TTS_TETO_PREFIX", "'")) or getattr(config, "TTS_TETO_PREFIX", "'")),
-            "gtts_prefix": str(g.get("gtts_prefix", g.get("tts_prefix", ".")) or "."),
-            "edge_prefix": str(g.get("edge_prefix", ",") or ","),
             "speech_limit_seconds": int(g.get("speech_limit_seconds", 30) or 30),
             "announce_author": bool(g.get("announce_author_enabled", False)),
             "auto_leave": True,
@@ -1030,7 +1140,13 @@ class SettingsDB:
         auto_leave: Optional[bool] = None,
         ignored_tts_role_id: Optional[int] = None,
         ignored_tts_role_enabled: Optional[bool] = None,
+        migrate_gtts_from: Optional[str] = None,
     ):
+        """Aplicar só os ajustes informados.
+
+        migrate_gtts_from identifica o prefixo que o modal pode realocar.
+        Ao pedir somente a migração, retorna se houve mudança confirmada.
+        """
         doc = {}
         tts = {}
 
@@ -1092,7 +1208,7 @@ class SettingsDB:
             doc["ignored_tts_role_enabled"] = bool(ignored_tts_role_enabled)
 
         doc.update({f"tts_defaults.{name}": value for name, value in tts.items()})
-        await self._save_guild_doc(guild_id, doc)
+        return await self._save_guild_doc(guild_id, doc, migrate_gtts_from=migrate_gtts_from)
 
     def get_ignored_tts_role_id(self, guild_id: int) -> int:
         g = self.guild_cache.get(guild_id, {})

@@ -59,7 +59,17 @@ async def salvar_atualizacoes_modal_tts(
     )
 
     if server:
-        await cog._maybe_await(db.set_guild_tts_defaults(interaction.guild.id, **clean_updates))
+        try:
+            saved = await cog._maybe_await(db.set_guild_tts_defaults(interaction.guild.id, **clean_updates))
+        except Exception as exc:
+            if "migrate_gtts_from" not in clean_updates and not any(k.endswith("_prefix") for k in clean_updates):
+                raise
+            from ..utils.panel_apply import _report_prefix_error
+            await _report_prefix_error(cog, interaction, db, exc)
+            return
+        if "migrate_gtts_from" in clean_updates and saved is False:
+            await interaction.response.send_message("Os prefixos já estavam atualizados.", ephemeral=True)
+            return
         panel_kind = "server"
     else:
         await cog._set_user_tts_and_refresh(interaction.guild.id, effective_user_id, **clean_updates)
