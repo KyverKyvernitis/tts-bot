@@ -244,3 +244,23 @@ fn bot_read_cannot_hide_a_late_conflict_that_still_matches_the_tts_section() {
     assert_eq!(store.observe(calendar.clone()), Err(Error::Suspended));
     assert!(store.reconfirm_voice(id, calendar).unwrap().is_empty());
 }
+
+#[test]
+fn a_profile_cannot_raise_the_guild_revision_during_a_bot_read() {
+    let (mut store, id, original) = setup();
+    for (field, value) in [("type", json!("user")), ("user_id", json!(42))] {
+        for revision in [original.dashboard_revision, u64::MAX] {
+            let mut raw = json!(original);
+            raw[field] = value.clone();
+            raw["dashboard_revision"] = json!(revision);
+            raw["dashboard_section_revisions"]["tts"] = json!(revision);
+            let read = store.begin_bot_read(id).unwrap();
+            let response = serde_json::from_value(raw).unwrap();
+            let result = store.finish_bot_read(read, response);
+            assert_eq!(store.voice(id), Ok(&original));
+            assert_eq!(result, Err(Error::NotGuild));
+            assert!(store.pending(id).is_empty());
+            store.reconfirm_voice(id, original.clone()).unwrap();
+        }
+    }
+}
