@@ -12,6 +12,7 @@ from . import onboarding
 from .comparacao import Mudanca, Plano, grupo_ordem, ordenados
 from .estado import Aviso
 from .hierarquia import OrdemCargos
+from .inventario import MANTER_INTEGRACAO
 
 FILAS = {
     "cargo": "Cargos",
@@ -31,12 +32,12 @@ def fila(m):
     return "canal" if m.item.tipo == "categoria" else m.item.tipo
 
 
-def _ordem(lado, tipo, ids=None):
+def _ordem(lado, tipo, ids=None, bots=()):
     chaves = [
         k
         for k, item in lado.itens.items()
         if (ids is None or k in ids)
-        and not item.gerido
+        and (not item.gerido or k in bots)
         and k != lado.id
         and (item.tipo == tipo or tipo == "canal" and item.tipo == "categoria")
     ]
@@ -53,7 +54,14 @@ def _selo(p: Plano, m: Mudanca, anteriores):
         if p.completo and m.aviso:
             dados += (m.aviso,)
     elif m.acao == "ordenar":
-        dados = (_ordem(p.origem, m.chave), _ordem(p.destino, m.chave, anteriores))
+        bots = p.bots if m.chave == "cargo" else {}
+        dados = (
+            _ordem(p.origem, m.chave, bots=bots),
+            _ordem(p.destino, m.chave, anteriores, set(bots.values())),
+        )
+        if bots:
+            # Um bot removido e convidado de novo recebe outro cargo.
+            dados += (sorted((k, v, p.origem.itens[k].bot_id) for k, v in bots.items()),)
     elif m.acao == "excluir":
         dados = (m.alvo, m.item.dados, m.item.locais, m.item.canal, m.item.animado)
     else:
@@ -85,6 +93,8 @@ class Etapa:
     falta_assunto: bool = False
     falta_estado_topico: bool = False
     emojis_opcionais: list[str] = field(default_factory=list)
+    cargo_mantido: bool = False
+    ordena_bots: bool = False
 
 
 @dataclass
@@ -128,6 +138,7 @@ class Lote:
                 _selo(p, m, anteriores),
                 m.item.nome,
                 emojis_opcionais=sorted(m.emojis_opcionais),
+                ordena_bots=m.acao == "ordenar" and m.chave == "cargo" and bool(p.bots),
             )
             for m in escolhidas
         ]
@@ -194,6 +205,10 @@ class Lote:
     def falhas(self):
         return [(item, item.erro) for item in self.itens if item.estado == "falha"]
 
+    @property
+    def bloqueia_exclusoes(self):
+        return any(not item.cargo_mantido for item, _ in self.falhas)
+
     def adiar_assunto(self, indice, plano, mudanca):
         # Um canal já criado volta apenas como uma edição do assunto.
         self.itens[indice].selo = _selo(plano, mudanca, None)
@@ -221,8 +236,17 @@ class Lote:
                     "Uma criação ficou sem confirmação. Confira o item em `_cmd push` antes de repetir."
                 )
             if etapa.selo not in possiveis:
+                if etapa.fila == "cargo" and etapa.acao == "excluir" and etapa.chave in p.origem.ausencias:
+                    atual = p.destino.itens.get(p.mapa.get(etapa.chave))
+                    if atual and atual.tipo == "cargo" and atual.gerido:
+                        etapa.estado = "falha"
+                        etapa.erro = MANTER_INTEGRACAO
+                        etapa.cargo_mantido = True
+                        continue
                 if etapa.fila == "onboarding" or (
-                    etapa.acao == "ordenar" and etapa.chave == "cargo" and self.ordem_cargos is not None
+                    etapa.acao == "ordenar"
+                    and etapa.chave == "cargo"
+                    and (etapa.ordena_bots or self.ordem_cargos is not None)
                 ):
                     # Perder acesso a um cargo não transforma uma etapa parcial em sucesso.
                     raise Aviso(REVISAO)

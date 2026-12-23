@@ -322,6 +322,8 @@ def previa_estrutura(plano, selecao):
     if ordem is not None and plano.mudancas[ordem].aplicavel:
         estado = "incluída" if ordem in selecao else "fora da seleção"
         linhas.append(f"**Ordem dos cargos**  ·  {estado}")
+        if bots := len(plano.bots.keys() - set(plano.cargos_protegidos)):
+            linhas.append(f"-# Cargos de bots · {bots} na ordenação")
     adaptacoes = [plano.adaptacoes(plano.mudancas[i]) for i in selecao]
     adaptados = sum(bool(a & {"colors", "icon", "unicode_emoji"}) for a in adaptacoes)
     if adaptados:
@@ -438,7 +440,7 @@ def _ordem(plano, tipo):
     chaves = [
         chave
         for chave, item in lado.itens.items()
-        if not item.gerido
+        if (not item.gerido or chave in plano.bots)
         and chave != lado.id
         and (item.tipo == tipo or (tipo == "canal" and item.tipo == "categoria"))
     ]
@@ -450,7 +452,10 @@ def _ordem(plano, tipo):
         item = lado.itens[chave]
         if tipo == "cargo" and chave in plano.cargos_protegidos:
             continue
-        grupos.setdefault(grupo_ordem(item), []).append(codigo(nome(item), 32))
+        rotulo_cargo = codigo(nome(item), 32)
+        if chave in plano.bots:
+            rotulo_cargo = codigo(nome(plano.destino.itens[plano.bots[chave]]), 32) + " (bot)"
+        grupos.setdefault(grupo_ordem(item), []).append(rotulo_cargo)
     linhas = (
         ["-# Do topo para a base. Só os cargos vinculados ao alcance do bot mudam de posição."]
         if tipo == "cargo"

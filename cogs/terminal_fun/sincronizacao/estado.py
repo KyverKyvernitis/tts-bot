@@ -31,6 +31,8 @@ class Item:
     de_assinante: bool = False
     # Os IDs das etiquetas são locais ao fórum. Não entram na comparação.
     etiquetas: list = field(default_factory=list)
+    # Identidade do bot dono do cargo, usada apenas para comparar posições.
+    bot_id: str | None = None
 
     @property
     def nome(self) -> str:
@@ -54,6 +56,8 @@ class Servidor:
     erro_onboarding: str = ""
     cargos_bot: set[str] = field(default_factory=set)
     canais_incompletos: bool = False
+    # O dono mantém acesso independentemente dos cargos.
+    admin_autor: set[str] = field(default_factory=set)
 
     @property
     def nome(self):

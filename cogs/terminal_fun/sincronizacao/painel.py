@@ -208,6 +208,21 @@ class Painel(Vista):
             acoes.append(("sem_emojis", "Sem novos emojis"))
         return dict(acoes)
 
+    def _grupo_selecao(self):
+        """O grupo é o mesmo do menu, sem limitar aos quatro itens da página."""
+        if (
+            self.modo != "push"
+            or self.filtro not in ("editar", "excluir")
+            or self.confirmando
+            or self.indice is not None
+        ):
+            return set(), set()
+        p = self.plano
+        grupo = {i for i, m in enumerate(p.mudancas) if m.grupo == self.filtro and m.aplicavel}
+        candidatas = p.ajustar_selecao(self.selecao | grupo)
+        novas = (grupo & candidatas) - self.selecao - p.categorias_com_impacto(candidatas).keys()
+        return grupo, novas
+
     def _lista(self):
         p = self.plano
         push = self.modo == "push"
@@ -281,11 +296,25 @@ class Painel(Vista):
             and (resumo := v.resumo_onboarding(p, self.selecao))
         ):
             itens.append(ui.TextDisplay(resumo))
-        if self.filtro not in ("onboarding", "acessos") and (
-            estrutura := v.previa_estrutura(p, self.selecao if push else None)
+        grupo, novas = self._grupo_selecao()
+        if grupo:
+            total = len(grupo)
+            n = len(grupo & self.selecao)
+            texto = f"**{v.GRUPOS[self.filtro][0]}**  ·  **{n}/{total}** selecionadas"
+            if faltam := total - n - len(novas):
+                texto += f"\n-# Dependem de outros itens · {faltam}"
+            itens.append(ui.TextDisplay(texto))
+        if (
+            not grupo
+            and self.filtro not in ("onboarding", "acessos")
+            and (estrutura := v.previa_estrutura(p, self.selecao if push else None))
         ):
             itens.append(estrutura)
-        if previa and self.filtro not in ("canais", "topicos", "cargos", "sons", "onboarding", "acessos"):
+        if (
+            not grupo
+            and previa
+            and self.filtro not in ("canais", "topicos", "cargos", "sons", "onboarding", "acessos")
+        ):
             if isinstance(itens[-1], ui.TextDisplay):
                 itens[-1].content += "\n" + previa.content
             else:
@@ -365,10 +394,16 @@ class Painel(Vista):
             )
             if exclusoes:
                 cor = v.VERMELHO
-                itens.append(ui.TextDisplay(f"**Exclusões na seleção · {exclusoes}**"))
+                if self.filtro != "excluir" or exclusoes != len(grupo & self.selecao):
+                    itens.append(ui.TextDisplay(f"**Exclusões na seleção · {exclusoes}**"))
             elif self.filtro in ("revisar", "pendente", "excluir"):
                 cor = v.AMBAR
-            if self.selecao:
+            if grupo:
+                if novas or grupo.isdisjoint(self.selecao):
+                    acoes.append(Botao("marcar_" + self.filtro, "Marcar tudo", desativado=not novas))
+                else:
+                    acoes.append(Botao("desmarcar_" + self.filtro, "Desmarcar filtro"))
+            elif self.selecao:
                 acoes.append(Botao("limpar", "Desmarcar tudo"))
             elif self.antes_de_limpar:
                 acoes.append(Botao("desfazer_limpeza", "Restaurar seleção"))
@@ -544,6 +579,11 @@ class Painel(Vista):
             if len(alvos) > 8:
                 nomes += f" e mais {len(alvos) - 8}"
             itens.append(ui.TextDisplay(f"**Exclusão permanente**\n{nomes}"))
+            if conflitos := [v.codigo(v.nome(m.item), 28) for m in excluir if m.aviso]:
+                lista = ", ".join(conflitos[:3])
+                if len(conflitos) > 3:
+                    lista += f" e mais {len(conflitos) - 3}"
+                itens.append(ui.TextDisplay(f"**Exclusões com aviso** · {lista}"))
         if faltam:
             cor = v.AMBAR
             nomes = [
@@ -647,6 +687,18 @@ class Painel(Vista):
             self.par = valor
         elif acao == "pares":
             self.pagina_pares = 0
+        elif acao in ("marcar_" + self.filtro, "desmarcar_" + self.filtro):
+            grupo, novas = self._grupo_selecao()
+            marcar = acao.startswith("marcar_")
+            if not grupo or marcar and not novas:
+                return
+            if marcar:
+                self.selecao.update(novas)
+            else:
+                self.selecao.difference_update(grupo)
+            self.personalizada = True
+            self.antes_de_limpar.clear()
+            self.retiradas.clear()
         elif acao == "limpar" and self.modo == "push" and self.selecao:
             self.antes_de_limpar = self.selecao.copy()
             self.selecao.clear()

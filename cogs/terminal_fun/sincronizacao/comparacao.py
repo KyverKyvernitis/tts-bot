@@ -8,6 +8,7 @@ import discord
 
 from . import emojis, foruns, onboarding
 from .estado import Item, Servidor, Vinculo
+from .inventario import MANTER_ADMIN, MANTER_BOT
 
 REFERENCIA = re.compile(r"<(?:#|@&|a?:[A-Za-z0-9_]+:)([0-9]{15,20})>")
 ORDEM = {"cargo": 0, "categoria": 1, "emoji": 2, "canal": 3, "topico": 4, "som": 5, "servidor": 6}
@@ -27,6 +28,23 @@ def fotografia(item: Item) -> dict:
 
 def assinatura(item: Item):
     return item.tipo, item.canal, item.animado
+
+
+def _bots(servidor):
+    por_bot = defaultdict(list)
+    for chave, item in servidor.itens.items():
+        if item.tipo == "cargo" and item.bot_id and chave != servidor.id:
+            por_bot[item.bot_id].append(chave)
+    return {
+        bot: ids[0] for bot, ids in por_bot.items() if len(ids) == 1 and ids[0] not in servidor.cargos_bot
+    }
+
+
+def pares_bots(origem, destino):
+    # Pares transitórios exclusivos da ordenação. Um bot que sair de um
+    # servidor nunca deve gerar uma exclusão, criação ou cópia de permissões.
+    direita = _bots(destino)
+    return {k: direita[bot] for bot, k in _bots(origem).items() if bot in direita}
 
 
 def _estilo_disponivel(item: Item, destino: Servidor) -> Item:
@@ -150,6 +168,15 @@ class Mudanca:
         )
 
     @property
+    def pode_retirar_admin(self):
+        return self.item.tipo == "cargo" and (
+            self.acao == "excluir"
+            or self.acao == "editar"
+            and "permissions" in self.campos
+            and not int(self.dados["permissions"]) & ADMIN
+        )
+
+    @property
     def identidade(self):
         return self.acao, self.chave, self.alvo, self.campos, self.aviso
 
@@ -166,6 +193,8 @@ def _impedimento(m: Mudanca, destino: Servidor) -> str:
     if item.gerido:
         return "Este item pertence a uma integração."
     if item.tipo == "cargo":
+        if m.acao == "excluir" and (m.alvo == destino.id or m.alvo in destino.cargos_bot):
+            return MANTER_BOT
         if not permissoes.manage_roles:
             return "O bot precisa da permissão Gerenciar cargos."
         if m.acao != "criar" and m.alvo and m.alvo != destino.id:
@@ -244,6 +273,7 @@ class Plano:
 
     def __post_init__(self):
         self.mapa = self.vinculo.mapa(self.origem.id)
+        self.bots = pares_bots(self.origem, self.destino)
         self.ocupados = set(self.mapa.values())
         self.livres = defaultdict(list)
         self.nomes_livres = set()
@@ -349,6 +379,9 @@ class Plano:
             if chave in self.origem.itens or alvo not in self.destino.itens:
                 continue
             item = self.destino.itens[alvo]
+            if item.tipo == "cargo" and item.gerido:
+                # Um vínculo antigo pode apontar para um cargo agora protegido.
+                continue
             # Excluir um cargo também altera os acessos dos membros e canais.
             if self.so_estrutura and item.tipo not in ("canal", "categoria"):
                 continue
@@ -372,6 +405,7 @@ class Plano:
             if alvo not in self.ocupados and not item.gerido:
                 self._adicionar(Mudanca("local", alvo, alvo, item))
 
+        self._preservar_administrador()
         self._ordem("cargo")
         self._ordem("canal")
         if not self.so_estrutura:
@@ -386,6 +420,21 @@ class Plano:
         )
         grupos = ("criar", "editar", "ordenar", "excluir", "revisar", "pendente", "local")
         self.mudancas.sort(key=lambda m: (grupos.index(m.grupo), -usos[m.chave] if emojis.novo(m) else 0))
+
+    def _preservar_administrador(self):
+        admins = self.destino.admin_autor
+        if not admins:
+            return
+        riscos = {
+            m.alvo: m for m in self.mudancas if m.aplicavel and m.pode_retirar_admin and m.alvo in admins
+        }
+        if admins <= riscos.keys():
+            # Mesmo marcando todas as páginas, um dos acessos atuais precisa ficar.
+            manter = ordenados(self.destino, admins)[-1]
+            riscos[manter].bloqueio = MANTER_ADMIN
+
+    def mapa_ordem(self, tipo):
+        return self.mapa | self.bots if tipo == "cargo" else self.mapa
 
     def _novo(self, chave, item, alvo):
         if self.so_estrutura:
@@ -520,6 +569,7 @@ class Plano:
                 self._adicionar(Mudanca("editar", chave, alvo, item, tuple(campos), aviso))
 
     def _ordem(self, tipo):
+        mapa = self.mapa_ordem(tipo)
         grupos = defaultdict(list)
         quantidades = defaultdict(int)
         novos_grupos = set()
@@ -528,9 +578,9 @@ class Plano:
         novos = {m.chave for m in self.mudancas if m.acao == "criar" and m.aplicavel}
         for chave, item in self.origem.itens.items():
             if (item.tipo == "categoria" and tipo == "canal") or item.tipo == tipo:
-                if item.gerido or chave == self.origem.id:
+                if (item.gerido and chave not in self.bots) or chave == self.origem.id:
                     continue
-                alvo = self.mapa.get(chave)
+                alvo = mapa.get(chave)
                 grupo = grupo_ordem(item, self.mapa)
                 if alvo not in self.destino.itens:
                     if chave in novos:
@@ -539,7 +589,7 @@ class Plano:
                         novos_grupos.add(grupo)
                     continue
                 outro = self.destino.itens[alvo]
-                if outro.gerido or assinatura(outro) != assinatura(item):
+                if (outro.gerido and chave not in self.bots) or assinatura(outro) != assinatura(item):
                     continue
                 participantes.append(chave)
                 if tipo == "cargo" and (outro.posicao, -int(alvo)) >= self.destino.hierarquia:
@@ -552,7 +602,7 @@ class Plano:
                     novos_grupos.add(grupo)
         mudou, aviso = False, ""
         for ids in grupos.values():
-            desejada = [self.mapa[k] for k in ordenados(self.origem, ids)]
+            desejada = [mapa[k] for k in ordenados(self.origem, ids)]
             existente = ordenados(self.destino, desejada)
             if desejada != existente:
                 mudou = True
@@ -564,7 +614,7 @@ class Plano:
                 # Os pares protegidos devem ficar no topo, na mesma ordem relativa.
                 # A parte editável continua disponível mesmo quando isso é impossível.
                 topo = ordenados(self.origem, participantes)[-len(acima) :]
-                if [self.mapa.get(k) for k in topo] != ordenados(self.destino, [self.mapa[k] for k in acima]):
+                if [mapa.get(k) for k in topo] != ordenados(self.destino, [mapa[k] for k in acima]):
                     self._adicionar(
                         Mudanca(
                             "ordenar",

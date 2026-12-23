@@ -13,6 +13,7 @@ import discord
 
 from . import emojis, foruns, onboarding
 from .comparacao import (
+    ADMIN,
     ORDEM,
     Mudanca,
     Plano,
@@ -25,8 +26,11 @@ from .comparacao import (
 from .estado import Aviso, Banco, Servidor
 from .hierarquia import OrdemCargos, faixa_cargos, hierarquia
 from .inventario import (
+    MANTER_ADMIN,
+    CargoProtegido,
     autorizar,
     capturar_acessos,
+    cargos_administrador,
     ler_par,
     montar,
     regras_canal,
@@ -79,6 +83,11 @@ def motivo(erro, m=None):
     if isinstance(erro, Aviso):
         return str(erro)
     if isinstance(erro, discord.HTTPException):
+        if m and m.acao == "excluir" and m.item.tipo == "cargo":
+            if erro.code == 10011:
+                return "O cargo não existe mais no destino."
+            if erro.code == 50013:
+                return "O Discord recusou a exclusão deste cargo. Confira a hierarquia (50013)."
         if erro.code == 50024:
             if m and m.item.canal in (5, 13, 15):
                 return "O Discord recusou esse tipo de canal. Confira Comunidade no destino (50024)."
@@ -359,11 +368,21 @@ class Aplicacao:
         # Ordenar cargos ou canais não depende da rota de emojis nem da de sons.
         gid = int(p.destino.id)
         if tipo == "cargo":
-            _, guild, membro = await asyncio.gather(
-                autorizar(self.bot, p.origem.id, self.autor),
-                autorizar(self.bot, p.destino.id, self.autor),
-                self.bot.http.get_member(gid, self.bot.user.id),
+            origem, guild, membro = await asyncio.gather(
+                autorizar(self.bot, p.origem.id, self.autor, http=self.http),
+                autorizar(self.bot, p.destino.id, self.autor, http=self.http),
+                self.http.get_member(gid, self.bot.user.id),
             )
+            if p.bots:
+                atuais = {str(r["id"]): r for r in origem["roles"]}
+                for k in p.bots:
+                    cargo = atuais.get(k)
+                    if (
+                        not cargo
+                        or str((cargo.get("tags") or {}).get("bot_id")) != p.origem.itens[k].bot_id
+                        or cargo["position"] != p.origem.itens[k].posicao
+                    ):
+                        raise Aviso("Os cargos de bots mudaram na origem. Confira a ordem em `_cmd push`.")
             return await self._ordenar_cargos(pedido, guild, membro)
         guild = await autorizar(self.bot, p.destino.id, self.autor)
         membro = await self.bot.http.get_member(gid, self.bot.user.id)
@@ -381,7 +400,7 @@ class Aplicacao:
         # Um passo por vez. O coordenador salva a sequência confirmada entre
         # passos e a fila normal trata cancelamento, reinício e HTTP 429.
         async def ler():
-            roles = await self.bot.http.get_roles(self.destino)
+            roles = await self.http.get_roles(self.destino)
             return montar(dict(guild, roles=roles), [], [], [], membro)
 
         atual = await ler()
@@ -486,10 +505,10 @@ class Aplicacao:
         atual, antes, depois = resultado
         p = self.plano
         tipos = {"cargo"} if tipo == "cargo" else {"categoria", "canal"}
-        for origem, alvo in p.mapa.items():
+        for origem, alvo in p.mapa_ordem(tipo).items():
             if alvo in atual.itens and origem in p.origem.itens and atual.itens[alvo].tipo in tipos:
-                p.base[origem]["_posicao"] = p.origem.itens[origem].posicao
-                p.outra_base[alvo]["_posicao"] = depois.get(alvo, atual.itens[alvo].posicao)
+                p.base.setdefault(origem, {})["_posicao"] = p.origem.itens[origem].posicao
+                p.outra_base.setdefault(alvo, {})["_posicao"] = depois.get(alvo, atual.itens[alvo].posicao)
                 if alvo in p.destino.itens:
                     p.destino.itens[alvo].posicao = p.outra_base[alvo]["_posicao"]
         return tipo, antes, depois
@@ -649,7 +668,7 @@ class Aplicacao:
         if m.acao == "ordenar":
             return await self._ordenar(pedido)
         if m.acao == "excluir":
-            alvo = await validar_exclusao(self.bot, p.origem, p.destino, m)
+            alvo = await validar_exclusao(self.bot, p.origem, p.destino, m, http=self.http)
             if self.parar.is_set():
                 return None
             pedido.enviado = True
@@ -761,6 +780,21 @@ class Aplicacao:
             self.lote.esperas.pop(grupo)
             self.reler.discard(grupo)
 
+    def _aguardar_limite(self, m, ate):
+        grupo = fila(m)
+        espera = ate - time.time()
+        self.lote.esperas[grupo] = ate
+        if espera >= 29:
+            self.reler.add(grupo)
+        logger.warning(
+            "Push %s | fila=%s item=%s limite retomada=%.3f espera=%.2fs",
+            self.lote.lote,
+            grupo,
+            m.chave,
+            ate,
+            espera,
+        )
+
     async def _receber(self, tarefa):
         pedido = self.ativos.pop(tarefa)
         if pedido.perguntas:
@@ -777,18 +811,20 @@ class Aplicacao:
             if m.acao == "criar" and (not pedido.enviado or rejeitado or ate):
                 self.plano.vinculo.pendentes.pop(m.chave, None)
             if ate:
-                self.lote.esperas[grupo] = ate
-                if ate - time.time() >= 29:
-                    self.reler.add(grupo)
-                logger.warning(
-                    "Push %s | fila=%s item=%s limite retomada=%.3f espera=%.2fs",
-                    self.lote.lote,
-                    grupo,
-                    m.chave,
-                    ate,
-                    ate - time.time(),
-                )
+                self._aguardar_limite(m, ate)
             else:
+                # Só uma recusa específica do cargo ou sua ausência confirmada
+                # libera as próximas exclusões. Falhas de rede continuam bloqueando.
+                if (
+                    m.acao == "excluir"
+                    and m.item.tipo == "cargo"
+                    and (
+                        isinstance(erro, CargoProtegido)
+                        or isinstance(erro, discord.HTTPException)
+                        and (erro.code == 10011 or pedido.enviado and erro.code == 50013)
+                    )
+                ):
+                    self.lote.itens[i].cargo_mantido = True
                 self._falhar(i, motivo(erro, m))
                 if (emojis.novo(m) or emojis.novo_som(m)) and getattr(erro, "code", None) in emojis.LOTACAO:
                     # A resposta do Discord prevalece sobre a estimativa local.
@@ -927,17 +963,35 @@ class Aplicacao:
             tarefa = asyncio.create_task(self._requisitar(pedido))
             self.ativos[tarefa] = pedido
             return
-        if prontos[0].m.acao == "excluir" and self.lote.falhas:
+        if prontos[0].m.acao == "excluir" and self.lote.bloqueia_exclusoes:
             for i in list(self.pendentes):
                 self._falhar(i, "Exclusão suspensa. Revise as falhas primeiro.")
             await self._salvar()
             return
         excluir = prontos[0].m.acao == "excluir"
-        if excluir or time.monotonic() >= self.renovar:
-            await asyncio.gather(
-                autorizar(self.bot, self.plano.origem.id, self.autor),
-                autorizar(self.bot, self.plano.destino.id, self.autor),
-            )
+        riscos = [
+            pedido.m.alvo
+            for pedido in prontos
+            if pedido.m.pode_retirar_admin
+            and (excluir or int(self.plano.destino.itens[pedido.m.alvo].dados["permissions"]) & ADMIN)
+        ]
+        if excluir or riscos or time.monotonic() >= self.renovar:
+            # Na fase de exclusão há um único pedido. Se até a leitura de
+            # acesso receber 429, exibir a espera e repetir a autorização depois.
+            http = self.http if excluir else self.bot.http
+            try:
+                _, (guild, membro) = await asyncio.gather(
+                    autorizar(self.bot, self.plano.origem.id, self.autor, http=http),
+                    autorizar(self.bot, self.plano.destino.id, self.autor, com_membro=True, http=http),
+                )
+            except (discord.RateLimited, discord.HTTPException) as erro:
+                if not excluir or not (ate := prazo(erro)):
+                    raise
+                self._aguardar_limite(prontos[0].m, ate)
+                await self._salvar()
+                return
+            if riscos and (admins := cargos_administrador(guild, membro)) and admins.issubset(riscos):
+                raise Aviso(MANTER_ADMIN)
             self.renovar = time.monotonic() + 30
         if self.parar.is_set():
             return

@@ -7,7 +7,7 @@ from dataclasses import dataclass, field
 
 import discord
 
-from .comparacao import ordenados
+from .comparacao import ordenados, pares_bots
 from .estado import Aviso
 
 MUDOU = "A hierarquia mudou durante o push. Confira a ordem em `_cmd push`."
@@ -55,22 +55,26 @@ def faixa_cargos(servidor, ordem=None):
     return FaixaCargos(posicoes, empatados, topo)
 
 
-def pares_ordenaveis(plano, atual):
-    """IDs do destino, do cargo mais baixo para o mais alto da origem."""
-    ids = []
-    for origem, destino in plano.mapa.items():
+def _pares(plano, atual):
+    if atual is not plano.destino and pares_bots(plano.origem, atual) != plano.bots:
+        raise Aviso(MUDOU)
+    for origem, destino in plano.mapa_ordem("cargo").items():
         a, b = plano.origem.itens.get(origem), atual.itens.get(destino)
         if origem == plano.origem.id or destino == atual.id or not a or not b:
             continue
-        if a.tipo != "cargo" or b.tipo != "cargo" or a.gerido or b.gerido:
+        if a.tipo != "cargo" or b.tipo != "cargo" or (a.gerido or b.gerido) and origem not in plano.bots:
             continue
-        if (b.posicao, -int(destino)) < atual.hierarquia:
-            ids.append(origem)
-    return [plano.mapa[k] for k in ordenados(plano.origem, ids)]
+        yield origem, destino
+
+
+def pares_ordenaveis(plano, atual):
+    """IDs do destino, do cargo mais baixo para o mais alto da origem."""
+    pares = {k: v for k, v in _pares(plano, atual) if (atual.itens[v].posicao, -int(v)) < atual.hierarquia}
+    return [pares[k] for k in ordenados(plano.origem, pares)]
 
 
 def _encaixar(ordem, pares):
-    """Preserva as vagas de @everyone, integrações, cargos locais e protegidos."""
+    """Mantém as vagas dos cargos locais e protegidos."""
     mover = set(pares)
     fila = iter(pares)
     return [next(fila) if k in mover else k for k in ordem]
@@ -101,18 +105,8 @@ class OrdemCargos:
         pares = pares_ordenaveis(plano, servidor)
         ordem = hierarquia(servidor)
         # Não ampliar o alcance da operação se o cargo do bot subir depois da revisão.
-        protegidos = {plano.mapa[k] for k in plano.cargos_protegidos}
-        aprovados = {
-            v
-            for k, v in plano.mapa.items()
-            if k in plano.origem.itens
-            and plano.origem.itens[k].tipo == "cargo"
-            and k != plano.origem.id
-            and not plano.origem.itens[k].gerido
-            and v in plano.destino.itens
-            and not plano.destino.itens[v].gerido
-            and v not in protegidos
-        }
+        protegidos = set(plano.cargos_protegidos)
+        aprovados = {v for k, v in _pares(plano, plano.destino) if k not in protegidos}
         if set(pares) != aprovados:
             raise Aviso(MUDOU)
         return cls(pares, ordem, _encaixar(ordem, pares))

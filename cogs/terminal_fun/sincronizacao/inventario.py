@@ -13,6 +13,20 @@ CANAIS = {0: "Texto", 2: "Voz", 4: "Categoria", 5: "Anúncios", 13: "Palco", 15:
 ADMIN = "Você precisa da permissão **Administrador** nos dois servidores."
 ACESSO = "Confira se o bot está nos dois servidores e se você administra ambos."
 INCOMPLETO = "Não foi possível conferir todos os canais e cargos deste servidor."
+MANTER_ADMIN = "Mantenha este cargo para não perder seu acesso de Administrador no destino."
+MANTER_BOT = "A Osaka usa este cargo no destino. Ele será mantido."
+MANTER_INTEGRACAO = "A Osaka preservou o cargo de bot ou integração."
+TAGS_INTEGRACAO = {
+    "integration_id",
+    "premium_subscriber",
+    "subscription_listing_id",
+    "available_for_purchase",
+    "guild_connections",
+}
+
+
+class CargoProtegido(Aviso):
+    """Um cargo que não pode ser excluído não impede remover os demais."""
 
 
 async def resolver(bot, argumento: str) -> str:
@@ -52,14 +66,15 @@ def _poderes(guild, membro):
     return permissoes, topo
 
 
-async def autorizar(bot, servidor: str, autor: int, *, com_membro=False):
+async def autorizar(bot, servidor: str, autor: int, *, com_membro=False, http=None):
     guild_id = int(servidor)
+    http = http or bot.http
     if not bot.get_guild(guild_id):
         raise Aviso(ACESSO)
     try:
         guild, membro = await asyncio.gather(
-            bot.http.get_guild(guild_id, with_counts=False),
-            bot.http.get_member(guild_id, autor),
+            http.get_guild(guild_id, with_counts=False),
+            http.get_member(guild_id, autor),
         )
     except (discord.Forbidden, discord.NotFound):
         raise Aviso(ACESSO) from None
@@ -67,6 +82,17 @@ async def autorizar(bot, servidor: str, autor: int, *, com_membro=False):
     if not discord.Permissions(permissoes).administrator:
         raise Aviso(ADMIN)
     return (guild, membro) if com_membro else guild
+
+
+def cargos_administrador(guild, membro):
+    if str(guild["owner_id"]) == str(membro["user"]["id"]):
+        return set()
+    ids = set(map(str, membro["roles"])) | {str(guild["id"])}
+    return {
+        str(r["id"])
+        for r in guild["roles"]
+        if str(r["id"]) in ids and discord.Permissions(int(r["permissions"])).administrator
+    }
 
 
 def _cargo(bruto, servidor):
@@ -85,8 +111,19 @@ def _cargo(bruto, servidor):
             icon=bruto.get("icon"),
             unicode_emoji=bruto.get("unicode_emoji"),
         )
+    # Algumas tags são sinalizadas pela presença da chave, com valor null.
+    tags = bruto.get("tags") or {}
+    especial = not TAGS_INTEGRACAO.isdisjoint(tags)
+    gerido = bruto.get("managed") or "bot_id" in tags or especial
+    bot_id = str(tags.get("bot_id", ""))
+    if especial or not (bot_id.isascii() and bot_id.isdecimal() and int(bot_id) > 0):
+        bot_id = None
     return Item(
-        "cargo", dados, posicao=bruto["position"], gerido="Integração" if bruto.get("managed") else ""
+        "cargo",
+        dados,
+        posicao=bruto["position"],
+        gerido="Bot" if bot_id else "Integração" if gerido else "",
+        bot_id=bot_id,
     )
 
 
@@ -184,7 +221,11 @@ def montar(guild, canais, emojis, sons, membro_bot):
     perfil = {campo: guild.get(campo) for campo in ("name", "icon", "banner", "description")}
     itens = {"perfil": Item("servidor", perfil)}
     for bruto in guild["roles"]:
-        itens[str(bruto["id"])] = _cargo(bruto, servidor)
+        item = _cargo(bruto, servidor)
+        if item.bot_id == str(membro_bot["user"]["id"]):
+            # O cargo da própria Osaka fica fixo mesmo com um cargo auxiliar acima.
+            item.bot_id = None
+        itens[str(bruto["id"])] = item
     for bruto in canais:
         canal = _canal(bruto, itens)
         if canal:
@@ -322,10 +363,15 @@ async def _ausencias(bot, a, b, vinculo: Vinculo):
 
 
 async def ler_par(bot, origem, destino, autor, vinculo=None, *, so_onboarding=False):
-    a, b = await asyncio.gather(autorizar(bot, origem, autor), autorizar(bot, destino, autor))
+    (a, autor_a), (b, autor_b) = await asyncio.gather(
+        autorizar(bot, origem, autor, com_membro=True),
+        autorizar(bot, destino, autor, com_membro=True),
+    )
     esquerda, direita = await asyncio.gather(
         ler(bot, a, so_onboarding=so_onboarding), ler(bot, b, so_onboarding=so_onboarding)
     )
+    esquerda.admin_autor = cargos_administrador(a, autor_a)
+    direita.admin_autor = cargos_administrador(b, autor_b)
     if vinculo and not so_onboarding:
         await asyncio.gather(
             _ausencias(bot, esquerda, direita, vinculo), _ausencias(bot, direita, esquerda, vinculo)
@@ -333,13 +379,22 @@ async def ler_par(bot, origem, destino, autor, vinculo=None, *, so_onboarding=Fa
     return esquerda, direita
 
 
-async def validar_exclusao(bot, origem, destino, m):
+async def validar_exclusao(bot, origem, destino, m, *, http=None):
     """Consulta só o recurso prestes a ser apagado, sem reler os demais pares."""
-    http = bot.http
+    http = http or bot.http
     gid = int(destino.id)
-    if m.item.tipo in ("canal", "emoji", "cargo") and onboarding.suportado(destino):
-        await onboarding.validar_remocao(http, destino, m.alvo)
-    if m.item.tipo in ("categoria", "canal"):
+    if m.item.tipo == "cargo":
+        if m.alvo == destino.id or m.alvo in destino.cargos_bot:
+            raise CargoProtegido(MANTER_BOT)
+        bruto = await http.get_role(gid, int(m.alvo))
+        if str(bruto["id"]) != m.alvo:
+            raise Aviso("O cargo do destino mudou. Revise a seleção.")
+        alvo = _cargo(bruto, destino.id)
+        if alvo.gerido:
+            raise CargoProtegido(MANTER_INTEGRACAO)
+        if (alvo.posicao, -int(m.alvo)) >= destino.hierarquia:
+            raise CargoProtegido("O cargo está fora do alcance da Osaka.")
+    elif m.item.tipo in ("categoria", "canal"):
         if not await _canal_excluido(bot, origem.id, m.chave):
             raise Aviso("Confira o acesso ao canal na origem.")
         if m.item.tipo == "categoria":
@@ -358,8 +413,6 @@ async def validar_exclusao(bot, origem, destino, m):
         alvo = _emoji(await http.get_custom_emoji(gid, int(m.alvo)))
     elif m.item.tipo == "som":
         alvo = _som(await http.get_soundboard_sound(gid, int(m.alvo)))
-    elif m.item.tipo == "cargo":
-        alvo = _cargo(await http.get_role(gid, int(m.alvo)), destino.id)
     else:
         raise Aviso("Item protegido.")
     if (
@@ -372,8 +425,8 @@ async def validar_exclusao(bot, origem, destino, m):
         or alvo.gerido
     ):
         raise Aviso("O item ou o acesso mudou. Revise a exclusão.")
-    if alvo.tipo == "cargo" and (alvo.posicao, -int(m.alvo)) >= destino.hierarquia:
-        raise Aviso("O cargo está fora do alcance do bot.")
+    if m.item.tipo in ("canal", "emoji", "cargo") and onboarding.suportado(destino):
+        await onboarding.validar_remocao(http, destino, m.alvo)
     return alvo
 
 
