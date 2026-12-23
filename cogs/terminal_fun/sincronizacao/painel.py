@@ -514,8 +514,10 @@ class Painel(Vista):
             )
             if resumo := v.resumo_hierarquia(p.destino):
                 itens.append(ui.TextDisplay(resumo))
-            if p.cargos_protegidos:
-                itens.append(ui.TextDisplay(f"-# Fora do alcance do bot · {len(p.cargos_protegidos)}"))
+            if resumo := v.resumo_exclusivos(p):
+                itens.append(ui.TextDisplay(resumo))
+            if fixos := len(p.cargos_protegidos) + len(p.exclusivos_protegidos):
+                itens.append(ui.TextDisplay(f"-# Fora do alcance da Osaka · {fixos}"))
             aviso = p.mudancas[p.ordem_cargos].aviso
             if aviso:
                 itens.append(ui.TextDisplay(f"**{aviso}**"))

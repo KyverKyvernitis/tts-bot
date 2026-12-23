@@ -1,4 +1,4 @@
-"""Ordem dos cargos do push. Cada passo afeta apenas pares aprovados."""
+"""Ordem dos cargos do push, limitada às posições aprovadas abaixo da Osaka."""
 
 from __future__ import annotations
 
@@ -7,7 +7,7 @@ from dataclasses import dataclass, field
 
 import discord
 
-from .comparacao import ordenados, pares_bots
+from .comparacao import exclusivos_do_destino, ordenados, pares_bots
 from .estado import Aviso
 
 MUDOU = "A hierarquia mudou durante o push. Confira a ordem em `_cmd push`."
@@ -73,10 +73,10 @@ def pares_ordenaveis(plano, atual):
     return [pares[k] for k in ordenados(plano.origem, pares)]
 
 
-def _encaixar(ordem, pares):
-    """Mantém as vagas dos cargos locais e protegidos."""
-    mover = set(pares)
-    fila = iter(pares)
+def _encaixar(ordem, moveis):
+    """Mantém as vagas dos cargos protegidos e das integrações fixas."""
+    mover = set(moveis)
+    fila = iter(moveis)
     return [next(fila) if k in mover else k for k in ordem]
 
 
@@ -99,6 +99,13 @@ class OrdemCargos:
     inverter: bool = False
     passos: int = 0
     tentar_troca: bool = False
+    # Uma troca parcial pode inverter dois exclusivos. Recuperar a ordem
+    # aprovada por ID mesmo depois de uma pausa ou reinício.
+    exclusivos: list[str] = field(default_factory=list)
+
+    @property
+    def moveis(self):
+        return self.exclusivos + self.pares
 
     @classmethod
     def iniciar(cls, plano, servidor):
@@ -109,21 +116,22 @@ class OrdemCargos:
         aprovados = {v for k, v in _pares(plano, plano.destino) if k not in protegidos}
         if set(pares) != aprovados:
             raise Aviso(MUDOU)
-        return cls(pares, ordem, _encaixar(ordem, pares))
+        exclusivos = plano.cargos_exclusivos.copy() if pares else []
+        return cls(pares, ordem, _encaixar(ordem, exclusivos + pares), exclusivos=exclusivos)
 
     @property
     def certos(self):
-        pares = set(self.pares)
-        return sum(k == alvo and k in pares for k, alvo in zip(self.atual, self.meta))
+        moveis = set(self.moveis)
+        return sum(k == alvo and k in moveis for k, alvo in zip(self.atual, self.meta))
 
     def _objetivo(self):
         if not self.isolados:
             return self.meta
-        return _encaixar(self.atual, [k for k in self.pares if k not in self.isolados])
+        return _encaixar(self.atual, [k for k in self.moveis if k not in self.isolados])
 
     def _recusa(self):
         return Aviso(
-            f"O Discord recusou a movimentação (50013). Posições conferidas · {self.certos}/{len(self.pares)}."
+            f"O Discord recusou a movimentação (50013). Posições conferidas · {self.certos}/{len(self.moveis)}."
         )
 
     def planejar(self, plano, servidor, faixa=None):
@@ -131,11 +139,17 @@ class OrdemCargos:
             raise Aviso(SEM_PERMISSAO)
         if hierarquia(servidor) != self.atual or pares_ordenaveis(plano, servidor) != self.pares:
             raise Aviso(MUDOU)
+        if self.pares:
+            locais, _ = exclusivos_do_destino(plano.origem, servidor, plano.mapa)
+            if set(locais) != set(self.exclusivos) or any(
+                servidor.itens[k].bot_id != plano.destino.itens[k].bot_id for k in locais
+            ):
+                raise Aviso(MUDOU)
         if self.atual == self.meta:
             return None
         if self.recusas >= 5:
             raise self._recusa()
-        if self.passos > len(self.pares) + 3:
+        if self.passos > len(self.moveis) + 3:
             raise Aviso(SEM_CONFIRMACAO)
 
         objetivo = self._objetivo()
@@ -164,7 +178,7 @@ class OrdemCargos:
         limite = 2 if desempate and not self.passos else self.limite
         if limite and len(diferentes) > limite:
             # Trocas disjuntas. Dividir uma lista de PATCH ao meio deixaria
-            # posições sem par e poderia deslocar os cargos exclusivos do destino.
+            # posições sem par e poderia deslocar cargos protegidos.
             indices = {k: i for i, k in enumerate(self.atual)}
             esperada = self.atual.copy()
             usadas = set()
@@ -186,8 +200,8 @@ class OrdemCargos:
 
     def _descida(self, objetivo, diferentes, vagas, desempate):
         # Um movimento para baixo pode fazer o Discord recalcular posições
-        # empatadas. Não deslocar um cargo local ou protegido no intervalo.
-        moveis = set(self.pares) - set(self.isolados)
+        # empatadas. Não deslocar um cargo protegido no intervalo.
+        moveis = set(self.moveis) - set(self.isolados)
         indices = {k: i for i, k in enumerate(self.atual)}
         for i in diferentes:
             j = indices[objetivo[i]]

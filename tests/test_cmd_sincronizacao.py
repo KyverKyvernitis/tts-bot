@@ -1466,11 +1466,11 @@ class SincronizacaoTests(unittest.IsolatedAsyncioTestCase):
         self.assertLess(detalhes.index("Staff"), detalhes.index("Verde escuro"))
         lote = await self.aplicar(p)
         self.assertFalse(lote.falhas or lote.aviso)
-        self.assertEqual((local["position"], bot["position"]), (2, 5))
-        self.assertEqual([r["position"] for r in self.b["roles"][2:6]], [1, 3, 4, 6])
-        self.assertEqual({d["id"] for d in self.http.escritas[0][2]}, {"201", "202", "203", "204"})
+        self.assertEqual((local["position"], bot["position"]), (1, 5))
+        self.assertEqual([r["position"] for r in self.b["roles"][2:6]], [2, 3, 4, 6])
+        self.assertEqual({d["id"] for d in self.http.escritas[0][2]}, {"201", "202", "203", "204", "300"})
         self.assertEqual([m.chave for m in (await self.plano()).mudancas], ["300"])
-        self.b["roles"][2]["position"], self.b["roles"][3]["position"] = 3, 1
+        self.b["roles"][2]["position"], self.b["roles"][3]["position"] = 3, 2
         p = await self.plano()
         self.assertNotIn(p.ordem_cargos, p.selecionadas())
         painel = Painel(self.servico, AUTOR, p, "push")
@@ -1977,11 +1977,11 @@ class SincronizacaoTests(unittest.IsolatedAsyncioTestCase):
         envios = self._simular_hierarquia(limitar)
         lote = await self.aplicar(await self.plano(A, B))
         self.assertFalse(lote.falhas or lote.aviso)
-        self.assertEqual(lote.ordem_cargos.certos, 12)
+        self.assertEqual(lote.ordem_cargos.certos, 13)
         self.assertEqual(lote.ordem_cargos.recusas, 2)
-        self.assertEqual([len(d) for d in envios[:2]], [12, 6])
-        self.assertFalse(any(d["id"] in {"301", "302"} for ds in envios for d in ds))
-        self.assertEqual([r["position"] for r in self.b["roles"][-2:]], [6, 7])
+        self.assertEqual([len(d) for d in envios[:2]], [13, 6])
+        self.assertFalse(any(d["id"] == "302" for ds in envios for d in ds))
+        self.assertEqual([r["position"] for r in self.b["roles"][-2:]], [1, 7])
         self.assertIsNone((await self.plano()).ordem_cargos)
 
     async def test_50013_recusa_individual_tem_nome_so_no_privado_e_poupa_demais(self):
@@ -2250,7 +2250,7 @@ class SincronizacaoTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.b["roles"][0]["position"], 0)
         self.assertEqual(self.b["roles"][-1]["position"], 6)
 
-    async def test_desempate_preserva_local_integracao_e_cargo_acima_por_id(self):
+    async def test_desempate_desce_local_e_preserva_integracao_e_cargo_acima_por_id(self):
         self._empatar_com_bot(2)
         local = self._cargo(self.b, int(B) + 1016, "Local", 1)
         integracao = self._cargo(self.b, int(B) + 1014, "Integração", 1, True)
@@ -2261,10 +2261,11 @@ class SincronizacaoTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(p.cargos_protegidos, ["1100"])
         lote = await self.aplicar(p, {p.ordem_cargos})
         self.assertFalse(lote.falhas or lote.aviso)
-        self.assertEqual(len(envios), 1)
-        self.assertEqual({d["id"] for d in envios[0]}, {str(int(B) + 1010), str(int(B) + 1020)})
+        self.assertEqual(len(envios), 2)
+        self.assertEqual(envios[0], [{"id": local["id"], "position": 1}])
+        self.assertEqual({d["id"] for d in envios[1]}, {str(int(B) + 1010), str(int(B) + 1020)})
         self.assertEqual(
-            [r["position"] for r in (local, integracao, self.b["roles"][1], protegido)], [2, 3, 5, 6]
+            [r["position"] for r in (local, integracao, self.b["roles"][1], protegido)], [1, 3, 5, 6]
         )
         self.assertIsNone((await self.plano()).ordem_cargos)
 
@@ -2346,13 +2347,13 @@ class SincronizacaoTests(unittest.IsolatedAsyncioTestCase):
         envios = self._simular_desempate(limitar)
         p = await self.plano(A, B)
         lote = await self.suspender_apos_limite(p, selecao={p.ordem_cargos})
-        self.assertEqual(local["position"], 4)
+        self.assertEqual(local["position"], 1)
         self.assertEqual(lote.ordem_cargos.passos, 1)
         self.reiniciar()
         await asyncio.wait_for(self.servico.recuperacao, 3)
         self.assertEqual(envios[1], envios[2])
         self.assertEqual(envios.count(envios[0]), 1)
-        self.assertEqual(local["position"], 4)
+        self.assertEqual(local["position"], 1)
         self.assertIsNone((await self.plano()).ordem_cargos)
 
     async def test_429_apos_descida_ignorada_preserva_a_tentativa_de_troca(self):

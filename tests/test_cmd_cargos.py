@@ -36,6 +36,208 @@ class CargosPushTests(unittest.IsolatedAsyncioTestCase):
     async def push(self, origem=A):
         return (await self.s.preparar(origem, AUTOR, None, push=True))[0]
 
+    async def test_da_copia_para_o_original_so_o_topo_da_osaka_limita_a_ordem(self):
+        # O administrador está abaixo de todos os cargos que quer organizar.
+        for g, k in ((self.a, 100), (self.b, 200)):
+            g.update(owner_id="9", cargos_autor=[str(k)])
+            self.c._cargo(g, k, "Meu admin", 1)["permissions"] = "8"
+            self.c._cargo(g, k + 1, "Staff", 3 if g is self.a else 2)
+        self.bot(self.a, 102, "Ticket Tool", 2, 77)
+        self.c._cargo(self.a, 103, "Local", 4)
+        self.bot(self.a, 104, "DISBOARD", 5, 78)
+        self.c._cargo(self.a, 105, "Integração", 6, True)
+        self.bot(self.a, 106, "Acima da Osaka", 11, 79)
+        self.c._cargo(self.a, 107, "Intocável", 12)
+        copia = copy.deepcopy(self.b)
+        await self.c.plano(A, B)
+        p = await self.push(B)
+        self.assertEqual(p.cargos_exclusivos, ["102", "103", "104"])
+        self.assertCountEqual(p.exclusivos_protegidos, ["106", "107"])
+        self.assertEqual(p.selecionadas(), {p.ordem_cargos})
+        self.assertFalse(self.http.escritas)
+        painel = Painel(self.s, AUTOR, p, "push")
+        painel._navegar("so_ordem", None)
+        painel.montar()
+        tela = str(painel.to_components())
+        self.assertIn("3 abaixo dos vinculados", tela)
+        self.assertIn("DISBOARD", tela)
+        self.assertNotIn("Intocável", tela)
+        lote = await self.c.aplicar(p, painel.selecao)
+        self.assertFalse(lote.falhas or lote.aviso)
+        self.assertEqual(lote.ordem_cargos.certos, 5)
+        self.assertEqual(self.b, copia)
+        self.assertEqual(len(self.http.escritas), 1)
+        metodo, rota, dados = self.http.escritas[0]
+        self.assertEqual((metodo, rota), ("PATCH", ["guilds", A, "roles"]))
+        self.assertEqual(
+            {r["id"]: r["position"] for r in dados}, {"102": 1, "103": 2, "104": 3, "100": 4, "101": 5}
+        )
+        self.assertTrue(all(set(r) == {"id", "position"} for r in dados))
+        self.assertEqual(self.a["roles"][2]["permissions"], "8")
+        self.assertIsNone((await self.push(B)).ordem_cargos)
+
+    async def test_um_par_acima_do_admin_exclusivo_sem_tirar_acesso(self):
+        self.c._cargo(self.a, 100, "Geral", 1)
+        self.c._cargo(self.b, 200, "Geral", 1)
+        self.b.update(owner_id="9", cargos_autor=["201"])
+        admin = self.c._cargo(self.b, 201, "Meu admin", 2)
+        admin["permissions"] = "8"
+        await self.c.plano(A, B)
+        p = await self.push()
+        self.assertEqual(p.selecionadas(), {p.ordem_cargos})
+        lote = await self.c.aplicar(p)
+        self.assertFalse(lote.falhas or lote.aviso)
+        self.assertEqual((admin["position"], admin["permissions"]), (1, "8"))
+        self.assertIsNone((await self.push()).ordem_cargos)
+        admin["permissions"] = "0"
+        with self.assertRaisesRegex(Aviso, "Administrador"):
+            await self.push()
+
+    async def test_primeira_criacao_fica_acima_dos_exclusivos(self):
+        self.c._cargo(self.a, 101, "Novo", 1)
+        self.c._cargo(self.b, 201, "Local", 1)
+        self.bot(self.b, 202, "Bot local", 2, 99)
+        await self.c.plano(A, B)
+        p = await self.push()
+        self.assertIn(p.ordem_cargos, p.selecionadas())
+        self.assertFalse(visual.mudancas_de_ordem(p))
+        lote = await self.c.aplicar(p)
+        self.assertFalse(lote.falhas or lote.aviso)
+        self.assertEqual([r["position"] for r in self.b["roles"][2:]], [1, 2, 3])
+        self.assertEqual([m for m, _, _ in self.http.escritas], ["POST", "PATCH"])
+        self.assertIsNone((await self.push()).ordem_cargos)
+
+    async def test_cargo_ausente_na_origem_desce_sem_exclusao_automatica(self):
+        for g, k in ((self.a, 100), (self.b, 200)):
+            self.c._cargo(g, k, "Geral", 1)
+            self.c._cargo(g, k + 1, "Antigo", 2)
+        await self.c.plano(A, B)
+        self.a["roles"].pop()
+        p = await self.push()
+        self.assertEqual(p.selecionadas(), {p.ordem_cargos})
+        self.assertFalse((await self.c.aplicar(p)).falhas)
+        self.assertEqual(self.b["roles"][-1]["position"], 1)
+        self.assertEqual([m.acao for m in (await self.push()).mudancas], ["excluir"])
+
+    async def test_exclusivo_perde_elegibilidade_antes_da_retomada(self):
+        self.c._cargo(self.a, 100, "Staff", 1)
+        self.c._cargo(self.b, 200, "Staff", 1)
+        local = self.bot(self.b, 201, "Local", 3, 7)
+        self.bot(self.b, 202, "Local", 2, 8)
+        await self.c.plano(A, B)
+        p = await self.push()
+        lote = Lote.ler(Lote.criar(p, AUTOR, p.selecionadas()).serializar())
+        self.assertTrue(lote.revalidar(await self.push()))
+        for tags in ({"bot_id": "9"}, {"integration_id": "55"}, {"bot_id": "8"}):
+            local["tags"] = tags
+            with self.assertRaises(Aviso):
+                lote.revalidar(await self.push())
+        self.assertFalse(self.http.escritas)
+
+    async def test_bot_agora_comum_nao_desce_como_exclusivo(self):
+        for g, k in ((self.a, 100), (self.b, 200)):
+            self.c._cargo(g, k, "Geral", 1)
+        self.bot(self.b, 201, "Local", 2, 77)
+        await self.c.plano(A, B)
+        self.a["roles"][2]["name"] = "Staff"
+        p = await self.push()
+        original = self.http.request
+
+        async def request(route, **kw):
+            if route.method == "PATCH" and route.url.endswith("/roles/200"):
+                self.bot(self.a, 101, "Local", 2, 77)
+            return await original(route, **kw)
+
+        self.http.request = request
+        lote = await self.c.aplicar(p)
+        self.assertEqual(len(lote.falhas), 1)
+        self.assertIn("bots mudaram", lote.falhas[0][1])
+        self.assertEqual([r[-1] for _, r, _ in self.http.escritas], ["200"])
+
+    async def test_146_cargos_com_recusa_e_retomada_mantem_ordem_dos_exclusivos(self):
+        self.b["roles"][1]["position"] = 147
+        locais, pares = [], []
+        for pos in range(1, 147):
+            ident = 3000 - pos
+            if pos % 4 == 0:
+                self.c._cargo(self.b, ident, "Local", pos)
+                locais.append(str(ident))
+            else:
+                self.c._cargo(self.b, ident, f"Par {pos}", pos)
+                self.c._cargo(self.a, 1000 + pos, f"Par {pos}", 147 - pos)
+                pares.append(str(ident))
+        await self.c.plano(A, B)
+        p = await self.push()
+
+        def limitar(dados, n):
+            if n == 1:
+                self.c._negar_cargo()
+            if n == 3:
+                raise discord.RateLimited(60)
+
+        envios = self.c._simular_hierarquia(limitar)
+        lote = await self.c.suspender_apos_limite(p)
+        self.assertEqual(lote.ordem_cargos.exclusivos, locais)
+        self.assertEqual(lote.ordem_cargos.passos, 1)
+        self.c.reiniciar()
+        await asyncio.wait_for(self.c.servico.recuperacao, 3)
+        self.assertEqual(envios.count(envios[1]), 1)
+        self.assertEqual(envios[2], envios[3])
+        ordem = sorted(self.b["roles"][2:], key=lambda r: r["position"])
+        self.assertEqual([r["id"] for r in ordem], locais + list(reversed(pares)))
+        self.assertIsNone((await self.push()).ordem_cargos)
+
+    async def test_cargo_auxiliar_da_osaka_define_o_topo_mesmo_com_admin_abaixo(self):
+        self.c._cargo(self.a, 100, "Equipe", 1)
+        equipe = self.c._cargo(self.b, 200, "Equipe", 3)
+        self.b["roles"][1].update(position=2, tags={"bot_id": str(base.BOT)})
+        self.b.update(owner_id="9", cargos_autor=["201"])
+        self.c._cargo(self.b, 201, "Meu admin", 1)["permissions"] = "8"
+        local = self.bot(self.b, 202, "Outro bot", 4, 99)
+        self.c._cargo(self.b, 203, "Topo da Osaka", 5)
+        original = self.http.request
+
+        async def request(route, **kw):
+            dados = await original(route, **kw)
+            if route.url.endswith(f"/guilds/{B}/members/{base.BOT}"):
+                dados["roles"].append("203")
+            return dados
+
+        self.http.request = request
+        await self.c.plano(A, B)
+        p = await self.push()
+        self.assertEqual(p.destino.hierarquia, (5, -203))
+        lote = await self.c.aplicar(p, {p.ordem_cargos})
+        self.assertFalse(lote.falhas or lote.aviso)
+        self.assertEqual((equipe["position"], local["position"]), (4, 3))
+        self.assertEqual({d["id"] for d in self.http.escritas[0][2]}, {"200", "202"})
+        self.assertIsNone((await self.push()).ordem_cargos)
+
+    async def test_subir_osaka_na_pausa_nao_amplia_a_ordem_aprovada(self):
+        for g, k in ((self.a, 100), (self.b, 200)):
+            self.c._cargo(g, k, "Equipe", 1)
+            self.c._cargo(g, k + 1, "Admin", 11)
+        self.c._cargo(self.b, 202, "Local", 2)
+        self.c._cargo(self.b, 203, "Topo", 12, True)
+        await self.c.plano(A, B)
+        p = await self.push()
+        self.assertEqual(p.cargos_protegidos, ["101"])
+        lote = Lote.criar(p, AUTOR, {p.ordem_cargos})
+        original = self.http.request
+
+        async def request(route, **kw):
+            dados = await original(route, **kw)
+            if route.url.endswith(f"/guilds/{B}/members/{base.BOT}"):
+                dados["roles"].append("203")
+            return dados
+
+        self.http.request = request
+        atual = await self.push()
+        self.assertFalse(atual.cargos_protegidos)
+        with self.assertRaises(Aviso):
+            lote.revalidar(atual)
+        self.assertFalse(self.http.escritas)
+
     async def exclusoes(self, n=2):
         for i in range(n):
             for g, inicio in ((self.a, 100), (self.b, 200)):
@@ -92,17 +294,19 @@ class CargosPushTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(lote.falhas or lote.aviso)
         self.assertEqual(self.a, antes)
         self.assertEqual((bot["position"], bot["permissions"], bot["name"]), (3, "0", "Rádio"))
-        self.assertEqual(self.b["roles"][-1]["position"], 2)
+        self.assertEqual(self.b["roles"][-1]["position"], 1)
         self.assertEqual(len(self.http.escritas), 1)
         metodo, caminho, dados = self.http.escritas.pop()
         self.assertEqual((metodo, caminho), ("PATCH", ["guilds", B, "roles"]))
-        self.assertEqual({r["id"] for r in dados}, {"200", "201"})
+        self.assertEqual({r["id"] for r in dados}, {"200", "201", "202"})
         self.assertTrue(all(set(r) == {"id", "position"} for r in dados))
         self.assertFalse((await self.push()).mudancas)
         self.assertFalse((await self.push(B)).mudancas)
         # A saída do bot não vira exclusão do cargo no servidor original.
         self.b["roles"].remove(bot)
-        self.assertFalse((await self.push(B)).mudancas)
+        reverso = await self.push(B)
+        self.assertEqual([m.acao for m in reverso.mudancas], ["ordenar"])
+        self.assertEqual(reverso.cargos_exclusivos, ["101"])
 
     async def test_ordem_inversa_so_com_bots_de_nomes_iguais(self):
         for g, inicio in ((self.a, 100), (self.b, 200)):

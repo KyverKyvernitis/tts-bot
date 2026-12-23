@@ -55,10 +55,18 @@ def _selo(p: Plano, m: Mudanca, anteriores):
             dados += (m.aviso,)
     elif m.acao == "ordenar":
         bots = p.bots if m.chave == "cargo" else {}
+        exclusivos = p.cargos_exclusivos if m.chave == "cargo" else []
         dados = (
             _ordem(p.origem, m.chave, bots=bots),
-            _ordem(p.destino, m.chave, anteriores, set(bots.values())),
+            _ordem(p.destino, m.chave, anteriores, set(bots.values()).union(exclusivos)),
         )
+        if exclusivos:
+            # A sequência atual já está em _ordem. Selar também a identidade
+            # dos exclusivos para não ampliar uma aprovação antiga na retomada.
+            dados += ("exclusivos", sorted((k, p.destino.itens[k].bot_id) for k in exclusivos))
+        if m.chave == "cargo" and p.cargos_protegidos:
+            # A Osaka pode receber ou perder um cargo sem alterar a lista do servidor.
+            dados += ("protegidos", sorted(p.cargos_protegidos))
         if bots:
             # Um bot removido e convidado de novo recebe outro cargo.
             dados += (sorted((k, v, p.origem.itens[k].bot_id) for k, v in bots.items()),)
@@ -98,6 +106,7 @@ class Etapa:
     emojis_opcionais: list[str] = field(default_factory=list)
     cargo_mantido: bool = False
     ordena_bots: bool = False
+    ordena_exclusivos: bool = False
 
 
 @dataclass
@@ -142,6 +151,7 @@ class Lote:
                 m.item.nome,
                 emojis_opcionais=sorted(m.emojis_opcionais),
                 ordena_bots=m.acao == "ordenar" and m.chave == "cargo" and bool(p.bots),
+                ordena_exclusivos=m.acao == "ordenar" and m.chave == "cargo" and bool(p.cargos_exclusivos),
             )
             for m in escolhidas
         ]
@@ -249,7 +259,7 @@ class Lote:
                 if etapa.fila == "onboarding" or (
                     etapa.acao == "ordenar"
                     and etapa.chave == "cargo"
-                    and (etapa.ordena_bots or self.ordem_cargos is not None)
+                    and (etapa.ordena_bots or etapa.ordena_exclusivos or self.ordem_cargos is not None)
                 ):
                     # Perder acesso a um cargo não transforma uma etapa parcial em sucesso.
                     raise Aviso(REVISAO)

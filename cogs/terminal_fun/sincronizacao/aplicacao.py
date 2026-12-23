@@ -100,7 +100,7 @@ def motivo(erro, m=None):
             return "O Discord recusou os dados do item sem indicar o campo (50035)."
         if erro.code == 50013 or isinstance(erro, discord.Forbidden):
             if m and m.item.tipo == "cargo":
-                return "Dê Gerenciar cargos ao bot e deixe o cargo dele acima dos cargos vinculados."
+                return "A Osaka precisa da permissão Gerenciar cargos e de um cargo acima do alvo."
             if m and m.item.tipo == "topico":
                 return "Confira Enviar mensagens e Gerenciar tópicos no fórum de destino."
             return "Confira as permissões e a posição do cargo do bot."
@@ -247,7 +247,7 @@ def _confirmar_campos(plano, m, alvo, retorno):
 
 
 def posicoes(plano: Plano, atual: Servidor, tipo: str):
-    """Ordena os pares nas vagas que eles já ocupam. Mantém os itens sem par nas suas vagas."""
+    """Ordena os cargos pela hierarquia e os canais pelas vagas de cada grupo."""
     if tipo == "cargo":
         movimento = OrdemCargos.iniciar(plano, atual).planejar(plano, atual)
         return movimento.dados if movimento else []
@@ -381,7 +381,7 @@ class Aplicacao:
         # Ordenar cargos ou canais não depende da rota de emojis nem da de sons.
         gid = int(p.destino.id)
         if tipo == "cargo":
-            origem, guild, membro = await asyncio.gather(
+            origem, guild, membro_bot = await asyncio.gather(
                 autorizar(self.bot, p.origem.id, self.autor, http=self.http),
                 autorizar(self.bot, p.destino.id, self.autor, http=self.http),
                 self.http.get_member(gid, self.bot.user.id),
@@ -396,7 +396,12 @@ class Aplicacao:
                         or cargo["position"] != p.origem.itens[k].posicao
                     ):
                         raise Aviso("Os cargos de bots mudaram na origem. Confira a ordem em `_cmd push`.")
-            return await self._ordenar_cargos(pedido, guild, membro)
+            bots_locais = {p.destino.itens[k].bot_id for k in p.cargos_exclusivos} - {None}
+            if bots_locais and any(
+                str((r.get("tags") or {}).get("bot_id")) in bots_locais for r in origem["roles"]
+            ):
+                raise Aviso("Os cargos de bots mudaram na origem. Confira a ordem em `_cmd push`.")
+            return await self._ordenar_cargos(pedido, guild, membro_bot)
         guild = await autorizar(self.bot, p.destino.id, self.autor)
         membro = await self.bot.http.get_member(gid, self.bot.user.id)
         canais = await self.bot.http.get_all_guild_channels(gid)
@@ -409,12 +414,12 @@ class Aplicacao:
         depois = {d["id"]: d["position"] for d in mudancas}
         return atual, antes, depois
 
-    async def _ordenar_cargos(self, pedido, guild, membro):
+    async def _ordenar_cargos(self, pedido, guild, membro_bot):
         # Um passo por vez. O coordenador salva a sequência confirmada entre
         # passos e a fila normal trata cancelamento, reinício e HTTP 429.
         async def ler():
             roles = await self.http.get_roles(self.destino)
-            return montar(dict(guild, roles=roles), [], [], [], membro)
+            return montar(dict(guild, roles=roles), [], [], [], membro_bot)
 
         atual = await ler()
         sequencia = hierarquia(atual)
@@ -440,9 +445,11 @@ class Aplicacao:
             return atual, {}, {}
         dados = movimento.dados
         logger.info(
-            "Push %s | ordem=cargos pares=%d corretos=%d desempate=%s destino_min=%d destino_max=%d enviar=%d",
+            "Push %s | ordem=cargos pares=%d exclusivos=%d corretos=%d desempate=%s "
+            "destino_min=%d destino_max=%d enviar=%d",
             self.lote.lote,
             len(ordem.pares),
+            len(ordem.exclusivos),
             ordem.certos,
             movimento.desempate,
             min(d["position"] for d in dados),
@@ -470,7 +477,7 @@ class Aplicacao:
 
         conferido = None
         if resposta and all("position" in r and "permissions" in r for r in resposta):
-            conferido = montar(dict(guild, roles=resposta), [], [], [], membro)
+            conferido = montar(dict(guild, roles=resposta), [], [], [], membro_bot)
         if (
             movimento.desempate
             or not conferido
@@ -492,7 +499,7 @@ class Aplicacao:
                 nova_faixa.empatados,
             )
         ordem.conferir(movimento, conferido, atual)
-        alterados = [k for k in ordem.pares if atual.itens[k].posicao != conferido.itens[k].posicao]
+        alterados = [k for k in ordem.moveis if atual.itens[k].posicao != conferido.itens[k].posicao]
         antes = {k: atual.itens[k].posicao for k in alterados}
         depois = {k: conferido.itens[k].posicao for k in alterados}
         return conferido, antes, depois
@@ -895,7 +902,7 @@ class Aplicacao:
                         return
                     self.lote.ordem_cargos = pedido.cargos
                     logger.info(
-                        "Push %s | ordem=cargos confirmada pares=%d passos=%d",
+                        "Push %s | ordem=cargos confirmada cargos=%d passos=%d",
                         self.lote.lote,
                         pedido.cargos.certos,
                         pedido.cargos.passos,

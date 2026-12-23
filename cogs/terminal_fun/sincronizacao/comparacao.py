@@ -47,6 +47,26 @@ def pares_bots(origem, destino):
     return {k: direita[bot] for bot, k in _bots(origem).items() if bot in direita}
 
 
+def exclusivos_do_destino(origem, destino, mapa):
+    """Cargos sem correspondente, da base ao topo. Não cria vínculos por nome."""
+    vinculados = {v for k, v in mapa.items() if k not in origem.ausencias}
+    # Um bot com identificação ambígua em qualquer lado fica fora da movimentação.
+    presentes = {i.bot_id for i in origem.itens.values() if i.bot_id}
+    locais = {k for bot, k in _bots(destino).items() if bot not in presentes}
+    moveis, protegidos = [], []
+    for k, item in destino.itens.items():
+        if item.tipo != "cargo" or k == destino.id or k in vinculados:
+            continue
+        if item.gerido and k not in locais:
+            continue
+        # A hierarquia é a do membro da Osaka no destino, inclusive nos empates.
+        if (item.posicao, -int(k)) < destino.hierarquia:
+            moveis.append(k)
+        else:
+            protegidos.append(k)
+    return ordenados(destino, moveis), protegidos
+
+
 def _estilo_disponivel(item: Item, destino: Servidor) -> Item:
     """Adapta a taxa de voz e a aparência dos cargos sem tocar na origem."""
     if item.canal in (2, 13):
@@ -274,6 +294,9 @@ class Plano:
     def __post_init__(self):
         self.mapa = self.vinculo.mapa(self.origem.id)
         self.bots = pares_bots(self.origem, self.destino)
+        self.cargos_exclusivos, self.exclusivos_protegidos = exclusivos_do_destino(
+            self.origem, self.destino, self.mapa
+        )
         self.ocupados = set(self.mapa.values())
         self.livres = defaultdict(list)
         self.nomes_livres = set()
@@ -611,12 +634,20 @@ class Plano:
         for ids in grupos.values():
             desejada = [mapa[k] for k in ordenados(self.origem, ids)]
             existente = ordenados(self.destino, desejada)
+            if tipo == "cargo" and self.cargos_exclusivos:
+                # Mesmo um único par pode estar abaixo de um cargo local.
+                junta = self.cargos_exclusivos + desejada
+                if ordenados(self.destino, junta) != junta:
+                    mudou = True
             if desejada != existente:
                 mudou = True
                 if existente != ordenados(self.destino, desejada, self.outra_base):
                     aviso = "A ordem também mudou no destino."
         if tipo == "cargo":
             self.cargos_protegidos = acima
+            # O Discord insere o cargo recém-criado na base do destino.
+            if novos_grupos and self.cargos_exclusivos:
+                mudou = True
             if acima:
                 # Os pares protegidos devem ficar no topo, na mesma ordem relativa.
                 # A parte editável continua disponível mesmo quando isso é impossível.

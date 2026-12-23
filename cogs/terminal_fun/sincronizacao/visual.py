@@ -291,6 +291,15 @@ def previa_emojis(plano, selecao=None):
     return ui.TextDisplay("\n".join(linhas))
 
 
+def resumo_exclusivos(plano):
+    if not plano.cargos_exclusivos:
+        return ""
+    linha = f"-# Só no destino · {len(plano.cargos_exclusivos)} abaixo dos vinculados"
+    if any(plano.destino.itens[k].bot_id for k in plano.cargos_exclusivos):
+        linha += "\n-# Bots que descerem podem perder alcance de moderação."
+    return linha
+
+
 def previa_estrutura(plano, selecao):
     linhas = []
     if plano.estrutura and selecao is not None:
@@ -322,16 +331,20 @@ def previa_estrutura(plano, selecao):
             elif len(sons) > n:
                 linha += f"  ·  **{len(sons) - n}** sem vaga"
         linhas.append(linha)
-    if plano.cargos_protegidos:
-        linhas.append(f"-# Cargos no nível do bot ou acima · {len(plano.cargos_protegidos)} fora do alcance")
+    if fixos := len(plano.cargos_protegidos) + len(plano.exclusivos_protegidos):
+        linhas.append(f"-# Fora do alcance da Osaka · {fixos}")
     if selecao is None:
         return ui.TextDisplay("\n".join(linhas)) if linhas else None
     ordem = plano.ordem_cargos
     if ordem is not None and plano.mudancas[ordem].aplicavel:
         estado = "incluída" if ordem in selecao else "fora da seleção"
         linhas.append(f"**Ordem dos cargos**  ·  {estado}")
-        if bots := len(plano.bots.keys() - set(plano.cargos_protegidos)):
+        bots = len(plano.bots.keys() - set(plano.cargos_protegidos))
+        bots += sum(bool(plano.destino.itens[k].bot_id) for k in plano.cargos_exclusivos)
+        if bots:
             linhas.append(f"-# Cargos de bots · {bots} na ordenação")
+        if ordem in selecao and (resumo := resumo_exclusivos(plano)):
+            linhas.append(resumo)
     adaptacoes = [plano.adaptacoes(plano.mudancas[i]) for i in selecao]
     adaptados = sum(bool(a & {"colors", "icon", "unicode_emoji"}) for a in adaptacoes)
     if adaptados:
@@ -434,7 +447,7 @@ def mudancas_de_ordem(plano):
     if plano.ordem_cargos is None or not plano.mudancas[plano.ordem_cargos].aplicavel:
         return []
     servidor = plano.destino
-    desejada = pares_ordenaveis(plano, servidor)
+    desejada = plano.cargos_exclusivos + pares_ordenaveis(plano, servidor)
     atual = ordenados(servidor, desejada)
     return [
         f"{codigo(nome(servidor.itens[a]), 31)} → {codigo(nome(servidor.itens[b]), 31)}"
@@ -464,11 +477,7 @@ def _ordem(plano, tipo):
         if chave in plano.bots:
             rotulo_cargo = codigo(nome(plano.destino.itens[plano.bots[chave]]), 32) + " (bot)"
         grupos.setdefault(grupo_ordem(item), []).append(rotulo_cargo)
-    linhas = (
-        ["-# Do topo para a base. Só os cargos vinculados ao alcance do bot mudam de posição."]
-        if tipo == "cargo"
-        else []
-    )
+    linhas = ["-# Do topo para a base, abaixo do cargo mais alto da Osaka."] if tipo == "cargo" else []
     for (categoria, pai, voz), nomes in grupos.items():
         titulo = "Cargos" if categoria == "cargo" else "Categorias" if categoria == "categoria" else "Canais"
         if pai in lado.itens:
@@ -477,6 +486,10 @@ def _ordem(plano, tipo):
             titulo += " · voz"
         for i in range(0, len(nomes), 6):
             linhas.append(f"**{titulo}**\n" + " → ".join(nomes[i : i + 6]))
+    if tipo == "cargo" and plano.cargos_exclusivos:
+        nomes = [codigo(nome(plano.destino.itens[k]), 32) for k in reversed(plano.cargos_exclusivos)]
+        for i in range(0, len(nomes), 6):
+            linhas.append("**Só no destino**\n" + " → ".join(nomes[i : i + 6]))
     return linhas
 
 
@@ -608,7 +621,7 @@ def progresso(app, privado=False):
         status = f"**{nome_fila}**  ·  {feitos}/{total}"
         if grupo == "cargo" and lote.ordem_cargos and feitos < total:
             ordem = lote.ordem_cargos
-            status += f"\n-# Na posição certa · {ordem.certos}/{len(ordem.pares)}"
+            status += f"\n-# Na posição certa · {ordem.certos}/{len(ordem.moveis)}"
         if falhas:
             status += f"  ·  {falhas} com falha"
         if grupo in lote.esperas and not lote.cancelado:
@@ -683,13 +696,15 @@ def resultado(lote, destino=None):
     if "perguntas" in ordens:
         linhas.append("✓ Ordem das perguntas conferida")
     ordem = lote.ordem_cargos
-    if "cargo" in ordens and ordem and len(ordem.pares) < 2:
-        linhas.append("Menos de dois cargos vinculados ao alcance do bot. Nenhuma posição alterada.")
+    if "cargo" in ordens and ordem and len(ordem.moveis) < 2:
+        linhas.append("Sem posições para alterar abaixo da Osaka.")
     elif "cargo" in ordens:
-        total = f"  ·  {ordem.certos}/{len(ordem.pares)}" if ordem else ""
+        total = f"  ·  {ordem.certos}/{len(ordem.moveis)}" if ordem else ""
         linhas.append("✓ Ordem dos cargos conferida" + total)
     elif ordem:
-        linhas.append(f"**Ordem dos cargos pendente**  ·  {ordem.certos}/{len(ordem.pares)} na posição certa")
+        linhas.append(
+            f"**Ordem dos cargos pendente**  ·  {ordem.certos}/{len(ordem.moveis)} na posição certa"
+        )
         if privado and ordem.isolados:
             nomes = [
                 codigo(nome(destino.itens[k]), 32) if k in destino.itens else codigo(k)
