@@ -137,7 +137,7 @@ class _Probe(ChatbotVoiceActionsMixin, TTSAudioMixin):
     def _music_player_is_active(self, guild_id):
         return self.music
 
-    def _music_should_own_voice(self, guild):
+    def _music_should_own_voice(self, guild, *, confirmed_agent_offline: bool = False):
         return self.music
 
     def _is_music_active_for_guild(self, guild_id):
