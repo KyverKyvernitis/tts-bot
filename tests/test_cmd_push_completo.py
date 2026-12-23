@@ -115,7 +115,8 @@ class PushCompletoTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("@everyone", texto)
         self.assertIn("Original", texto)
         self.assertIn("6/6", texto)
-        self.assertIn("mantidas", texto)
+        self.assertIn("Exceções individuais a remover · 1", texto)
+        self.assertIn("cargos de integração", texto)
         await painel.clicar(i, "aplicar")
         self.http.request = verificar
         self.assertIn(
@@ -129,7 +130,6 @@ class PushCompletoTests(unittest.IsolatedAsyncioTestCase):
             [
                 regra(A, negar=1024),
                 regra(31, permitir=1024),
-                regra(992, usuario=True, negar=2048),
                 regra(32, permitir=2048),
             ],
         )
@@ -214,7 +214,12 @@ class PushCompletoTests(unittest.IsolatedAsyncioTestCase):
         self.b["channels"][1]["permission_overwrites"] = [regra(44, usuario=True, negar=1024)]
         p = await self.push()
         self.assertTrue(p.acessos)
-        self.assertFalse(p.acessos & p.selecionadas())
+        # Uma negação pessoal não bloqueia o canal. O conflito no cargo e
+        # a mudança de administrador continuam fora da seleção.
+        self.assertEqual(
+            [(p.mudancas[i].alvo, p.mudancas[i].campos) for i in p.acessos & p.selecionadas()],
+            [("11", ("permission_overwrites",))],
+        )
         self.assertFalse([i for i in p.selecionadas() if p.mudancas[i].acao == "excluir"])
         await self.aplicar(p)
         self.assertEqual(self.a["roles"][2]["name"], "Visitante")
@@ -222,7 +227,199 @@ class PushCompletoTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.a["roles"][4]["permissions"], "2048")
         self.assertEqual(len(self.a["channels"]), 3)
         self.assertEqual(self.a["channels"][1]["name"], "recepcao")
+        self.assertEqual(self.a["channels"][1]["permission_overwrites"], [regra(32, permitir=2048)])
+        self.assertEqual(self.db.backups(self.v.codigo, A)[0][2], "push")
+
+    async def test_so_excecoes_no_destino_aparecem_no_link_e_push(self):
+        self.a["channels"][1]["permission_overwrites"].extend(
+            [regra(993, usuario=True, permitir=1024), dict(regra(994, usuario=True, negar=1024), type="1")]
+        )
+        origem = copy.deepcopy(self.b)
+        link = await self.c.plano(B)
+        self.assertEqual({link.mudancas[i].alvo for i in link.acessos}, {"11"})
+        self.assertFalse(self.http.escritas)
+        p = await self.push()
+        self.assertEqual({p.mudancas[i].alvo for i in p.selecionadas()}, {"11"})
+        painel = self.painel(p)
+        self.assertIn("Exceções individuais a remover · 3", str(painel.to_components()))
+        await self.escolher(painel, "item", str(next(iter(p.acessos))))
+        detalhes = str(painel.to_components())
+        self.assertIn("3 → 0", detalhes)
+        self.assertIn("já coincidem", detalhes)
+        self.assertNotIn("992", detalhes)
+        lote = await self.aplicar(p)
+        self.assertEqual(len(self.http.escritas), 1)
+        self.assertEqual(self.http.escritas[0][:2], ("PATCH", ["channels", "11"]))
+        self.assertCountEqual(
+            self.a["channels"][1]["permission_overwrites"],
+            [regra(A, negar=2048), regra(31, permitir=2048), regra(32, permitir=2048)],
+        )
+        self.assertEqual(self.b, origem)
+        self.assertEqual(p.destino.itens["11"].individuais, 0)
+        self.assertEqual(len(self.db.backup(self.v.codigo, A, lote.lote)["11"]["valor"]), 6)
+        self.assertFalse((await self.push()).acessos)
+        self.assertFalse((await self.c.plano(B)).acessos)
+
+    async def test_origem_com_negacoes_de_membros_cria_categoria_canal_e_cargo(self):
+        self.c._cargo(self.a, 110, "STAFF", 4)
+        regras = [regra(A, negar=1024), regra(110, permitir=1024), regra(556, usuario=True, negar=1024)]
+        self.a["channels"].extend(
+            [canal(111, "Equipe privada", 4, regras=regras), canal(112, "chat-staff", 0, 111, regras)]
+        )
+        p = await self.push(A)
+        self.assertTrue({p.criacoes[k] for k in ("110", "111", "112")} <= p.selecionadas())
+        await self.aplicar(p)
+        mapa = self.db.carregar(A).mapa(A)
+        for k in ("111", "112"):
+            item = next(ch for ch in self.b["channels"] if ch["id"] == mapa[k])
+            self.assertCountEqual(
+                item["permission_overwrites"], [regra(B, negar=1024), regra(mapa["110"], permitir=1024)]
+            )
+        self.assertEqual(item["parent_id"], mapa["111"])
+        self.assertFalse((await self.push(A)).acessos)
+
+    async def test_limpa_pai_e_filho_sem_replicar_negacoes_individuais(self):
+        for ch in self.a["channels"][:2]:
+            ch["permission_overwrites"] = [
+                regra(A, negar=2048),
+                regra(31, permitir=2048),
+                regra(77, usuario=True, permitir=1024),
+            ]
+        for ch in self.b["channels"][:2]:
+            ch["permission_overwrites"] = [
+                regra(B, negar=1024),
+                regra(43, permitir=1024),
+                regra(88, usuario=True, negar=1024),
+            ]
+        p = await self.push()
+        self.assertEqual(p.selecionadas(), p.acessos)
+        self.assertEqual(len(p.acessos), 2)
+        await self.aplicar(p)
+        self.assertEqual([r[-1] for _, r, _ in self.http.escritas], ["11", "12"])
+        for ch in self.a["channels"][:2]:
+            self.assertCountEqual(
+                ch["permission_overwrites"], [regra(A, negar=1024), regra(33, permitir=1024)]
+            )
+        self.assertFalse((await self.push()).acessos)
+
+    async def test_conflito_de_cargos_ainda_exige_revisao(self):
+        self.a["channels"][1]["permission_overwrites"].append(regra(33, negar=1024))
+        self.b["channels"][1]["permission_overwrites"] = [regra(41, permitir=1024)]
+        p = await self.push()
+        self.assertFalse(p.selecionadas() & p.acessos)
+        self.assertIn("dois servidores", p.mudancas[next(iter(p.acessos))].aviso)
+        self.assertFalse(self.http.escritas)
+
+    async def test_limpar_apenas_excecoes_com_cargos_iguais_nos_dois_sentidos(self):
+        for g, gid, cargo, membro in ((self.a, A, 33, 991), (self.b, B, 43, 881)):
+            for ch in g["channels"][:2]:
+                ch["permission_overwrites"] = [
+                    regra(gid, negar=1024),
+                    regra(cargo, permitir=1024),
+                    regra(membro, usuario=True, permitir=2048),
+                    regra(membro + 1, usuario=True, negar=1024),
+                ]
+        for origem, destino, lado, cargo in ((B, A, self.a, 33), (A, B, self.b, 43)):
+            p = await self.push(origem)
+            self.assertEqual(len(p.acessos & p.selecionadas()), 2)
+            await self.aplicar(p)
+            for ch in lado["channels"][:2]:
+                self.assertCountEqual(
+                    ch["permission_overwrites"], [regra(destino, negar=1024), regra(cargo, permitir=1024)]
+                )
+            self.assertFalse((await self.push(origem)).acessos)
+
+    async def test_so_nome_e_estrutura_preservam_membros(self):
+        self.b["channels"][1]["name"] = "novo"
+        p = await self.push()
+        estrutura = await self.s.alternar_estrutura(p, AUTOR)
+        self.assertFalse(estrutura.acessos)
+        i = next(i for i, m in enumerate(p.mudancas) if "name" in m.campos and m.alvo == "11")
+        await self.aplicar(p, {i})
+        self.assertEqual(self.http.escritas, [("PATCH", ["channels", "11"], {"name": "novo"})])
+        self.assertEqual(
+            self.a["channels"][1]["permission_overwrites"],
+            self.original["channels"][1]["permission_overwrites"],
+        )
         self.assertFalse(self.db.backups(self.v.codigo, A))
+
+    async def test_excecao_inserida_depois_do_backup_nao_e_removida(self):
+        p = await self.push()
+        anterior = self.http.request
+
+        async def inserir(route, **kwargs):
+            if route.method == "GET" and route.url.endswith("/channels/11"):
+                self.a["channels"][1]["permission_overwrites"].append(regra(998, usuario=True, negar=1024))
+            return await anterior(route, **kwargs)
+
+        with patch.object(self.http, "request", inserir):
+            lote = await self.c.aplicar(p)
+        self.assertEqual(len(lote.falhas), 1)
+        self.assertFalse(self.http.escritas)
+        self.assertIn(regra(998, usuario=True, negar=1024), self.a["channels"][1]["permission_overwrites"])
+
+    async def test_retorno_com_membro_nao_e_sucesso(self):
+        p = await self.push()
+        real = self.http.request
+
+        async def rejeitar(route, **kw):
+            if route.method == "PATCH" and route.url.endswith("/channels/11"):
+                return copy.deepcopy(self.a["channels"][1])
+            return await real(route, **kw)
+
+        with patch.object(self.http, "request", rejeitar):
+            lote = await self.c.aplicar(p)
+        self.assertEqual(len(lote.falhas), 1)
+        self.assertIn("não confirmou", lote.falhas[0][1])
+        self.assertFalse(lote.feitos)
+        self.assertTrue((await self.push()).acessos)
+
+    async def test_resposta_parcial_rele_sem_repetir_patch(self):
+        p = await self.push()
+        real = self.http.request
+
+        async def omitir(route, **kw):
+            canal_atual = await real(route, **kw)
+            if route.method == "PATCH" and route.url.endswith("/channels/11"):
+                canal_atual.pop("permission_overwrites")
+            return canal_atual
+
+        with patch.object(self.http, "request", omitir):
+            await self.aplicar(p)
+        self.assertEqual(len(self.http.escritas), 1)
+        self.assertFalse((await self.push()).acessos)
+
+    async def test_criacao_com_permissao_divergente_mantem_id_e_corrige_sem_duplicar(self):
+        self.a["channels"].append(canal(113, "privado", regras=[regra(A, negar=1024)]))
+        p = await self.push(A)
+        real = self.http.request
+
+        async def divergente(route, **kw):
+            resultado = await real(route, **kw)
+            if route.method == "POST" and route.url.endswith("/channels"):
+                self.b["channels"][-1]["permission_overwrites"] = [regra(654, usuario=True, permitir=1024)]
+                return copy.deepcopy(self.b["channels"][-1])
+            return resultado
+
+        with patch.object(self.http, "request", divergente):
+            lote = await self.c.aplicar(p, {p.criacoes["113"]})
+        self.assertEqual(len(lote.falhas), 1)
+        alvo = self.b["channels"][-1]["id"]
+        novo = await self.push(A)
+        self.assertEqual(novo.mapa["113"], alvo)
+        self.assertNotIn("113", novo.criacoes)
+        await self.aplicar(novo, novo.acessos)
+        self.assertEqual([m for m, _, _ in self.http.escritas], ["POST", "PATCH"])
+        self.assertEqual(self.b["channels"][-1]["permission_overwrites"], [regra(B, negar=1024)])
+
+    async def test_lote_antigo_que_prometeu_preservar_membros_pede_revisao(self):
+        self.configurar()
+        p = await self.push()
+        with patch.object(p, "individuais_a_remover", return_value=0):
+            antigo = Lote.criar(p, AUTOR, p.selecionadas())
+        with self.assertRaises(Aviso):
+            Lote.ler(antigo.serializar()).revalidar(await self.push())
+        self.assertFalse(self.http.escritas)
 
     async def test_backup_falha_nao_envia_e_libera_vinculo(self):
         self.configurar()

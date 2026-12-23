@@ -34,6 +34,7 @@ from .inventario import (
     ler_par,
     montar,
     regras_canal,
+    separar_regras,
     url_midia,
     validar_exclusao,
 )
@@ -148,7 +149,8 @@ async def _preparar(http, plano, m, mapa):
                     campos.pop(campo, None)
     foruns.preparar(plano, m, campos, mapa)
     if "permission_overwrites" in campos and m.acao == "editar":
-        campos["permission_overwrites"].extend(plano.destino.itens[m.alvo].locais)
+        alvo = plano.destino.itens[m.alvo]
+        campos["permission_overwrites"].extend(alvo.cargos_locais if plano.completo else alvo.locais)
     for campo in ("icon", "banner"):
         if campos.get(campo):
             url = url_midia(plano.origem.id, m.chave, m.item, campo)
@@ -217,6 +219,7 @@ def _confirmar_campos(plano, m, alvo, retorno):
     if item.canal == 15 and "available_tags" in m.campos:
         item.etiquetas = retorno.get("available_tags") or []
     adaptados = plano.adaptacoes(m)
+    acessos_confirmados = True
     for campo, valor in traduzir(m.dados, plano.mapa).items():
         parcial = "_parcial_" + campo
         plano.base[m.chave].pop(parcial, None)
@@ -225,6 +228,14 @@ def _confirmar_campos(plano, m, alvo, retorno):
             plano.outra_base[alvo][parcial] = True
         if campo == "available_tags":
             valor = foruns.definicoes(item.etiquetas)
+        if campo == "permission_overwrites" and plano.completo and not plano.so_estrutura:
+            # Um POST já confirmado mantém seu vínculo mesmo que a lista de
+            # acessos divirja. A próxima prévia oferece só a correção do canal.
+            regras, locais = separar_regras(retorno, destino.itens)
+            acessos_confirmados = (
+                "permission_overwrites" in retorno and regras == valor and locais == item.cargos_locais
+            )
+            valor, item.locais = regras, locais
         if campo in ("icon", "banner"):
             valor = retorno.get(campo)
             plano.base[m.chave]["_ok_" + campo] = campo not in adaptados
@@ -232,6 +243,7 @@ def _confirmar_campos(plano, m, alvo, retorno):
         item.dados[campo] = valor
         plano.base[m.chave][campo] = origem.itens[m.chave].dados[campo]
         plano.outra_base[alvo][campo] = valor
+    return acessos_confirmados
 
 
 def posicoes(plano: Plano, atual: Servidor, tipo: str):
@@ -275,6 +287,7 @@ class Pedido:
     cargos: OrdemCargos | None = None
     perguntas: tuple[int, ...] = ()
     pendencia_onboarding: str = ""
+    acessos_confirmados: bool = True
 
 
 def _prioridade(m):
@@ -642,17 +655,27 @@ class Aplicacao:
             self._propagar_falhas()
         await self._salvar(registro)
 
-    async def _conferir_categoria(self, m):
-        # Mesmo depois da prévia, um filho pode ter sido criado ou uma edição
-        # anterior pode ter falhado. Nunca propagar regras para esse canal.
-        canais = await self.bot.http.get_all_guild_channels(self.destino)
-        atual = next((c for c in canais if str(c["id"]) == m.alvo), None)
+    async def _conferir_acessos(self, m):
+        # Uma exceção incluída depois do backup não foi aprovada para remoção.
+        canais = ()
+        if m.item.tipo == "categoria":
+            canais = await self.http.get_all_guild_channels(self.destino)
+            atual = next((c for c in canais if str(c["id"]) == m.alvo), None)
+        else:
+            atual = await self.http.get_channel(int(m.alvo))
         destino = self.plano.destino.itens[m.alvo]
         esperado = regras_canal(
             {"permission_overwrites": destino.dados["permission_overwrites"] + destino.locais}
         )
-        if not atual or atual.get("type") != 4 or regras_canal(atual) != esperado:
+        if (
+            not atual
+            or str(atual.get("id")) != m.alvo
+            or str(atual.get("guild_id", self.destino)) != str(self.destino)
+            or atual.get("type") != destino.canal
+            or regras_canal(atual) != esperado
+        ):
             raise Aviso(DESATUALIZADO)
+        # Uma categoria pode propagar a mudança a um filho que ficou de fora.
         for canal in canais:
             if str(canal.get("parent_id")) == m.alvo and (
                 not canal.get("name") or regras_canal(canal) == esperado
@@ -676,8 +699,8 @@ class Aplicacao:
             return alvo
         # Fixar o mapa antes de baixar arquivos. Os pares de outras filas podem mudar.
         mapa = dict(p.mapa)
-        if p.completo and m.acao == "editar" and m.item.tipo == "categoria" and m.altera_acessos:
-            await self._conferir_categoria(m)
+        if p.completo and m.acao == "editar" and "permission_overwrites" in m.campos:
+            await self._conferir_acessos(m)
         dados = await _preparar(self.bot.http, p, m, mapa)
         if (
             p.so_estrutura
@@ -695,6 +718,20 @@ class Aplicacao:
             return None
         pedido.enviado = True
         retorno = await _enviar(self.http, self.destino, m, dados, self.razao)
+        if (
+            p.completo
+            and not p.so_estrutura
+            and "permission_overwrites" in dados
+            and "permission_overwrites" not in retorno
+        ):
+            # Se faltar a lista na resposta, conferir sem repetir o POST/PATCH.
+            try:
+                atual = await self.http.get_channel(int(retorno["id"]))
+            except FALHAS_REDE:
+                pass  # A ausência da confirmação vira pendência, mantendo o vínculo.
+            else:
+                if str(atual.get("id")) == str(retorno["id"]) and "permission_overwrites" in atual:
+                    retorno = dict(retorno, permission_overwrites=atual["permission_overwrites"])
         if m.item.tipo == "topico" and m.acao == "editar":
             meta = retorno.get("thread_metadata", {})
             if any(meta.get(k) != m.dados[k] for k in foruns.ESTADO if k in m.campos):
@@ -713,7 +750,7 @@ class Aplicacao:
         criar = m.acao == "criar"
         antes = None if criar else fotografia(p.destino.itens[m.alvo])
         alvo = str(resultado["sound_id" if m.item.tipo == "som" else "id"]) if criar else m.alvo
-        _confirmar_campos(p, m, alvo, resultado)
+        pedido.acessos_confirmados = _confirmar_campos(p, m, alvo, resultado)
         if criar and m.item.tipo == "topico":
             # O Discord só aceita arquivar/trancar após criar. Gravar o par e o
             # selo do PATCH na mesma transação, antes de iniciar outra requisição.
@@ -866,7 +903,10 @@ class Aplicacao:
                 chave, antes, depois = self._confirmar(pedido, retorno)
                 registro = (self.lote.lote, self.autor, self.destino, m.acao, chave, antes, depois)
                 etapa = self.lote.itens[i]
-                if pedido.estado:
+                if not pedido.acessos_confirmados:
+                    self._falhar(i, "O Discord não confirmou as permissões. Confira os cargos no destino.")
+                    esperar = True
+                elif pedido.estado:
                     esperar = True
                 elif pedido.adiar:
                     # Só aguardar referências que ainda podem chegar neste lote.

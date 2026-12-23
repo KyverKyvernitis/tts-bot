@@ -77,6 +77,9 @@ def _selo(p: Plano, m: Mudanca, anteriores):
             antes and antes.locais,
             m.aviso,
         )
+        # Não retomar com remoções uma edição aprovada antes desta política.
+        if p.completo and p.individuais_a_remover(m):
+            dados += ("somente_cargos",)
     bruto = json.dumps((m.acao, m.chave, fila(m), dados), sort_keys=True, separators=(",", ":"))
     return hashlib.sha256(bruto.encode()).hexdigest()
 

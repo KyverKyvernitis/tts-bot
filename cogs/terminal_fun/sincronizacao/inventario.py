@@ -127,24 +127,23 @@ def _cargo(bruto, servidor):
     )
 
 
+def separar_regras(bruto, itens):
+    locais, regras = [], []
+    for regra in regras_canal(bruto):
+        chave = regra["id"]
+        if regra["type"] == 1 or (chave in itens and itens[chave].gerido):
+            locais.append(regra)
+        else:
+            regras.append(regra)
+    return regras, sorted(locais, key=lambda r: r["id"])
+
+
 def _canal(bruto, itens):
     tipo = bruto["type"]
     if tipo not in CANAIS or "name" not in bruto or not bruto["name"]:
         return None
-    locais, regras = [], []
-    for entrada in bruto.get("permission_overwrites", []):
-        chave = str(entrada["id"])
-        regra = {
-            "id": chave,
-            "type": entrada["type"],
-            "allow": str(entrada["allow"]),
-            "deny": str(entrada["deny"]),
-        }
-        if entrada["type"] == 1 or (chave in itens and itens[chave].gerido):
-            locais.append(regra)
-        else:
-            regras.append(regra)
-    dados = {"name": bruto["name"], "permission_overwrites": sorted(regras, key=lambda r: r["id"])}
+    regras, locais = separar_regras(bruto, itens)
+    dados = {"name": bruto["name"], "permission_overwrites": regras}
     if tipo != 4:
         dados.update(
             parent_id=str(bruto["parent_id"]) if bruto.get("parent_id") else None,
@@ -177,7 +176,7 @@ def _canal(bruto, itens):
         dados,
         canal=tipo,
         posicao=bruto.get("position", 0),
-        locais=sorted(locais, key=lambda r: r["id"]),
+        locais=locais,
         etiquetas=etiquetas,
     )
 

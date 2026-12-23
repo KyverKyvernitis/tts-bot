@@ -26,7 +26,7 @@ class Item:
     posicao: int = 0
     gerido: str = ""
     animado: bool = False
-    # Exceções locais de membros e integrações ficam no próprio servidor.
+    # O inventário conserva todas as exceções para a prévia e o backup.
     locais: list = field(default_factory=list)
     de_assinante: bool = False
     # Os IDs das etiquetas são locais ao fórum. Não entram na comparação.
@@ -37,6 +37,15 @@ class Item:
     @property
     def nome(self) -> str:
         return self.dados["name"]
+
+    @property
+    def cargos_locais(self) -> list:
+        """Cargos gerenciados pelo Discord que não têm par no outro servidor."""
+        return [r for r in self.locais if r["type"] == 0]
+
+    @property
+    def individuais(self) -> int:
+        return sum(r["type"] == 1 for r in self.locais)
 
 
 @dataclass

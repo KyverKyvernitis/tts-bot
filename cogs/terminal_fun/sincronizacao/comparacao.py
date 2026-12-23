@@ -364,6 +364,10 @@ class Plano:
             if self.so_estrutura and item.tipo not in ("cargo", "canal", "categoria"):
                 continue
             item = _estilo_disponivel(item, self.destino)
+            if self.completo and item.individuais:
+                # A origem só fornece cargos. Uma negação de membro não pode
+                # vetar a criação nem retirar o acesso do canal da seleção.
+                item = replace(item, locais=item.cargos_locais)
             alvo = self.mapa.get(chave)
             outro = self.destino.itens.get(alvo)
             if outro is None:
@@ -478,7 +482,7 @@ class Plano:
             if (int(valor) ^ int(existente)) & ADMIN:
                 return "A permissão de administrador vai mudar."
         elif any(int(r["deny"]) for r in item.locais):
-            return "A origem tem restrições individuais ou de integração que ficam neste servidor."
+            return "A origem tem restrições de integração. Confira os cargos no destino."
         return ""
 
     def _edicoes(self, chave, item, alvo, outro):
@@ -493,7 +497,10 @@ class Plano:
             if self.so_estrutura and campo not in ("name", "parent_id"):
                 continue
             existente = outro.dados.get(campo)
-            if valor == existente:
+            # Mesmo quando os cargos coincidem, o push precisa limpar as
+            # exceções individuais. O link também mostra esta diferença.
+            limpar = campo == "permission_overwrites" and outro.individuais
+            if valor == existente and not limpar:
                 continue
             if campo == "applied_tags" and sorted(s.casefold() for s in valor) == sorted(
                 s.casefold() for s in existente
@@ -531,7 +538,7 @@ class Plano:
                     )
                     continue
             aviso = ""
-            if mudou_b:
+            if mudou_b and valor != existente:
                 aviso = (
                     "Os dois servidores mudaram. Confira qual versão manter."
                     if mudou_a
@@ -633,6 +640,11 @@ class Plano:
         automaticas = {n for n, m in enumerate(self.mudancas) if m.automatica}
         selecao = self.ajustar_selecao(automaticas)
         return selecao - self.categorias_com_impacto(selecao).keys()
+
+    def individuais_a_remover(self, m):
+        if m.acao == "editar" and "permission_overwrites" in m.campos:
+            return self.destino.itens[m.alvo].individuais
+        return 0
 
     def categorias_com_impacto(self, selecao):
         """As alterações da categoria alcançam também os filhos sincronizados."""

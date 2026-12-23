@@ -10,7 +10,7 @@ from discord import ui
 
 from .. import _progress_bar
 from . import emojis, foruns, onboarding
-from .comparacao import grupo_ordem, ordenados
+from .comparacao import grupo_ordem, ordenados, traduzir
 from .hierarquia import EMPATE_MANTIDO, EMPATE_RECUSADO, faixa_cargos, pares_ordenaveis
 from .inventario import CANAIS, url_midia
 from .lote import FILAS, fila
@@ -203,10 +203,14 @@ def resumo(plano):
 def resumo_acessos(plano, selecao, *, final=False):
     incluidos = plano.acessos & selecao
     linhas = [f"**Permissões**  ·  {len(incluidos)}/{len(plano.acessos)}"]
+    itens = [plano.mudancas[i] for i in incluidos]
+    if plano.completo and (total := sum(plano.individuais_a_remover(m) for m in itens)):
+        linhas.append(f"**Exceções individuais a remover · {total}**")
+        if final:
+            linhas.append("-# Pessoas e bots passam a usar os cargos. O acesso pode aumentar ou diminuir.")
     if plano.acessos_vazios:
         linhas.append("-# A origem parece estar sem acessos configurados. Confira antes de enviar.")
     if final:
-        itens = [plano.mudancas[i] for i in incluidos]
         qtd = Counter(m.item.tipo for m in itens)
         if qtd:
             linhas.append(
@@ -214,8 +218,12 @@ def resumo_acessos(plano, selecao, *, final=False):
             )
         if any(m.chave == plano.origem.id for m in itens):
             linhas.append("**Inclui as permissões de @everyone.**")
-        if any(m.alvo in plano.destino.itens and plano.destino.itens[m.alvo].locais for m in itens):
-            linhas.append("-# Exceções de membros e integrações do destino serão mantidas.")
+        if any(m.alvo in plano.destino.itens and plano.destino.itens[m.alvo].cargos_locais for m in itens):
+            linhas.append("-# As regras dos cargos de integração do destino serão mantidas.")
+        if any(
+            "permission_overwrites" in m.campos and plano.origem.itens[m.chave].individuais for m in itens
+        ):
+            linhas.append("-# As permissões individuais da origem não serão copiadas.")
     if faltam := len(plano.acessos - incluidos):
         linhas.append(f"-# {faltam} fora da seleção · Veja o filtro Permissões.")
     return "\n".join(linhas)
@@ -515,9 +523,19 @@ def detalhes(plano, m, pagina):
         )
     if m.acao == "editar":
         antes = plano.destino.itens[m.alvo].dados
+        individuais = plano.individuais_a_remover(m)
+        if individuais:
+            linhas.append(f"**Exceções individuais no destino**  {individuais} → 0")
         for campo in m.campos:
             de = _valor(campo, antes.get(campo), plano.destino)
             para = _valor(campo, m.dados[campo], plano.origem)
+            if (
+                campo == "permission_overwrites"
+                and individuais
+                and antes[campo] == traduzir(m.dados, plano.mapa)[campo]
+            ):
+                linhas.append("Os acessos dos cargos já coincidem.")
+                continue
             if campo == "name" or (de == para == "Nenhum"):
                 continue
             if len(de) + len(para) > 80:
