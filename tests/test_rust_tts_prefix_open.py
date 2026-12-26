@@ -329,7 +329,8 @@ async def test_redelivery_while_first_announcement_is_pending(reclaimed, monkeyp
     assert response.await_args.kwargs["embed"][0] is False
 
 
-async def test_old_read_cannot_cancel_migration_in_a_new_modal():
+@pytest.mark.parametrize("reader", ["writer", "reload"])
+async def test_old_read_cannot_cancel_migration_in_a_new_modal(reader):
     db = await start(gtts_prefix=".")
     old = OpenModal(db, bot_prefix="?")
     read = db._guild_sources
@@ -345,8 +346,12 @@ async def test_old_read_cannot_cancel_migration_in_a_new_modal():
         return snapshot
 
     with patch.object(db, "_guild_sources", delayed):
-        await old.send(accepted=True)
-    assert db.coll.guild["bot_prefix"] == "?" and db.coll.guild["gtts_prefix"] == "#"
+        if reader == "writer":
+            await old.send(accepted=True)
+            assert db.coll.guild["bot_prefix"] == "?"
+        else:
+            assert await db.reload_guild_cache(GUILD) == db.coll.guild
+    assert db.guild_cache[GUILD]["gtts_prefix"] == "#"
     await check(db, new, changes=dict(bot_prefix="#", gtts_prefix=".", tts_prefix="."))
 
 
