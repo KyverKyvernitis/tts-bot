@@ -810,6 +810,7 @@ version = "0.1.0"
 name = "osaka-music"
 version = "0.1.0"
 dependencies = [
+ "osaka-store",
  "serde",
  "serde_json",
  "sha2",
