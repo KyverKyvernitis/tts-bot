@@ -22,6 +22,7 @@ function expected(value: unknown) {
 function merge(type: string, raw: Document, defaults: Document) {
   const merged = deepMerge(defaults, raw);
   if (type === "guild") {
+    merged.type = "guild";
     // db.py só herda o prefixo antigo quando a chave de gTTS está ausente.
     if (raw.gtts_prefix === undefined) merged.gtts_prefix = raw.tts_prefix || defaults.gtts_prefix;
     for (const key of DASHBOARD_PREFIX_KEYS) {
@@ -50,18 +51,23 @@ export function createDashboardConfigRepository(options: CreateDashboardConfigSe
     const guild_id = snowflakeToLong(guildId);
     if (guild_id.lessThanOrEqual(0) || guild_id.toString() !== guildId) throw new Error("invalid_guild_id");
     const types = guildOnly ? ["guild"] : ["guild", WELCOME_DOC_CONFIG, BIRTHDAY_DOC_CONFIG];
+    // Em db.py, o legado sem usuário admite type ausente, nulo ou vazio.
+    // O MongoDB inclui o campo ausente ao buscar null.
     const records = await collection().find({
-      guild_id, user_id: null, $or: [{ type: { $in: types } }, { type: { $exists: false } }],
+      guild_id, user_id: null, type: { $in: [...types, null, ""] },
     }, { session }).limit(types.length + 2).toArray();
     const byType = new Map<string | undefined, Stored>();
     for (const row of records) {
+      // Os três formatos representam uma única fonte. Duas fontes legadas
+      // tornariam a preferência efetiva dependente da ordem do cursor.
+      const kind = row.type == null || row.type === "" ? undefined : row.type;
       // Uma igualdade do MongoDB também pode casar com um elemento de array.
       if ((!Long.isLong(row.guild_id) && !Number.isSafeInteger(row.guild_id)) ||
-          String(row.guild_id) !== guildId || byType.has(row.type) || row.user_id != null ||
-          (row.type !== undefined && !types.includes(row.type))) {
+          String(row.guild_id) !== guildId || byType.has(kind) || row.user_id != null ||
+          (kind !== undefined && !types.includes(kind))) {
         throw new DashboardPublicationError("invalid_revision");
       }
-      byType.set(row.type, row);
+      byType.set(kind, row);
     }
     const typed = byType.get("guild");
     const raw = effectiveGuild(typed ?? {}, byType.get(undefined) ?? {});
