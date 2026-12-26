@@ -8,6 +8,7 @@ vem de mongoLab. O mesmo ensaio deve falhar em e361a687 e passar na correção.
 import argparse
 import asyncio
 from collections import Counter
+from functools import partial
 from itertools import permutations, product
 import json
 from pathlib import Path
@@ -20,8 +21,10 @@ from unittest.mock import AsyncMock, patch
 LABELS = {"bot": "bot", "atts": "Piper", "teto": "TTV", "edge": "Edge", "gtts": "gTTS"}
 
 
-async def apply_form(cog, interaction, *, prefix_kind, prefix, panel_message):
+def open_form(cog, interaction, *, prefix_kind, prefix, panel_message):
     """O formulário coletivo recebe os cinco campos, só um foi editado."""
+    from cogs.tts.interface.modais_servidor import ModalPrefixosServidor
+
     cog._resolve_public_panel_message = lambda i, m: (m, m.id)
     cog._resolve_panel_target_user = lambda i, **kw: (i.user.id, "user", False)
     modal = ModalPrefixosServidor(cog, panel_message)
@@ -29,11 +32,14 @@ async def apply_form(cog, interaction, *, prefix_kind, prefix, panel_message):
         item = getattr(modal, kind + "_prefix")
         value = prefix if kind == prefix_kind else item.default
         item._refresh_state(interaction, {"value": value})
-    await modal.on_submit(interaction)
+    return modal
 
 
-async def submit_modal(apply, db, gid, kind, prefix="?", *, kick=True):
-    """Discord simulado. Verificar o que o usuário e o canal receberam."""
+async def apply_form(cog, interaction, **kwargs):
+    await open_form(cog, interaction, **kwargs).on_submit(interaction)
+
+
+def modal_context(db, gid, *, kick=True):
     cog = SimpleNamespace(
         _get_db=lambda: db, _maybe_await=lambda result: result, _public_panel_states={},
         _make_embed=lambda title, description, *, ok: (ok, title, description),
@@ -48,10 +54,15 @@ async def submit_modal(apply, db, gid, kind, prefix="?", *, kick=True):
         followup=SimpleNamespace(send=followup),
     )
     panel = SimpleNamespace(id=42, guild=interaction.guild)
-    await apply(cog, interaction, prefix_kind=kind, prefix=prefix, panel_message=panel)
+    return cog, interaction, panel
+
+
+def check_modal(cog, interaction, panel, prefix, *, form):
+    """Discord simulado. Verificar o que o usuário e o canal receberam."""
+    response, followup = interaction.response.send_message, interaction.followup.send
     if cog._panel_update_after_change.await_count:
         # A confirmação do formulário é entregue por este auxiliar do cog.
-        assert apply is apply_form
+        assert form
         cog._panel_update_after_change.assert_awaited_once()
         response.assert_not_awaited()
         followup.assert_not_awaited()
@@ -76,6 +87,12 @@ async def submit_modal(apply, db, gid, kind, prefix="?", *, kick=True):
         cog._edit_panel_message_payload.assert_not_awaited()
         cog._announce_panel_change.assert_not_awaited()
     return ok, title, reason
+
+
+async def submit_modal(apply, db, gid, kind, prefix="?", *, kick=True):
+    cog, interaction, panel = modal_context(db, gid, kick=kick)
+    await apply(cog, interaction, prefix_kind=kind, prefix=prefix, panel_message=panel)
+    return check_modal(cog, interaction, panel, prefix, form=apply is apply_form)
 
 
 async def exchange(panel, action=None, **fields):
@@ -177,7 +194,10 @@ async def dispute(panel, db, gid, path, pair, bot_first, collision):
     return ok, raw, expected
 
 
-async def matrix(backend, mode, kinds, counts, failures):
+async def matrix(backend, mode, run_cases):
+    """Executar os casos e conferir as imagens nas duas leituras após reinício."""
+    from db import SettingsDB
+
     panel = await asyncio.create_subprocess_exec(
         "node", "--import", "tsx", str(Path(__file__).with_suffix(".mjs").resolve()), mode,
         cwd=backend, stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE,
@@ -191,24 +211,7 @@ async def matrix(backend, mode, kinds, counts, failures):
         indexes = await db.coll.index_information()
         for name in ("guild_id_1_type_1", "guild_id_1_user_id_1_type_1"):
             assert indexes[name]["unique"]
-        saved = {}
-        cases = product(counts, permutations(kinds, 2), [True, False], [True, False])
-        for gid, case in enumerate(cases, start=123456789012346601):
-            path, pair, bot_first, collision = case
-            ok, raw, expected = await dispute(panel, db, gid, *case)
-            saved[gid] = raw
-            should_accept = bot_first or not collision
-            counter = counts[path]
-            counter["disputas"] += int(collision)
-            counter["duplicatas"] += int(len(set(prefixes(raw))) != 5)
-            counter["falsos_sucessos"] += int(not should_accept and ok)
-            counter["compatíveis"] += int(not collision and ok and raw == expected)
-            other = pair[1] + "_prefix"
-            counter["perdas_indevidas_painel"] += int(not bot_first and raw[other] != expected[other])
-            if raw != expected or ok != should_accept:
-                order = "bot primeiro" if bot_first else "painel primeiro"
-                failures.append((mode, path, pair, order, collision, ok, raw["dashboard_revision"], prefixes(raw)))
-
+        saved = await run_cases(panel, db, mode)
         db.client.close()
         assert await exchange(panel, "restart") == uri
         db = SettingsDB(uri, "lab", "settings")
@@ -217,6 +220,7 @@ async def matrix(backend, mode, kinds, counts, failures):
         assert await db.coll.count_documents({}) == len(saved)
         for gid, raw in saved.items():
             assert await db.coll.find_one({"type": "guild", "guild_id": gid}, {"_id": 0}) == raw
+            assert prefixes(db.get_guild_tts_defaults(gid)) == prefixes(raw)
             assert await db.reload_guild_cache(gid) == raw
             assert prefixes(db.get_guild_tts_defaults(gid)) == prefixes(raw)
             assert await exchange(panel, "read", id=str(gid)) == prefixes(raw)
@@ -228,13 +232,35 @@ async def matrix(backend, mode, kinds, counts, failures):
         assert await asyncio.wait_for(panel.wait(), timeout=90) == 0
 
 
+async def verify_pairs(panel, db, mode, *, kinds, counts, failures):
+    saved = {}
+    cases = product(counts, permutations(kinds, 2), [True, False], [True, False])
+    for gid, case in enumerate(cases, start=123456789012346601):
+        path, pair, bot_first, collision = case
+        ok, raw, expected = await dispute(panel, db, gid, *case)
+        saved[gid] = raw
+        should_accept = bot_first or not collision
+        counter = counts[path]
+        counter["disputas"] += int(collision)
+        counter["duplicatas"] += int(len(set(prefixes(raw))) != 5)
+        counter["falsos_sucessos"] += int(not should_accept and ok)
+        counter["compatíveis"] += int(not collision and ok and raw == expected)
+        other = pair[1] + "_prefix"
+        counter["perdas_indevidas_painel"] += int(not bot_first and raw[other] != expected[other])
+        if raw != expected or ok != should_accept:
+            order = "bot primeiro" if bot_first else "painel primeiro"
+            failures.append((mode, path, pair, order, collision, ok, raw["dashboard_revision"], prefixes(raw)))
+    return saved
+
+
 async def run(backend, all_prefixes):
     failures = []
     kinds = LABELS if all_prefixes else ("bot", "atts")
     total = 80 if all_prefixes else 8
     counts = {path: Counter() for path in ("modal", "direct", "form")}
+    run_cases = partial(verify_pairs, kinds=kinds, counts=counts, failures=failures)
     for mode in ("standalone", "replica"):
-        await matrix(backend, mode, kinds, counts, failures)
+        await matrix(backend, mode, run_cases)
     for path, result in counts.items():
         print(path, dict(result))
     assert not failures, failures
@@ -255,8 +281,6 @@ if __name__ == "__main__":
     sys.path.insert(0, str(Path.cwd()))
     with TemporaryDirectory() as tmp:
         sys.modules["config"] = SimpleNamespace(TTS_TEMP_DIR=tmp, TTS_PIPER_MODEL_NAME="fake")
-        from db import SettingsDB
-        from cogs.tts.interface.modais_servidor import ModalPrefixosServidor
         from cogs.tts.utils.panel_apply import _apply_server_prefix_from_modal as apply
 
         asyncio.run(run(args.backend, args.all_prefixes))
