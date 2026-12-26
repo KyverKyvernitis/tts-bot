@@ -339,3 +339,35 @@ async def test_unregistered_gateway_arrival_during_103_cannot_replace_a_remote_s
     assert (await open_bot(coll, restart=True)).get_tts_voice_session(GUILD) == expected
     (query, _, upsert), = coll.writes[start:]
     assert query[TOKEN] == original[1] and not upsert
+
+
+@pytest.mark.parametrize("mode", ["boot", "runtime"])
+@pytest.mark.parametrize("sid", ["fresh", None], ids=["current", "late"])
+async def test_gateway_during_confirmation_cannot_overwrite_the_remote_winner(mode, sid):
+    events, channel = await expire(mode)
+    client = install_client(events, channel, sid, notify=False)
+    coll = events.db.coll
+    other = Events(await open_bot(coll, restart=True))
+    await other.enter(Y, "other")
+    expected = other.db.get_tts_voice_session(GUILD)
+    start = len(coll.writes)
+    delivered = False
+
+    async def deliver_during_check(*args, **kwargs):
+        nonlocal delivered
+        if not delivered and events.guild.voice_client is client:
+            delivered = True
+            arrival = sid or "expired"
+            events.me.voice = state(channel, arrival)
+            await events.cog.on_voice_state_update(events.me, state(None, arrival), events.me.voice)
+        return True
+
+    with patch.object(events.cog, "_voice_should_self_deaf", deliver_during_check):
+        answer = await join(events, channel, 200)
+    assert delivered
+    assert (await open_bot(coll, restart=True)).get_tts_voice_session(GUILD) == expected
+    assert "Entrei na call" not in answer
+    assert await events.cog._ensure_connected(events.guild, channel) is None
+    assert all(not upsert for _, _, upsert in coll.writes[start:])
+    (await leave(events, 102)).channel.send.assert_not_awaited()
+    client.disconnect.assert_not_awaited()

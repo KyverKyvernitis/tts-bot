@@ -1959,6 +1959,19 @@ class TTSVoice(ChatbotVoiceActionsMixin, TTSAudioMixin, commands.GroupCog, group
         if not uncertain and self._voice_restore_origins.get(guild_id) == expected_session:
             self._voice_restore_origins.pop(guild_id, None)
 
+    def _reserve_voice_binding(
+        self, guild_id, channel_id, client, gateway_id, *, original=None, only_if_absent=False,
+    ) -> _VoiceBinding:
+        """Reservar uma única identidade para connect() e o evento de voz."""
+        binding = _VoiceBinding(
+            (channel_id, uuid.uuid4().hex), client, gateway_id, retry=True,
+            original=original, only_if_absent=only_if_absent,
+        )
+        self._forget_voice_exit(guild_id)
+        self._voice_restore_origins.pop(guild_id, None)
+        self._voice_bindings[guild_id] = binding
+        return binding
+
     async def _set_remembered_voice_channel(
         self, guild_id: int, channel_id: int, vc=None, *, voice_state=None, expected_session=None,
         only_if_absent: bool = False,
@@ -2003,10 +2016,9 @@ class TTSVoice(ChatbotVoiceActionsMixin, TTSAudioMixin, commands.GroupCog, group
             binding.gateway_id = gateway_id or binding.gateway_id
             if not binding.retry:
                 return
-            # Depois de uma resposta perdida só a condição original autoriza
-            # repetir. Uma escrita já aplicada ou concorrente apenas recarrega.
+            # Primeira publicação reservada ou repetição após resposta perdida.
+            # Uma escrita já aplicada ou concorrente apenas recarrega.
             kwargs = {"expected_session": binding.original}
-            binding.retry = False
         else:
             restoring = self._voice_restore_targets.get(guild_id)
             if self._owns_voice_restore(guild_id, restoring) and restoring[0] == channel_id:
@@ -2017,12 +2029,10 @@ class TTSVoice(ChatbotVoiceActionsMixin, TTSAudioMixin, commands.GroupCog, group
                 # Uma confirmação adiada não pode substituir a sessão de outra instância.
                 kwargs = {"expected_session": None}
                 original = None
-            binding = _VoiceBinding(
-                (channel_id, uuid.uuid4().hex), vc, gateway_id, original=original, only_if_absent=only_if_absent,
+            binding = self._reserve_voice_binding(
+                guild_id, channel_id, vc, gateway_id, original=original, only_if_absent=only_if_absent,
             )
-            self._forget_voice_exit(guild_id)
-            self._voice_restore_origins.pop(guild_id, None)
-            self._voice_bindings[guild_id] = binding
+        binding.retry = False
         try:
             await db.set_tts_voice_channel_id(guild_id, channel_id, session_id=binding.session[1], **kwargs)
             binding.original = None
@@ -4096,6 +4106,11 @@ class TTSVoice(ChatbotVoiceActionsMixin, TTSAudioMixin, commands.GroupCog, group
                             or ((rejoin.client or rejoin.gateway_id)
                                 and rejoin.matches(voice_channel.id, new_vc, sid))):
                         return None
+                    # O listener pode chegar durante a consulta de self_deaf.
+                    # Ambos os caminhos precisam exigir que o registro esteja livre.
+                    self._reserve_voice_binding(
+                        guild.id, voice_channel.id, new_vc, sid, only_if_absent=True,
+                    )
                     self._revoked_voice_restores.pop(guild.id)
                 self._remember_expected_voice_channel(guild.id, getattr(voice_channel, "id", None))
                 self._runtime_voice_restore_failures[guild.id] = 0
