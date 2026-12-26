@@ -216,6 +216,7 @@ class _VoiceBinding:
     gateway_id: str | None
     retry: bool = False
     original: tuple[int, str | None] | None = None
+    only_if_absent: bool = False
 
 
 @dataclass
@@ -227,6 +228,7 @@ class _RevokedVoiceRestore:
     client: Callable[[], object | None] | None = None
     disconnect_started: bool = False
     disconnecting: bool = False
+    joining: bool = False
 
     def observe(self, client, gateway_id=None) -> None:
         if client is not None and self.client is None:
@@ -247,6 +249,15 @@ class _RevokedVoiceRestore:
         if self.gateway_id and gateway_id:
             return self.gateway_id == gateway_id
         return client is None or self.client is None or self.client() is client
+
+
+def _voice_identity_matches(client, channel_id, gateway_id) -> bool:
+    """Um evento atrasado pode ter substituído me.voice antes do listener."""
+    if client is None:
+        return True
+    client_id = getattr(client, "session_id", None)
+    return (getattr(getattr(client, "channel", None), "id", None) == channel_id
+            and (not client_id or client_id == gateway_id))
 
 
 class TTSVoice(ChatbotVoiceActionsMixin, TTSAudioMixin, commands.GroupCog, group_name="tts", group_description="Comandos de texto para fala"):
@@ -1963,7 +1974,27 @@ class TTSVoice(ChatbotVoiceActionsMixin, TTSAudioMixin, commands.GroupCog, group
         # O gateway e connect() confirmam a mesma conexão, em qualquer ordem.
         # A identidade do Discord serve apenas para comparar eventos locais.
         gateway_id = getattr(voice_state, "session_id", None) or getattr(vc, "session_id", None)
+        guild = getattr(vc, "guild", None)
+        if guild is not None and self._get_voice_client_for_guild(guild) is not vc:
+            return
+        if not _voice_identity_matches(vc, channel_id, gateway_id):
+            return
+        revoked = self._revoked_voice_restores.get(guild_id)
+        if revoked and revoked.matches(channel_id, vc, gateway_id):
+            return
         binding = self._voice_bindings.get(guild_id)
+        # Uma presença atrasada pode chegar antes do ID do cliente novo.
+        # Esperar o próprio cliente confirmar o ID evita trocar seu UUID
+        # quando o gateway entregar a presença correta.
+        if (binding and binding.session[0] == channel_id and vc is not None
+                and binding.client is vc and gateway_id and gateway_id != binding.gateway_id
+                and not getattr(vc, "session_id", None)):
+            return
+        # Entre a remoção local e o fim da saída, uma presença em X sem
+        # cliente não autoriza substituir a gravação de outra instância.
+        if (binding and binding.only_if_absent and binding.session[0] == channel_id
+                and vc is None and gateway_id != binding.gateway_id):
+            return
         if (binding and binding.session[0] == channel_id
                 and (vc is None or binding.client is None or binding.client is vc
                      or (voice_state and gateway_id and gateway_id == binding.gateway_id))
@@ -1986,7 +2017,9 @@ class TTSVoice(ChatbotVoiceActionsMixin, TTSAudioMixin, commands.GroupCog, group
                 # Uma confirmação adiada não pode substituir a sessão de outra instância.
                 kwargs = {"expected_session": None}
                 original = None
-            binding = _VoiceBinding((channel_id, uuid.uuid4().hex), vc, gateway_id, original=original)
+            binding = _VoiceBinding(
+                (channel_id, uuid.uuid4().hex), vc, gateway_id, original=original, only_if_absent=only_if_absent,
+            )
             self._forget_voice_exit(guild_id)
             self._voice_restore_origins.pop(guild_id, None)
             self._voice_bindings[guild_id] = binding
@@ -3766,6 +3799,7 @@ class TTSVoice(ChatbotVoiceActionsMixin, TTSAudioMixin, commands.GroupCog, group
         chatbot_before_effect: Callable[[], Awaitable[None]] | None = None,
         only_if_disconnected: bool = False,
         restore_session: tuple[int, str | None] | None = None,
+        explicit_join: bool = False,
     ) -> Optional[discord.VoiceClient]:
         # Compatibilidade com callers anteriores ao sistema de incidentes.
         # O worker de áudio vive em outro módulo e uma troca unilateral do nome
@@ -3855,18 +3889,31 @@ class TTSVoice(ChatbotVoiceActionsMixin, TTSAudioMixin, commands.GroupCog, group
                 return False
             channel_id = getattr(self._voice_client_channel(client), "id", None)
             gateway_id = getattr(client, "session_id", None)
+            if gateway_id and revoked.matches(channel_id, client, gateway_id):
+                return True
             state = getattr(guild.me, "voice", None)
             if getattr(getattr(state, "channel", None), "id", None) == channel_id:
                 gateway_id = getattr(state, "session_id", None) or gateway_id
             return revoked.matches(channel_id, client, gateway_id)
 
-        async def _confirm_connection(client, *, pending=None) -> bool:
+        def _gateway_agrees(client) -> bool:
+            # O cache pode chegar depois do cliente. Uma divergência visível,
+            # porém, impede confirmar ou desconectar a sessão em uso.
+            state = getattr(getattr(guild, "me", None), "voice", None)
+            channel_id = getattr(getattr(state, "channel", None), "id", None)
+            state_id = getattr(state, "session_id", None)
+            client_id = getattr(client, "session_id", None)
+            return ((channel_id is None or channel_id == voice_channel.id)
+                    and (not state_id or not client_id or state_id == client_id))
+
+        async def _confirm_connection(client, *, pending=None, rejoining=False) -> bool:
             gateway_id = getattr(client, "session_id", None)
 
             def still_current():
                 return ((restore_session is None or self._owns_voice_restore(guild.id, restore_session))
                         and self._get_voice_client_for_guild(guild) is client
                         and not _revoked_client(client)
+                        and _gateway_agrees(client)
                         and self._voice_client_is_connected(client)
                         and getattr(getattr(client, "channel", None), "id", None) == voice_channel.id
                         and (not gateway_id or getattr(client, "session_id", None) == gateway_id)
@@ -3878,7 +3925,16 @@ class TTSVoice(ChatbotVoiceActionsMixin, TTSAudioMixin, commands.GroupCog, group
             if not still_current():
                 return False
             kwargs = {"expected_session": restore_session} if restore_session is not None else {}
+            if rejoining:
+                kwargs["only_if_absent"] = True
             await self._set_remembered_voice_channel(guild.id, voice_channel.id, client, **kwargs)
+            # A confirmação pode ocorrer em outro comando se o banco perdeu
+            # a resposta. O cliente sozinho não comprova a publicação do par.
+            binding = getattr(self, "_voice_bindings", {}).get(guild.id)
+            if rejoining or (binding and binding.only_if_absent and binding.client is client):
+                if (not binding or binding.client is not client or binding.retry
+                        or self._get_db().get_tts_voice_session(guild.id) != binding.session):
+                    return False
             return still_current()
 
         def _voice_slot_taken() -> bool:
@@ -3927,6 +3983,10 @@ class TTSVoice(ChatbotVoiceActionsMixin, TTSAudioMixin, commands.GroupCog, group
             _check_chatbot_destination()
             vc = self._get_voice_client_for_guild(guild)
             if _revoked_client(vc):
+                return None
+            if (self._voice_client_is_connected(vc)
+                    and getattr(getattr(vc, "channel", None), "id", None) == voice_channel.id
+                    and not _gateway_agrees(vc)):
                 return None
             temporary = getattr(self, "_chatbot_temporary_voice_channels", None)
             if temporary is None:
@@ -4000,6 +4060,14 @@ class TTSVoice(ChatbotVoiceActionsMixin, TTSAudioMixin, commands.GroupCog, group
                             return None
                         self._voice_restore_targets[guild.id] = restore_session
                         self._voice_restore_finished[guild.id] = finished
+                # No timeout, a saída pode revogar uma restauração cujo
+                # cliente já foi removido do registro pelo Discord.
+                rejoin = None
+                if explicit_join and restore_session is None and not _voice_slot_taken():
+                    previous = self._revoked_voice_restores.get(guild.id)
+                    if previous and previous.target[0] == voice_channel.id:
+                        rejoin = previous
+                        rejoin.joining = True
                 try:
                     new_vc = await voice_channel.connect(**connect_kwargs)
                 except asyncio.CancelledError:
@@ -4010,11 +4078,25 @@ class TTSVoice(ChatbotVoiceActionsMixin, TTSAudioMixin, commands.GroupCog, group
                             with contextlib.suppress(Exception):
                                 await partial.disconnect(force=True)
                     raise
+                finally:
+                    if rejoin:
+                        rejoin.joining = False
                 if restore_session is not None and not self._owns_voice_restore(guild.id, restore_session):
                     await self._finish_revoked_restore(guild, restore_session, new_vc)
                     return None
                 if self._get_voice_client_for_guild(guild) is not new_vc:
                     return None
+                if rejoin:
+                    state = getattr(guild.me, "voice", None)
+                    sid = getattr(new_vc, "session_id", None)
+                    if (self._revoked_voice_restores.get(guild.id) is not rejoin
+                            or not self._voice_client_is_connected(new_vc)
+                            or not _voice_identity_matches(new_vc, voice_channel.id, sid)
+                            or not _voice_identity_matches(state, voice_channel.id, sid)
+                            or ((rejoin.client or rejoin.gateway_id)
+                                and rejoin.matches(voice_channel.id, new_vc, sid))):
+                        return None
+                    self._revoked_voice_restores.pop(guild.id)
                 self._remember_expected_voice_channel(guild.id, getattr(voice_channel, "id", None))
                 self._runtime_voice_restore_failures[guild.id] = 0
                 self._runtime_voice_restore_next_allowed_at[guild.id] = 0.0
@@ -4022,7 +4104,7 @@ class TTSVoice(ChatbotVoiceActionsMixin, TTSAudioMixin, commands.GroupCog, group
                 self._clear_manual_voice_disconnect(guild.id)
                 print(f"[tts_voice] Conectado no canal {voice_channel.id} na guild {guild.id}")
 
-                async def _complete_post_connect() -> None:
+                async def _complete_post_connect() -> bool:
                     pending = getattr(self, "_voice_post_connect_pending", None)
                     try:
                         settle_delay = (
@@ -4035,13 +4117,14 @@ class TTSVoice(ChatbotVoiceActionsMixin, TTSAudioMixin, commands.GroupCog, group
                         )
                         if settle_delay:
                             await asyncio.sleep(settle_delay)
-                        if not await _confirm_connection(new_vc, pending=pending):
-                            return
+                        if not await _confirm_connection(new_vc, pending=pending, rejoining=bool(rejoin)):
+                            return False
                         self._schedule_voice_incident_recovery(
                             guild,
                             voice_channel,
                             context="nova conexão de voz concluída",
                         )
+                        return True
                     finally:
                         if isinstance(pending, dict) and pending.get(guild.id) is new_vc:
                             pending.pop(guild.id, None)
@@ -4072,8 +4155,8 @@ class TTSVoice(ChatbotVoiceActionsMixin, TTSAudioMixin, commands.GroupCog, group
                     task = self._schedule_tts_background(_complete_safely())
                     if task is None:
                         await _complete_post_connect()
-                else:
-                    await _complete_post_connect()
+                elif not await _complete_post_connect():
+                    return None
                 return new_vc
 
             if restore_session is not None:
@@ -4422,7 +4505,8 @@ class TTSVoice(ChatbotVoiceActionsMixin, TTSAudioMixin, commands.GroupCog, group
 
                 def still_current():
                     # A conexão pode mudar enquanto o listener aguarda o banco.
-                    if self._get_voice_client_for_guild(guild) is not vc:
+                    if (self._get_voice_client_for_guild(guild) is not vc
+                            or not _voice_identity_matches(vc, channel.id, gateway_id)):
                         return False
                     state = getattr(me, "voice", None)
                     if state is None:
@@ -4437,6 +4521,9 @@ class TTSVoice(ChatbotVoiceActionsMixin, TTSAudioMixin, commands.GroupCog, group
                 restoring = self._voice_restore_targets.get(guild.id)
                 revoked = self._revoked_voice_restores.get(guild.id)
                 if revoked:
+                    if revoked.joining and channel.id == revoked.target[0]:
+                        # Só o retorno do novo connect() pode provar a identidade.
+                        return
                     if revoked.matches(channel.id, vc, gateway_id):
                         if revoked.client is None and restoring is revoked.target:
                             # connect() dirá se a chegada é do cliente original.
@@ -5497,6 +5584,7 @@ class TTSVoice(ChatbotVoiceActionsMixin, TTSAudioMixin, commands.GroupCog, group
         vc = await self._ensure_connected(
             interaction.guild,
             user_voice.channel,
+            explicit_join=True,
             report_failure=True,
             failure_context=f"entrada manual pelo painel de TTS por {interaction.user} ({interaction.user.id})",
         )
@@ -5634,6 +5722,7 @@ class TTSVoice(ChatbotVoiceActionsMixin, TTSAudioMixin, commands.GroupCog, group
         vc = await self._ensure_connected(
             message.guild,
             author_voice.channel,
+            explicit_join=True,
             report_failure=True,
             failure_context=f"entrada manual por comando de prefixo por {message.author} ({message.author.id})",
         )
