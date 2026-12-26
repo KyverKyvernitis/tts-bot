@@ -3,6 +3,10 @@ import discord
 from ..common import validate_mode
 
 
+_GTTS_MIGRATION_AT_OPEN = "tts.gtts_migration_at_open"
+_DIRECT_PREFIX_EDIT = object()
+
+
 async def _report_prefix_error(cog, interaction, db, exc):
     if isinstance(exc, getattr(type(db), "GuildPrefixError", ())):
         title, desc = "Prefixo inválido", str(exc)
@@ -23,6 +27,8 @@ async def _apply_server_prefix_from_modal(
     prefix: str,
     panel_message: discord.Message,
 ):
+    extras = getattr(interaction, "extras", None) or {}
+    migration = extras.pop(_GTTS_MIGRATION_AT_OPEN, _DIRECT_PREFIX_EDIT)
     if not interaction.user.guild_permissions.kick_members:
         await interaction.response.send_message(
             embed=cog._make_embed(
@@ -57,12 +63,15 @@ async def _apply_server_prefix_from_modal(
     if kind == "gtts":
         updates["tts_prefix"] = cleaned
 
-    # Só o campo escolhido será enviado para gravação. O gTTS observado
-    # delimita a migração permitida, sem impor o valor do cache ao banco.
+    # O escritor revalida a escolha da abertura sobre os prefixos atuais a
+    # cada tentativa. Recarregar o cache não amplia a permissão de migração.
     try:
         if kind != "gtts":
-            previous = db.get_guild_tts_defaults(interaction.guild.id) or {}
-            updates["migrate_gtts_from"] = previous.get("gtts_prefix", previous.get("tts_prefix")) or "."
+            if migration is _DIRECT_PREFIX_EDIT:
+                # Chamadas diretas, sem formulário aberto anteriormente.
+                previous = db.get_guild_tts_defaults(interaction.guild.id) or {}
+                migration = previous.get("gtts_prefix", previous.get("tts_prefix")) or "."
+            updates["migrate_gtts_from"] = migration
         await cog._maybe_await(db.set_guild_tts_defaults(interaction.guild.id, **updates))
     except Exception as exc:
         await _report_prefix_error(cog, interaction, db, exc)

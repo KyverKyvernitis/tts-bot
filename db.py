@@ -156,6 +156,24 @@ _VOICE_SESSION = "tts_voice_session_id"
 _UNSPECIFIED = object()
 
 
+def _gtts_key(guild):
+    return "gtts_prefix" if "gtts_prefix" in guild else "tts_prefix"
+
+
+class _GttsMigration:
+    """Identidade compartilhada pelos modais abertos sobre a mesma escolha."""
+
+    def __init__(self, guild, inherited):
+        # Tornar explícito o mesmo símbolo herdado ou nulo já é outra escolha.
+        self.key = _gtts_key(guild)
+        self.value = guild.get(self.key, _UNSPECIFIED)
+        self.inherited = inherited
+
+    def matches(self, guild, inherited):
+        return (self.key == _gtts_key(guild) and self.value == guild.get(self.key, _UNSPECIFIED)
+                and self.inherited == inherited)
+
+
 def _voice_session(doc):
     try:
         channel = int(doc.get(_VOICE_CHANNEL) or 0)
@@ -180,6 +198,8 @@ class SettingsDB:
         self._user_tts_locks: Dict[tuple[int, int], asyncio.Lock] = {}
         self._user_tts_lock_users: Dict[tuple[int, int], int] = {}
         self._guild_write_locks = WeakValueDictionary()
+        self._gtts_migrations = WeakValueDictionary()
+        self._inherited_gtts: set[int] = set()
         self._tts_access_lock = asyncio.Lock()
         self._truco_history_lock = asyncio.Lock()
         self._chip_change_listeners: list[Any] = []
@@ -327,6 +347,9 @@ class SettingsDB:
 
     async def load_cache(self):
         self.guild_cache.clear()
+        self._inherited_gtts = set()
+        if not hasattr(self, "_gtts_migrations"):
+            self._gtts_migrations = WeakValueDictionary()
         self.user_cache.clear()
         if not hasattr(self, "_resolved_tts_cache"):
             self._resolved_tts_cache = {}
@@ -354,10 +377,43 @@ class SettingsDB:
                     self.guild_cache[gid] = merged
                 else:
                     self.guild_cache[gid] = normalized
+                # Guardar a origem à parte, sem acrescentar campos ao cache.
+                # O tipado prevalece nas duas ordens de leitura.
+                key = _gtts_key(self.guild_cache[gid])
+                if key in doc:
+                    if doc_type == "guild":
+                        self._inherited_gtts.discard(gid)
+                    elif not existing or key not in existing:
+                        self._inherited_gtts.add(gid)
             elif (doc_type == "user" or (not doc_type and gid and has_user_id)) and gid and has_user_id:
                 uid = int(doc["user_id"])
                 doc.setdefault("type", "user")
                 self.user_cache[(gid, uid)] = doc
+        # Observar o resultado final, depois de combinar tipado e legado.
+        for gid in list(self._gtts_migrations):
+            self._current_gtts_migration(gid, self.guild_cache.get(gid, {}))
+
+    def _current_gtts_migration(self, gid, guild, *, typed=None):
+        current = self._gtts_migrations.get(gid)
+        if current is None:
+            return None
+        key = _gtts_key(guild)
+        inherited = gid in self._inherited_gtts if typed is None else key in guild and key not in typed
+        if not current.matches(guild, inherited):
+            # Mesmo se o símbolo voltar depois, os formulários anteriores
+            # já perderam a autorização. Edições em outros campos não afetam.
+            del self._gtts_migrations[gid]
+            return None
+        return current
+
+    def capture_gtts_migration(self, guild_id: int) -> _GttsMigration:
+        """Só os modais mantêm a referência viva, sem estado novo no Mongo."""
+        guild = self.guild_cache.get(guild_id, {})
+        current = self._current_gtts_migration(guild_id, guild)
+        if current is None:
+            current = _GttsMigration(guild, guild_id in self._inherited_gtts)
+            self._gtts_migrations[guild_id] = current
+        return current
 
     def _get_guild_doc(self, guild_id: int) -> Dict[str, Any]:
         return _GuildEdit(self.guild_cache.get(guild_id, {"type": "guild", "guild_id": guild_id}))
@@ -386,13 +442,26 @@ class SettingsDB:
         gid = int(guild_id or 0)
         if gid <= 0:
             return {}
-        typed, legacy = await self._guild_sources(gid)
+        while True:
+            before = self._gtts_migrations.get(gid)
+            typed, legacy = await self._guild_sources(gid)
+            active = self._gtts_migrations.get(gid)
+            if active is None or active is before:
+                break
+            # Outra recarga pode ter terminado e servido de base para um
+            # novo modal. Confirmar a leitura antes de substituir essa imagem.
         if typed is None and not legacy:
             self.guild_cache.pop(gid, None)
             merged = {}
         else:
             merged = {**legacy, **(typed or {}), "type": "guild"}
             self.guild_cache[gid] = merged
+        key = _gtts_key(merged)
+        if key in merged and key not in (typed or {}):
+            self._inherited_gtts.add(gid)
+        else:
+            self._inherited_gtts.discard(gid)
+        self._current_gtts_migration(gid, merged)
         self._invalidate_resolved_tts_cache(guild_id=gid)
         return merged
 
@@ -480,13 +549,24 @@ class SettingsDB:
                     proposed[key] = raw
         migrate = False
         explicit_gtts = any(k in values or k in unsets for k in ("tts_prefix", "gtts_prefix"))
-        if migrate_gtts_from is not None and not explicit_gtts:
+        if isinstance(migrate_gtts_from, _GttsMigration) and not explicit_gtts:
+            # Uma leitura iniciada pelo modal antigo não pode revogar a
+            # autorização de um formulário aberto enquanto ela aguardava.
+            gid = query["guild_id"]
+            if self._gtts_migrations.get(gid) is migrate_gtts_from:
+                migrate = self._current_gtts_migration(gid, proposed, typed=typed) is migrate_gtts_from
+        elif migrate_gtts_from is not None and not explicit_gtts:
             # O modal pode realocar o gTTS que mostrou ou reparar uma
             # colisão já existente, sem tomar uma escolha nova do painel.
             current = _guild_prefixes(proposed)
             gtts = current.pop("gtts_prefix")
             migrate = gtts == migrate_gtts_from or gtts in current.values()
-        values.update(self._validate_guild_prefixes({**proposed, **values}, migrate_gtts=migrate))
+        migration = self._validate_guild_prefixes({**proposed, **values}, migrate_gtts=migrate)
+        if migration and isinstance(migrate_gtts_from, _GttsMigration):
+            # Se o painel publicou entre o plano e o update, reavaliar até
+            # quando o símbolo já voltou. Uma revisão alheia apenas repete o plano.
+            query["dashboard_revision"] = typed.get("dashboard_revision", {"$exists": False})
+        values.update(migration)
         # Confirmar inclusive a migração e o valor herdado após um $unset.
         return {k: values.get(k, legacy.get(k, _UNSPECIFIED))
                 for k in _PREFIX_FIELDS if k in values or k in unsets}
@@ -1140,11 +1220,12 @@ class SettingsDB:
         auto_leave: Optional[bool] = None,
         ignored_tts_role_id: Optional[int] = None,
         ignored_tts_role_enabled: Optional[bool] = None,
-        migrate_gtts_from: Optional[str] = None,
+        migrate_gtts_from: str | _GttsMigration | None = None,
     ):
         """Aplicar só os ajustes informados.
 
-        migrate_gtts_from identifica o prefixo que o modal pode realocar.
+        migrate_gtts_from identifica a escolha da abertura do modal simples
+        ou o símbolo a migrar nas chamadas legadas.
         Ao pedir somente a migração, retorna se houve mudança confirmada.
         """
         doc = {}
