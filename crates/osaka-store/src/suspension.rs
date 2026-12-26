@@ -1,6 +1,6 @@
 //! Uma imagem parcial pode revelar mais de uma revisão de seção e um corte
 //! explícito. Guardamos limites de reconciliação, sem aplicar os seus efeitos.
-use crate::{GuildDocument, GuildId};
+use crate::{guild_source, GuildDocument, GuildId, GuildSource};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
@@ -226,46 +226,69 @@ impl Suspension {
     /// fonte dos carimbos quando traz o campo de revisão do painel.
     pub fn from_records(id: GuildId, previous: Option<&GuildDocument>, records: &[Value]) -> Self {
         let known = previous.map_or(0, |doc| doc.dashboard_revision);
-        let mut typed = None;
-        let mut legacy = None;
+        let mut typed: Option<Self> = None;
+        let mut legacy: Option<Self> = None;
+        let mut typed_revision_readable = false;
+        let mut legacy_voice_risk = false;
         for record in records {
-            if !record["user_id"].is_null()
-                || serde_json::from_value::<GuildId>(record["guild_id"].clone()).ok() != Some(id)
-            {
+            let Some(revision) = record.get("dashboard_revision") else {
+                continue;
+            };
+            if serde_json::from_value::<GuildId>(record["guild_id"].clone()).ok() != Some(id) {
                 continue;
             }
-            let source = match record.get("type") {
-                Some(kind) if kind == "guild" && record.get("dashboard_revision").is_some() => {
-                    &mut typed
-                }
-                None => &mut legacy,
-                _ => continue,
-            };
-            let floor = source.get_or_insert_with(Self::default);
-            let Some(global) = record["dashboard_revision"].as_u64() else {
-                floor.global = floor.global.max(known);
+            let Some(source) = guild_source(record.get("type"), record.get("user_id")) else {
                 continue;
             };
-            let announced = record["dashboard_changed_sections"]
-                .as_array()
-                .into_iter()
-                .flatten()
-                .filter_map(Value::as_str);
-            let stamps = record["dashboard_section_revisions"]
-                .as_object()
-                .into_iter()
-                .flatten()
-                .filter_map(|(name, rev)| Some((name.as_str(), rev.as_u64()?)));
-            floor.record(
-                previous,
-                global,
-                announced,
-                stamps,
-                record["tts_enabled"].as_bool(),
-                record["tts_last_disabled_revision"].as_u64(),
-            );
+            let global = revision.as_u64();
+            let enabled = record["tts_enabled"].as_bool();
+            let cut = record["tts_last_disabled_revision"].as_u64();
+            let mut hints = Self::default();
+            if let Some(global) = global {
+                let announced = record["dashboard_changed_sections"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(Value::as_str);
+                let stamps = record["dashboard_section_revisions"]
+                    .as_object()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|(name, rev)| Some((name.as_str(), rev.as_u64()?)));
+                hints.record(previous, global, announced, stamps, enabled, cut);
+            } else {
+                hints.global = known;
+            }
+            let slot = match source {
+                GuildSource::Typed => {
+                    typed_revision_readable |= global.is_some();
+                    &mut typed
+                }
+                GuildSource::Legacy => {
+                    // O indício de desligamento e o carimbo de TTS precisam
+                    // pertencer ao mesmo registro, mesmo em lotes ambíguos.
+                    legacy_voice_risk |= hints.needs_confirmation()
+                        || !hints.cuts.is_empty()
+                        || (hints.sections.contains_key("tts")
+                            && (enabled != Some(true) || cut.is_none()));
+                    &mut legacy
+                }
+            };
+            if let Some(floor) = slot {
+                floor.merge(hints);
+            } else {
+                *slot = Some(hints);
+            }
         }
-        typed.or(legacy).unwrap_or_else(|| Self {
+        if let Some(mut owner) = typed {
+            // Uma revisão tipada ilegível não autoriza importar os carimbos
+            // do legado. Só uma consulta à fonte resolve o possível corte.
+            if !typed_revision_readable && legacy_voice_risk {
+                owner.require_confirmation();
+            }
+            return owner;
+        }
+        legacy.unwrap_or_else(|| Self {
             global: known,
             ..Self::default()
         })

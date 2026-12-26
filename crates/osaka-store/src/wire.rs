@@ -1,6 +1,6 @@
 //! A ausência da marca é informação. Mantê-la até na restauração evita
 //! transformar uma leitura incompleta em um corte zero aparentemente válido.
-use crate::{Error, GuildDocument, GuildId};
+use crate::{guild_source, Error, GuildDocument, GuildId, GuildSource};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::BTreeMap;
@@ -22,6 +22,14 @@ impl TryFrom<Record> for GuildDocument {
     type Error = Error;
 
     fn try_from(mut record: Record) -> Result<Self, Error> {
+        // Tanto a fonte direta quanto o lote produzem a mesma imagem.
+        // A reconfirmação continua comparando o documento inteiro.
+        if matches!(
+            guild_source(record.fields.get("type"), record.fields.get("user_id")),
+            Some(GuildSource::Legacy)
+        ) {
+            record.fields.insert("type".into(), Value::from("guild"));
+        }
         let enabled = record.fields.remove("tts_enabled");
         let cut = record.fields.remove("tts_last_disabled_revision");
         Ok(Self {

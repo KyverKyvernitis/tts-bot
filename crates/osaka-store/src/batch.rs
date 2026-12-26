@@ -134,6 +134,14 @@ impl GuildDocument {
             next.tts_enabled = enabled;
         }
         if updates_tts {
+            // Uma base antiga pode omitir a marca de TTS. Só um desligamento
+            // novo fornece o corte que faltava nessa história já iniciada.
+            if self.tts_revision() > 0
+                && !self.cut_present
+                && next.tts_last_disabled_revision != revision
+            {
+                return Err(Error::InvalidRevision);
+            }
             next.mark_tts_complete();
         }
         Ok(next)

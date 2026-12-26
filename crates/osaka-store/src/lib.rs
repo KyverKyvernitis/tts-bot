@@ -54,6 +54,29 @@ impl fmt::Display for Error {
 
 impl std::error::Error for Error {}
 
+// Um registro legado pode omitir o tipo ou conservá-lo nulo ou vazio.
+// Tanto a leitura íntegra quanto os indícios parciais usam a mesma origem.
+enum GuildSource {
+    Typed,
+    Legacy,
+}
+
+fn is_profile(kind: Option<&Value>, user_id: Option<&Value>) -> bool {
+    kind.is_some_and(|value| value == "user") || user_id.is_some_and(|value| !value.is_null())
+}
+
+fn guild_source(kind: Option<&Value>, user_id: Option<&Value>) -> Option<GuildSource> {
+    if is_profile(kind, user_id) {
+        return None;
+    }
+    match kind {
+        None | Some(Value::Null) => Some(GuildSource::Legacy),
+        Some(Value::String(s)) if s.is_empty() => Some(GuildSource::Legacy),
+        Some(Value::String(s)) if s == "guild" => Some(GuildSource::Typed),
+        _ => None,
+    }
+}
+
 /// Estado efetivo do servidor. A origem dos valores distingue uma leitura
 /// legada de uma imagem v1 que omitiu um campo necessário.
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
@@ -94,9 +117,8 @@ impl GuildDocument {
     /// Mesclar antes de preencher os padrões preserva as preferências legadas
     /// quando o documento com type=guild omite uma chave.
     pub fn from_records(records: impl IntoIterator<Item = Value>) -> Result<Self, Error> {
-        let mut legacy = Map::new();
-        let mut versioned_legacy = None;
-        let mut typed = Map::new();
+        let mut legacy = None;
+        let mut typed = None;
         let mut guild = None;
         for record in records {
             let Value::Object(fields) = record else {
@@ -105,35 +127,28 @@ impl GuildDocument {
             let raw = fields.get("guild_id").ok_or(Error::InvalidGuildId)?;
             let id: GuildId =
                 serde_json::from_value(raw.clone()).map_err(|_| Error::InvalidGuildId)?;
-            if guild.replace(id).is_some_and(|other| other != id)
-                || fields.get("user_id").is_some_and(|id| !id.is_null())
-            {
+            if guild.replace(id).is_some_and(|other| other != id) {
                 return Err(Error::NotGuild);
             }
-            match fields.get("type") {
-                None if fields.contains_key("dashboard_revision") => {
-                    if versioned_legacy.replace(fields).is_some() {
-                        return Err(Error::InvalidDocument);
-                    }
-                }
-                None => legacy.extend(fields),
-                Some(kind) if kind == "guild" && typed.is_empty() => typed = fields,
-                Some(kind) if kind == "guild" => return Err(Error::InvalidDocument),
-                _ => return Err(Error::NotGuild),
+            let slot = match guild_source(fields.get("type"), fields.get("user_id")) {
+                Some(GuildSource::Typed) => &mut typed,
+                Some(GuildSource::Legacy) => &mut legacy,
+                None => return Err(Error::NotGuild),
+            };
+            // Duas fontes da mesma classe não têm precedência definida.
+            if slot.replace(fields).is_some() {
+                return Err(Error::InvalidDocument);
             }
         }
         guild.ok_or(Error::InvalidGuildId)?;
-        if let Some(source) = versioned_legacy {
-            Self::retain_preferences(&source, &mut legacy);
-            legacy.extend(source);
-        }
+        let mut legacy = legacy.unwrap_or_default();
+        let mut typed = typed.unwrap_or_default();
         if typed.contains_key("dashboard_revision") {
             Self::retain_preferences(&typed, &mut legacy);
         } else if legacy.contains_key("dashboard_revision") {
             Self::retain_preferences(&legacy, &mut typed);
         }
         legacy.extend(typed);
-        legacy.insert("type".into(), Value::from("guild"));
         let doc: Self =
             serde_json::from_value(Value::Object(legacy)).map_err(|_| Error::InvalidDocument)?;
         doc.validate()?;
@@ -190,8 +205,7 @@ impl GuildDocument {
     }
 
     fn is_guild_record(&self) -> bool {
-        self.extra.get("type").is_none_or(|kind| kind == "guild")
-            && self.extra.get("user_id").is_none_or(Value::is_null)
+        guild_source(self.extra.get("type"), self.extra.get("user_id")).is_some()
     }
 
     fn validate(&self) -> Result<(), Error> {
@@ -387,6 +401,18 @@ impl Store {
         records: impl IntoIterator<Item = Value>,
     ) -> Result<Vec<ReceiptKey>, Error> {
         let records: Vec<_> = records.into_iter().collect();
+        // Um lote só de perfis de outros servidores não é evidência sobre
+        // esta guilda. Em lotes mistos ainda é preciso procurar um corte.
+        if !records.is_empty()
+            && records.iter().all(|record| {
+                is_profile(record.get("type"), record.get("user_id"))
+                    && serde_json::from_value::<GuildId>(record["guild_id"].clone())
+                        .is_ok_and(|other| other != guild_id)
+            })
+        {
+            self.cancel_bot_read(guild_id);
+            return Err(Error::NotGuild);
+        }
         let previous = self.get(guild_id);
         let known = previous.map_or(0, |doc| doc.dashboard_revision);
         let hints = Suspension::from_records(guild_id, previous, &records);
