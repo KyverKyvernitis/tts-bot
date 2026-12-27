@@ -86,11 +86,14 @@ class OpenModal:
             cog._build_settings_embed.assert_not_awaited()
             edit.assert_not_awaited()
             followup.assert_not_awaited()
+            if redelivery and self.collective:
+                response.assert_not_awaited()
+                return
             response.assert_awaited_once()
             assert response.await_args.kwargs["ephemeral"] is True
             valid, title, reason = response.await_args.kwargs["embed"]
             assert valid is False
-            if redelivery and not self.collective:
+            if redelivery:
                 assert title == "Formulário já enviado"
             else:
                 assert "não podem ser iguais" in reason and "gTTS" in reason
