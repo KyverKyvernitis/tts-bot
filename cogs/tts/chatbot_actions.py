@@ -120,6 +120,8 @@ class ChatbotVoiceActionsMixin:
         guild = self.bot.get_guild(int(guild_id))
         vc = self._get_voice_client_for_guild(guild)
         source_channel_id = int(self._voice_client_channel(vc).id)
+        capture = getattr(self, "_capture_voice_session", None)
+        leaving = capture(guild.id, source_channel_id) if action == "leave" and callable(capture) else None
 
         def check_destination():
             if self.chatbot_voice_session_ref(guild_id) != captured or self._get_voice_client_for_guild(guild) is not vc:
@@ -147,13 +149,26 @@ class ChatbotVoiceActionsMixin:
                     destination = check_destination()
                     started = True
                     if action == "move":
-                        await vc.move_to(destination)
-                        if not self._voice_client_is_connected(vc) or getattr(self._voice_client_channel(vc), "id", None) != int(channel_id):
-                            return _result(False, "Não consegui confirmar a mudança de call.", uncertain=True)
                         temporary = getattr(self, "_chatbot_temporary_voice_channels", None)
                         if temporary is None:
                             temporary = self._chatbot_temporary_voice_channels = {}
-                        temporary[int(guild_id)] = int(channel_id)
+                        # O evento de chegada pode ser entregue dentro de move_to.
+                        previous = temporary.get(guild.id)
+                        if source_channel_id != int(channel_id):
+                            temporary[guild.id] = int(channel_id)
+                        try:
+                            await vc.move_to(destination)
+                        finally:
+                            arrived = getattr(self._voice_client_channel(vc), "id", None) == int(channel_id)
+                            if (not arrived and temporary.get(guild.id) == int(channel_id)
+                                    and self._get_voice_client_for_guild(guild) is vc):
+                                if previous is None:
+                                    temporary.pop(guild.id, None)
+                                else:
+                                    temporary[guild.id] = previous
+                        if (not arrived or not self._voice_client_is_connected(vc)
+                                or self._get_voice_client_for_guild(guild) is not vc):
+                            return _result(False, "Não consegui confirmar a mudança de call.", uncertain=True)
                         remember = getattr(self, "_remember_expected_voice_channel", None)
                         if callable(remember):
                             remember(int(guild_id), int(channel_id))
@@ -168,10 +183,13 @@ class ChatbotVoiceActionsMixin:
                     await vc.disconnect(force=False)
                     if self._voice_client_is_connected(vc):
                         return _result(False, "Não consegui confirmar a saída da call.", uncertain=True)
-                    getattr(self, "_chatbot_temporary_voice_channels", {}).pop(int(guild_id), None)
+                    temporary = getattr(self, "_chatbot_temporary_voice_channels", {})
+                    current = self._get_voice_client_for_guild(guild)
+                    if (current is None or current is vc) and temporary.get(guild.id) == source_channel_id:
+                        temporary.pop(guild.id, None)
                     clear = getattr(self, "_clear_remembered_voice_channel", None)
-                    if callable(clear):
-                        await clear(int(guild_id))
+                    if callable(clear) and leaving is not None:
+                        await clear(guild.id, expected_session=leaving)
                     return _result(True, "Saí da call escolhida.")
         except ChatbotVoiceActionBlocked as exc:
             return _result(False, str(exc))

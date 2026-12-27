@@ -51,11 +51,12 @@ export async function requireDashboardAccess(
   req: Request,
   res: Response,
   sessionService: DashboardSessionService,
+  mode: "read" | "write" = "read",
 ): Promise<GuildAuth | null> {
   const session = await requireSession(req, res, sessionService);
   if (!session) return null;
   const guildId = dashboardGuildId(req);
-  const access = await verifyDashboardAccess(session.accessToken, guildId, session.user);
+  const access = await verifyDashboardAccess(session.accessToken, guildId, session.user, mode);
   if (!access.ok || !access.user) {
     sendNoStoreJson(res, access.status, { ok: false, error: access.reason || "access_denied", detail: access.detail ?? null });
     return null;

@@ -26,15 +26,26 @@ class Item:
     posicao: int = 0
     gerido: str = ""
     animado: bool = False
-    # Exceções locais de membros e integrações ficam no próprio servidor.
+    # O inventário conserva todas as exceções para a prévia e o backup.
     locais: list = field(default_factory=list)
     de_assinante: bool = False
     # Os IDs das etiquetas são locais ao fórum. Não entram na comparação.
     etiquetas: list = field(default_factory=list)
+    # Identidade do bot dono do cargo, usada apenas para comparar posições.
+    bot_id: str | None = None
 
     @property
     def nome(self) -> str:
         return self.dados["name"]
+
+    @property
+    def cargos_locais(self) -> list:
+        """Cargos gerenciados pelo Discord que não têm par no outro servidor."""
+        return [r for r in self.locais if r["type"] == 0]
+
+    @property
+    def individuais(self) -> int:
+        return sum(r["type"] == 1 for r in self.locais)
 
 
 @dataclass
@@ -54,6 +65,8 @@ class Servidor:
     erro_onboarding: str = ""
     cargos_bot: set[str] = field(default_factory=set)
     canais_incompletos: bool = False
+    # O dono mantém acesso independentemente dos cargos.
+    admin_autor: set[str] = field(default_factory=set)
 
     @property
     def nome(self):

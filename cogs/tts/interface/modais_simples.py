@@ -110,7 +110,75 @@ class VisaoAjudaIdioma(discord.ui.View):
         )
 
 
-class ModalPrefixoBot(discord.ui.Modal, title="Alterar prefixo do bot"):
+def _capturar_migracao_gtts(cog, guild_id):
+    """Sem prova na abertura, permitir apenas a edição explícita."""
+    try:
+        db = cog._get_db()
+        if db is None:
+            return None
+        capturar = getattr(db, "capture_gtts_migration", None)
+        if capturar is not None:
+            return capturar(guild_id)
+        # Leitores anteriores expõem somente o símbolo efetivo.
+        defaults = db.get_guild_tts_defaults(guild_id) or {}
+        if "gtts_prefix" in defaults or "tts_prefix" in defaults:
+            return defaults.get("gtts_prefix", defaults.get("tts_prefix")) or "."
+    except Exception:
+        return None
+    return None
+
+
+class _ModalPrefixo(discord.ui.Modal):
+    prefix_kind: str
+
+    def __init__(self, cog: "TTSVoice", panel_message: discord.Message, owner_id: int, guild_id: int):
+        super().__init__()
+        self.cog = cog
+        self.panel_message = panel_message
+        self.owner_id = owner_id
+        self.guild_id = guild_id
+        self._enviado = False
+        self._migrar_gtts_de = None if self.prefix_kind == "gtts" else _capturar_migracao_gtts(cog, guild_id)
+
+    async def on_submit(self, interaction: discord.Interaction):
+        if hasattr(interaction, "guild") and getattr(interaction.guild, "id", None) != self.guild_id:
+            await interaction.response.send_message(
+                embed=self.cog._make_embed("Servidor inválido", "Abra o painel novamente neste servidor.", ok=False),
+                ephemeral=True,
+            )
+            return
+        if self._enviado:
+            await interaction.response.send_message(
+                embed=self.cog._make_embed(
+                    "Formulário já enviado",
+                    "Este formulário já foi enviado. Abra o painel novamente para fazer outra alteração.",
+                    ok=False,
+                ),
+                ephemeral=True,
+            )
+            return
+        # O discord.py pode despachar outra entrega enquanto a primeira
+        # aguarda o banco ou o anúncio. Consumir a intenção antes de esperar.
+        self._enviado = True
+        if self.prefix_kind != "gtts" and hasattr(interaction, "guild"):
+            # A fachada do cog conserva os argumentos originais. Os extras
+            # pertencem a esta interação, não à mensagem pública do painel.
+            from ..utils.panel_apply import _GTTS_MIGRATION_AT_OPEN
+
+            if getattr(interaction, "extras", None) is None:
+                interaction.extras = {}
+            interaction.extras[_GTTS_MIGRATION_AT_OPEN] = self._migrar_gtts_de
+            self._migrar_gtts_de = None
+        await self.cog._apply_server_prefix_from_modal(
+            interaction,
+            prefix_kind=self.prefix_kind,
+            prefix=str(self.new_prefix),
+            panel_message=self.panel_message,
+        )
+
+
+class ModalPrefixoBot(_ModalPrefixo, title="Alterar prefixo do bot"):
+    prefix_kind = "bot"
     new_prefix = discord.ui.TextInput(
         label="Novo prefixo do bot",
         placeholder="Ex.: _",
@@ -119,23 +187,9 @@ class ModalPrefixoBot(discord.ui.Modal, title="Alterar prefixo do bot"):
         max_length=8,
     )
 
-    def __init__(self, cog: "TTSVoice", panel_message: discord.Message, owner_id: int, guild_id: int):
-        super().__init__()
-        self.cog = cog
-        self.panel_message = panel_message
-        self.owner_id = owner_id
-        self.guild_id = guild_id
 
-    async def on_submit(self, interaction: discord.Interaction):
-        await self.cog._apply_server_prefix_from_modal(
-            interaction,
-            prefix_kind="bot",
-            prefix=str(self.new_prefix),
-            panel_message=self.panel_message,
-        )
-
-
-class ModalPrefixoATTS(discord.ui.Modal, title="Alterar prefixo do Piper"):
+class ModalPrefixoATTS(_ModalPrefixo, title="Alterar prefixo do Piper"):
+    prefix_kind = "atts"
     new_prefix = discord.ui.TextInput(
         label="Novo prefixo do Piper",
         placeholder="Ex.: %",
@@ -144,23 +198,9 @@ class ModalPrefixoATTS(discord.ui.Modal, title="Alterar prefixo do Piper"):
         max_length=8,
     )
 
-    def __init__(self, cog: "TTSVoice", panel_message: discord.Message, owner_id: int, guild_id: int):
-        super().__init__()
-        self.cog = cog
-        self.panel_message = panel_message
-        self.owner_id = owner_id
-        self.guild_id = guild_id
 
-    async def on_submit(self, interaction: discord.Interaction):
-        await self.cog._apply_server_prefix_from_modal(
-            interaction,
-            prefix_kind="atts",
-            prefix=str(self.new_prefix),
-            panel_message=self.panel_message,
-        )
-
-
-class ModalPrefixoTeto(discord.ui.Modal, title="Alterar prefixo do TTV"):
+class ModalPrefixoTeto(_ModalPrefixo, title="Alterar prefixo do TTV"):
+    prefix_kind = "teto"
     new_prefix = discord.ui.TextInput(
         label="Novo prefixo do TTV",
         placeholder="Ex.: '",
@@ -169,23 +209,9 @@ class ModalPrefixoTeto(discord.ui.Modal, title="Alterar prefixo do TTV"):
         max_length=8,
     )
 
-    def __init__(self, cog: "TTSVoice", panel_message: discord.Message, owner_id: int, guild_id: int):
-        super().__init__()
-        self.cog = cog
-        self.panel_message = panel_message
-        self.owner_id = owner_id
-        self.guild_id = guild_id
 
-    async def on_submit(self, interaction: discord.Interaction):
-        await self.cog._apply_server_prefix_from_modal(
-            interaction,
-            prefix_kind="teto",
-            prefix=str(self.new_prefix),
-            panel_message=self.panel_message,
-        )
-
-
-class ModalPrefixoGTTS(discord.ui.Modal, title="Alterar prefixo do modo gTTS"):
+class ModalPrefixoGTTS(_ModalPrefixo, title="Alterar prefixo do modo gTTS"):
+    prefix_kind = "gtts"
     new_prefix = discord.ui.TextInput(
         label="Novo prefixo do modo gTTS",
         placeholder="Ex.: .",
@@ -194,23 +220,9 @@ class ModalPrefixoGTTS(discord.ui.Modal, title="Alterar prefixo do modo gTTS"):
         max_length=8,
     )
 
-    def __init__(self, cog: "TTSVoice", panel_message: discord.Message, owner_id: int, guild_id: int):
-        super().__init__()
-        self.cog = cog
-        self.panel_message = panel_message
-        self.owner_id = owner_id
-        self.guild_id = guild_id
 
-    async def on_submit(self, interaction: discord.Interaction):
-        await self.cog._apply_server_prefix_from_modal(
-            interaction,
-            prefix_kind="gtts",
-            prefix=str(self.new_prefix),
-            panel_message=self.panel_message,
-        )
-
-
-class ModalPrefixoEdge(discord.ui.Modal, title="Alterar prefixo do modo Edge"):
+class ModalPrefixoEdge(_ModalPrefixo, title="Alterar prefixo do modo Edge"):
+    prefix_kind = "edge"
     new_prefix = discord.ui.TextInput(
         label="Novo prefixo do modo Edge",
         placeholder="Ex.: ,",
@@ -218,21 +230,6 @@ class ModalPrefixoEdge(discord.ui.Modal, title="Alterar prefixo do modo Edge"):
         min_length=1,
         max_length=8,
     )
-
-    def __init__(self, cog: "TTSVoice", panel_message: discord.Message, owner_id: int, guild_id: int):
-        super().__init__()
-        self.cog = cog
-        self.panel_message = panel_message
-        self.owner_id = owner_id
-        self.guild_id = guild_id
-
-    async def on_submit(self, interaction: discord.Interaction):
-        await self.cog._apply_server_prefix_from_modal(
-            interaction,
-            prefix_kind="edge",
-            prefix=str(self.new_prefix),
-            panel_message=self.panel_message,
-        )
 
 
 class SeletorCargoIgnorado(discord.ui.RoleSelect):

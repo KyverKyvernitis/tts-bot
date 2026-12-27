@@ -14,8 +14,9 @@ export function defaultGuildDoc(guildId: string): Record<string, unknown> {
     gincana_input_mode: "triggers",
     gincana_staff_role_id: 0,
     tts_prefix: ".",
-    atts_prefix: "%",
-    teto_prefix: "'",
+    // Mesma precedência de config.py, inclusive o nome antigo do ATTS.
+    atts_prefix: (process.env.TTS_ATTS_PREFIX || process.env.TTS_PIPER_EXPERIMENT_PREFIX || "%").trim() || "%",
+    teto_prefix: (process.env.TTS_TETO_PREFIX || "'").trim() || "'",
     gtts_prefix: ".",
     edge_prefix: ",",
     speech_limit_seconds: 30,

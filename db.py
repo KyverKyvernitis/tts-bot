@@ -5,6 +5,7 @@ from contextlib import asynccontextmanager
 
 from datetime import datetime, timezone, timedelta
 from copy import deepcopy
+from weakref import WeakValueDictionary
 from zoneinfo import ZoneInfo
 from typing import Any, Dict, Optional
 
@@ -14,7 +15,27 @@ import uuid
 from motor.motor_asyncio import AsyncIOMotorClient
 
 import config
+from cogs.tts.prefix import validate_prefix_values
 from cogs.tts.ttv import inherit_server_preferences, normalize_language, normalize_pitch, normalize_speech_rate, normalize_voice_id, normalize_voice_language, resolve_preferences
+
+
+_PREFIX_FIELDS = ("bot_prefix", "atts_prefix", "teto_prefix", "edge_prefix", "gtts_prefix", "tts_prefix")
+
+
+def _edits_guild_prefixes(changes, removals, migrate_gtts_from):
+    return migrate_gtts_from is not None or any(k in changes or k in removals for k in _PREFIX_FIELDS)
+
+
+def _guild_prefixes(guild):
+    """Os cinco prefixos efetivos usados tanto na leitura como na gravação."""
+    return {
+        "bot_prefix": str(guild.get("bot_prefix") or "_"),
+        "atts_prefix": str(guild.get("atts_prefix") or getattr(config, "TTS_ATTS_PREFIX", "%")),
+        "teto_prefix": str(guild.get("teto_prefix") or getattr(config, "TTS_TETO_PREFIX", "'")),
+        "edge_prefix": str(guild.get("edge_prefix") or ","),
+        # Só a ausência herda o legado. Um nulo explícito usa o padrão.
+        "gtts_prefix": str(guild.get("gtts_prefix", guild.get("tts_prefix")) or "."),
+    }
 
 
 def _tts_effect_level(value: object) -> int:
@@ -22,6 +43,94 @@ def _tts_effect_level(value: object) -> int:
         return max(0, min(3, int(value or 0)))
     except (TypeError, ValueError):
         return 0
+
+
+class _GuildEdit(dict):
+    """Os chamadores antigos de música e jogos editam uma cópia como dicionário."""
+
+    def __init__(self, source):
+        super().__init__(deepcopy(dict(source)))
+        self.touched = set()
+
+    def __setitem__(self, key, value):
+        self.touched.add(key)
+        super().__setitem__(key, value)
+
+    def update(self, *args, **kwargs):
+        for key, value in dict(*args, **kwargs).items():
+            self[key] = value
+
+    def __delitem__(self, key):
+        self.touched.add(key)
+        super().__delitem__(key)
+
+    def pop(self, key, *default):
+        # Mesmo uma chave ausente no cache pode estar presente no banco.
+        self.touched.add(key)
+        return super().pop(key, *default)
+
+
+def _tts_transition(typed, legacy, requested):
+    """Calcular o corte somente na origem dos carimbos, nunca no cache local."""
+    if "dashboard_revision" not in typed and "dashboard_revision" in legacy:
+        # Uma condição sobre a guild tipada não protege a revisão em outro documento.
+        raise ValueError("A revisão legada de TTS precisa ser reconciliada antes da escrita")
+
+    revision = typed.get("dashboard_revision", 0)
+    stamps = typed.get("dashboard_section_revisions", {})
+    cut = typed.get("tts_last_disabled_revision", 0)
+
+    def valid_number(n):
+        return isinstance(n, int) and not isinstance(n, bool) and n >= 0
+
+    if (not valid_number(revision) or not isinstance(stamps, dict)
+            or any(not valid_number(n) or n > revision for n in stamps.values())):
+        raise ValueError("Revisão de guild inválida")
+    changed = typed.get("dashboard_changed_sections", [])
+    if stamps and (
+        revision not in stamps.values()
+        or any(not name.strip() for name in stamps)
+        or not isinstance(changed, list)
+        or any(not isinstance(name, str) or stamps.get(name) != revision for name in changed)
+    ):
+        raise ValueError("Mapa de revisões da guild incompleto")
+    tts = stamps.get("tts", 0)
+    if tts and ("tts_enabled" not in typed or "tts_last_disabled_revision" not in typed):
+        raise ValueError("Estado de TTS versionado incompleto")
+    current = typed.get("tts_enabled", legacy.get("tts_enabled", True))
+    if (not isinstance(current, bool) or not valid_number(cut) or cut > tts
+            or (cut and cut == tts and current)):
+        raise ValueError("Estado de TTS incompatível com a revisão")
+
+    if requested == current:
+        return {}
+    next_revision = revision + 1
+    return {
+        "tts_enabled": requested,
+        "tts_last_disabled_revision": cut if requested else next_revision,
+        "dashboard_revision": next_revision,
+        "dashboard_section_revisions.tts": next_revision,
+        "dashboard_changed_sections": ["tts"],
+        "dashboard_updated_at": int(time.time()),
+    }
+
+
+def _inherit_guild_section(root, original, values, unsets):
+    """Materializar uma seção ausente sem enviar o pai e as folhas no mesmo update."""
+    section = deepcopy(original)
+    for path in (*values, *unsets):
+        if not path.startswith(root + "."):
+            continue
+        _, *parents, field = path.split(".")
+        target = section
+        for parent in parents:
+            target = target.setdefault(parent, {})
+        if path in values:
+            target[field] = values.pop(path)
+        else:
+            del unsets[path]
+            target.pop(field, None)
+    values[root] = section
 
 
 class _UserProfile(dict):
@@ -42,7 +151,41 @@ class _UserProfile(dict):
         return self[key] if key in self else default
 
 
+_VOICE_CHANNEL = "tts_voice_channel_id"
+_VOICE_SESSION = "tts_voice_session_id"
+_UNSPECIFIED = object()
+
+
+def _gtts_key(guild):
+    return "gtts_prefix" if "gtts_prefix" in guild else "tts_prefix"
+
+
+class _GttsMigration:
+    """Identidade compartilhada pelos modais abertos sobre a mesma escolha."""
+
+    def __init__(self, guild, inherited):
+        # Tornar explícito o mesmo símbolo herdado ou nulo já é outra escolha.
+        self.key = _gtts_key(guild)
+        self.value = guild.get(self.key, _UNSPECIFIED)
+        self.inherited = inherited
+
+    def matches(self, guild, inherited):
+        return (self.key == _gtts_key(guild) and self.value == guild.get(self.key, _UNSPECIFIED)
+                and self.inherited == inherited)
+
+
+def _voice_session(doc):
+    try:
+        channel = int(doc.get(_VOICE_CHANNEL) or 0)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    return (channel, doc.get(_VOICE_SESSION)) if channel > 0 else None
+
+
 class SettingsDB:
+    class GuildPrefixError(ValueError):
+        """Recusa de validação que pode ser exibida ao usuário do modal."""
+
     def __init__(self, uri: str, db_name: str, coll_name: str):
         self.client = AsyncIOMotorClient(uri)
         self.db = self.client[db_name]
@@ -54,6 +197,9 @@ class SettingsDB:
         self._resolved_tts_cache: Dict[tuple[int, int], Dict[str, Any]] = {}
         self._user_tts_locks: Dict[tuple[int, int], asyncio.Lock] = {}
         self._user_tts_lock_users: Dict[tuple[int, int], int] = {}
+        self._guild_write_locks = WeakValueDictionary()
+        self._gtts_migrations = WeakValueDictionary()
+        self._inherited_gtts: set[int] = set()
         self._tts_access_lock = asyncio.Lock()
         self._truco_history_lock = asyncio.Lock()
         self._chip_change_listeners: list[Any] = []
@@ -201,6 +347,9 @@ class SettingsDB:
 
     async def load_cache(self):
         self.guild_cache.clear()
+        self._inherited_gtts = set()
+        if not hasattr(self, "_gtts_migrations"):
+            self._gtts_migrations = WeakValueDictionary()
         self.user_cache.clear()
         if not hasattr(self, "_resolved_tts_cache"):
             self._resolved_tts_cache = {}
@@ -228,65 +377,282 @@ class SettingsDB:
                     self.guild_cache[gid] = merged
                 else:
                     self.guild_cache[gid] = normalized
+                # Guardar a origem à parte, sem acrescentar campos ao cache.
+                # O tipado prevalece nas duas ordens de leitura.
+                key = _gtts_key(self.guild_cache[gid])
+                if key in doc:
+                    if doc_type == "guild":
+                        self._inherited_gtts.discard(gid)
+                    elif not existing or key not in existing:
+                        self._inherited_gtts.add(gid)
             elif (doc_type == "user" or (not doc_type and gid and has_user_id)) and gid and has_user_id:
                 uid = int(doc["user_id"])
                 doc.setdefault("type", "user")
                 self.user_cache[(gid, uid)] = doc
+        # Observar o resultado final, depois de combinar tipado e legado.
+        for gid in list(self._gtts_migrations):
+            self._current_gtts_migration(gid, self.guild_cache.get(gid, {}))
+
+    def _current_gtts_migration(self, gid, guild, *, typed=None):
+        current = self._gtts_migrations.get(gid)
+        if current is None:
+            return None
+        key = _gtts_key(guild)
+        inherited = gid in self._inherited_gtts if typed is None else key in guild and key not in typed
+        if not current.matches(guild, inherited):
+            # Mesmo se o símbolo voltar depois, os formulários anteriores
+            # já perderam a autorização. Edições em outros campos não afetam.
+            del self._gtts_migrations[gid]
+            return None
+        return current
+
+    def capture_gtts_migration(self, guild_id: int) -> _GttsMigration:
+        """Só os modais mantêm a referência viva, sem estado novo no Mongo."""
+        guild = self.guild_cache.get(guild_id, {})
+        current = self._current_gtts_migration(guild_id, guild)
+        if current is None:
+            current = _GttsMigration(guild, guild_id in self._inherited_gtts)
+            self._gtts_migrations[guild_id] = current
+        return current
 
     def _get_guild_doc(self, guild_id: int) -> Dict[str, Any]:
-        return self.guild_cache.get(guild_id, {"type": "guild", "guild_id": guild_id})
+        return _GuildEdit(self.guild_cache.get(guild_id, {"type": "guild", "guild_id": guild_id}))
+
+    async def _guild_sources(self, gid: int):
+        query = {
+            "guild_id": gid,
+            "$or": [
+                {"type": "guild"},
+                # Como em load_cache, campos ausentes ou nulos não indicam
+                # perfil de usuário. Bases antigas também podem ter tipo vazio.
+                {"type": None, "user_id": None},
+                {"type": "", "user_id": None},
+            ],
+        }
+        typed = None
+        legacy = {}
+        async for doc in self.coll.find(query, {"_id": 0}):
+            if doc.get("type") == "guild":
+                typed = doc
+            elif not doc.get("type") and doc.get("user_id") is None:
+                legacy = {**doc, **legacy}
+        return typed, legacy
 
     async def reload_guild_cache(self, guild_id: int) -> Dict[str, Any]:
         gid = int(guild_id or 0)
         if gid <= 0:
             return {}
-
-        query = {
-            "guild_id": gid,
-            "$or": [
-                {"type": "guild"},
-                {"type": {"$exists": False}, "user_id": {"$exists": False}},
-            ],
-        }
-        merged: Dict[str, Any] | None = None
-        cursor = self.coll.find(query, {"_id": 0})
-        async for doc in cursor:
-            doc_type = doc.get("type")
-            normalized = dict(doc)
-            normalized["type"] = "guild"
-            if merged is None:
-                merged = normalized
-            elif doc_type == "guild":
-                merged = {**merged, **normalized}
-            else:
-                merged = {**normalized, **merged}
-
-        if merged is None:
+        while True:
+            before = self._gtts_migrations.get(gid)
+            typed, legacy = await self._guild_sources(gid)
+            active = self._gtts_migrations.get(gid)
+            if active is None or active is before:
+                break
+            # Outra recarga pode ter terminado e servido de base para um
+            # novo modal. Confirmar a leitura antes de substituir essa imagem.
+        if typed is None and not legacy:
             self.guild_cache.pop(gid, None)
-            self._invalidate_resolved_tts_cache(guild_id=gid)
-            return {}
-
-        self.guild_cache[gid] = merged
+            merged = {}
+        else:
+            merged = {**legacy, **(typed or {}), "type": "guild"}
+            self.guild_cache[gid] = merged
+        key = _gtts_key(merged)
+        if key in merged and key not in (typed or {}):
+            self._inherited_gtts.add(gid)
+        else:
+            self._inherited_gtts.discard(gid)
+        self._current_gtts_migration(gid, merged)
         self._invalidate_resolved_tts_cache(guild_id=gid)
         return merged
 
-    async def _save_guild_doc(self, guild_id: int, doc: Dict[str, Any]):
-        doc["type"] = "guild"
-        doc["guild_id"] = guild_id
-        self.guild_cache[guild_id] = doc
-        self._invalidate_resolved_tts_cache(guild_id=guild_id)
-        # Regras de fala têm uma gravação própria e não devem ser sobrescritas
-        # por um salvamento de outra configuração do servidor.
-        updates = {key: value for key, value in doc.items() if key != "tts_access"}
-        await self.coll.update_one({"type": "guild", "guild_id": guild_id}, {"$set": updates}, upsert=True)
+    async def _save_guild_doc(self, guild_id: int, updates: Dict[str, Any], *, unset=(), migrate_gtts_from=None):
+        """Aplicar a intenção do chamador e publicar somente a releitura confirmada."""
+        gid = int(guild_id)
+        if isinstance(updates, _GuildEdit):
+            if updates.get("guild_id") != gid:
+                raise ValueError("Edição de outra guild")
+            unset = updates.touched.difference(updates)
+            updates = {k: updates[k] for k in updates.touched if k in updates}
+        if not updates and not unset and migrate_gtts_from is None:
+            return
+        # Identidade e acesso têm escritores próprios. Só a transição abaixo
+        # pode publicar os carimbos do painel a partir de uma leitura atual.
+        protected = {"_id", "type", "guild_id", "user_id", "tts_access", "tts_last_disabled_revision",
+                     _VOICE_CHANNEL, _VOICE_SESSION}
+        for path in (*updates, *unset):
+            root = path.split(".", 1)[0]
+            if (root in protected or root.startswith("dashboard_")
+                    or (root in _PREFIX_FIELDS and root != path)
+                    or (root == "tts_enabled" and (path != root or path in unset))):
+                raise ValueError(f"Campo protegido na edição da guild: {root}")
+
+        changes = deepcopy(updates)
+        removals = set(unset)
+        # Serializar apenas as escritas locais desta guild. O filtro no banco
+        # também precisa cobrir alterações de outros processos.
+        lock = self._guild_write_locks.setdefault(gid, asyncio.Lock())
+        async with lock:
+            try:
+                expected = await self._write_guild_changes(gid, changes, removals, migrate_gtts_from=migrate_gtts_from)
+            except Exception:
+                if _edits_guild_prefixes(changes, removals, migrate_gtts_from):
+                    # Em recusa ou resposta perdida, reconciliar o cache sem
+                    # reenviar a escrita nem atribuir o estado lido a este pedido.
+                    try:
+                        await self.reload_guild_cache(gid)
+                    except Exception:
+                        # Manter a última imagem confirmada e a exceção original.
+                        pass
+                raise
+            confirmed = await self.reload_guild_cache(gid)
+            if expected is not None:
+                if any(confirmed.get(k, _UNSPECIFIED) != v for k, v in expected.items()):
+                    raise RuntimeError("A releitura não confirmou a mudança de prefixos")
+                self._validate_guild_prefixes(confirmed)
+                if migrate_gtts_from is not None and not updates and not unset:
+                    return bool(expected)
+
+    def _validate_guild_prefixes(self, proposed, *, migrate_gtts=False):
+        if any(proposed.get(k) is not None and not isinstance(proposed[k], str) for k in _PREFIX_FIELDS):
+            raise self.GuildPrefixError("Um dos prefixos salvos não é texto. Confira os prefixos do servidor.")
+        effective = _guild_prefixes(proposed)
+        migration = {}
+        if migrate_gtts:
+            # O modal de um campo conserva a migração antiga. Calcular a
+            # substituição nesta tentativa, nunca a partir do cache do modal.
+            occupied = {v for k, v in effective.items() if k != "gtts_prefix"}
+            if effective["gtts_prefix"] in occupied:
+                replacement = next(p for p in (".", "!", ";", "~", "?") if p not in occupied)
+                effective["gtts_prefix"] = replacement
+                migration = {"gtts_prefix": replacement, "tts_prefix": replacement}
+        valid, reason = validate_prefix_values(**effective)
+        if not valid:
+            raise self.GuildPrefixError(reason)
+        return migration
+
+    def _plan_guild_prefixes(self, typed, legacy, values, unsets, query, migrate_gtts_from):
+        # O filtro protege o documento tipado. Outro documento legado entra
+        # apenas como fonte de leitura e precisa permanecer estável.
+        proposed = dict(legacy)
+        for key in _PREFIX_FIELDS:
+            if key not in typed:
+                query[key] = {"$exists": False}
+            else:
+                # Igualdade simples com null também aceitaria um campo removido.
+                raw = typed[key]
+                query[key] = raw if isinstance(raw, str) else {"$exists": True, "$eq": raw}
+                if raw is None or isinstance(raw, str):
+                    # A igualdade do Mongo também casa um elemento de array.
+                    # Um escalar nunca tem o primeiro elemento dessa lista.
+                    query[f"{key}.0"] = {"$exists": False}
+                if key not in unsets:
+                    proposed[key] = raw
+        migrate = False
+        explicit_gtts = any(k in values or k in unsets for k in ("tts_prefix", "gtts_prefix"))
+        if isinstance(migrate_gtts_from, _GttsMigration) and not explicit_gtts:
+            # Uma leitura iniciada pelo modal antigo não pode revogar a
+            # autorização de um formulário aberto enquanto ela aguardava.
+            gid = query["guild_id"]
+            if self._gtts_migrations.get(gid) is migrate_gtts_from:
+                migrate = self._current_gtts_migration(gid, proposed, typed=typed) is migrate_gtts_from
+        elif migrate_gtts_from is not None and not explicit_gtts:
+            # O modal pode realocar o gTTS que mostrou ou reparar uma
+            # colisão já existente, sem tomar uma escolha nova do painel.
+            current = _guild_prefixes(proposed)
+            gtts = current.pop("gtts_prefix")
+            migrate = gtts == migrate_gtts_from or gtts in current.values()
+        migration = self._validate_guild_prefixes({**proposed, **values}, migrate_gtts=migrate)
+        if migration and isinstance(migrate_gtts_from, _GttsMigration):
+            # Se o painel publicou entre o plano e o update, reavaliar até
+            # quando o símbolo já voltou. Uma revisão alheia apenas repete o plano.
+            query["dashboard_revision"] = typed.get("dashboard_revision", {"$exists": False})
+        values.update(migration)
+        # Confirmar inclusive a migração e o valor herdado após um $unset.
+        return {k: values.get(k, legacy.get(k, _UNSPECIFIED))
+                for k in _PREFIX_FIELDS if k in values or k in unsets}
+
+    async def _write_guild_changes(self, gid, changes, removals, *, migrate_gtts_from=None):
+        """Devolver os prefixos a confirmar na releitura, ou None nas demais edições."""
+        identity = {"type": "guild", "guild_id": gid}
+        prefixes = _edits_guild_prefixes(changes, removals, migrate_gtts_from)
+        enabled = changes.pop("tts_enabled", None)
+        nested = {path.split(".", 1)[0] for path in (*changes, *removals) if "." in path}
+        needs_source = enabled is not None or bool(nested) or prefixes
+
+        # Repetir apenas em conflito confirmado. Uma exceção pode ser uma
+        # resposta perdida após o efeito e deve chegar ao chamador.
+        for _ in range(5):
+            expected = None
+            values = dict(changes)
+            unsets = dict.fromkeys(removals, "")
+            query = dict(identity)
+            if needs_source:
+                source, legacy = await self._guild_sources(gid)
+                typed = source or {}
+                if prefixes:
+                    expected = self._plan_guild_prefixes(typed, legacy, values, unsets, query, migrate_gtts_from)
+                if enabled is not None:
+                    values.update(_tts_transition(typed, legacy, enabled))
+                    for key in ("dashboard_revision", "dashboard_section_revisions", "dashboard_changed_sections",
+                                "tts_enabled", "tts_last_disabled_revision"):
+                        query[key] = typed.get(key, {"$exists": False})
+
+                # Se o objeto só existe no legado, o primeiro campo tipado
+                # ocultaria seus irmãos. Inicializar só enquanto ele faltar.
+                for root in nested:
+                    if root not in typed and isinstance(legacy.get(root), dict):
+                        query[root] = {"$exists": False}
+                        _inherit_guild_section(root, legacy[root], values, unsets)
+                    elif root in typed and typed[root] is None:
+                        # O Mongo não cria subcampos dentro de um valor nulo.
+                        query[root] = None
+                        _inherit_guild_section(root, {}, values, unsets)
+
+                if source is None and prefixes and not values:
+                    # Remover um campo ausente não precisa criar a guild.
+                    return expected
+                if source is None and values:
+                    # O índice único protege a primeira materialização. Se
+                    # alguém chegou antes, refazer o plano em vez de sobrescrever.
+                    if prefixes:
+                        # Usar a mesma identidade de criação que o painel.
+                        values["_id"] = f"guild:{gid}"
+                    try:
+                        result = await self.coll.update_one(identity, {"$setOnInsert": values}, upsert=True)
+                    except Exception as exc:
+                        if prefixes and getattr(exc, "code", None) == 11000:
+                            continue  # Chave duplicada na criação concorrente.
+                        raise
+                    if prefixes and not getattr(result, "acknowledged", True):
+                        raise RuntimeError("Criação da guild sem confirmação")
+                    if result.upserted_id is not None:
+                        return expected
+                    if prefixes and result.matched_count != 1:
+                        raise RuntimeError("Criação da guild sem confirmação")
+                    continue
+
+            update = {}
+            if values:
+                update["$set"] = values
+            if unsets:
+                update["$unset"] = unsets
+            if not update:
+                return expected
+            conditional = query != identity
+            result = await self.coll.update_one(query, update, upsert=bool(values) and not conditional)
+            if prefixes and (not getattr(result, "acknowledged", True) or result.matched_count not in (0, 1)):
+                raise RuntimeError("Gravação de prefixos sem confirmação")
+            if not conditional or result.matched_count:
+                return expected
+        raise RuntimeError("Conflito persistente na edição da guild")
+
+    def get_tts_voice_session(self, guild_id: int) -> tuple[int, str | None] | None:
+        """Capturar sem esperar. Registros sem identidade continuam legíveis como (canal, None)."""
+        return _voice_session(self.guild_cache.get(guild_id, {}))
 
     def get_tts_voice_channel_id(self, guild_id: int) -> int:
-        g = self.guild_cache.get(guild_id, {})
-        raw = g.get("tts_voice_channel_id", 0)
-        try:
-            return max(0, int(raw or 0))
-        except Exception:
-            return 0
+        session = self.get_tts_voice_session(guild_id)
+        return session[0] if session else 0
 
     def iter_tts_voice_channel_ids(self) -> Dict[int, int]:
         result: Dict[int, int] = {}
@@ -296,17 +662,77 @@ class SettingsDB:
                 result[int(guild_id)] = channel_id
         return result
 
-    async def set_tts_voice_channel_id(self, guild_id: int, channel_id: int | None):
-        doc = self._get_guild_doc(guild_id)
-        try:
-            parsed = max(0, int(channel_id or 0))
-        except Exception:
-            parsed = 0
-        if parsed > 0:
-            doc["tts_voice_channel_id"] = parsed
+    async def set_tts_voice_channel_id(
+        self, guild_id: int, channel_id: int | None, *,
+        session_id: str | None = None, expected_session=_UNSPECIFIED,
+    ) -> bool:
+        """Registrar uma conexão ou encerrar apenas a sessão que motivou a saída.
+
+        Uma conexão nova sem identidade recebe uma aqui. Notificações da mesma
+        conexão reutilizam session_id. Reentregas de saída e restaurações devem
+        passar o par original, inclusive quando a decisão foi tomada sem canal.
+        """
+        gid = int(guild_id)
+        channel = max(0, int(channel_id or 0))
+        if channel:
+            if session_id is None:
+                session_id = uuid.uuid4().hex
+            if not isinstance(session_id, str) or not session_id.strip():
+                raise ValueError("Identidade de sessão de voz inválida")
+            update = {"$set": {_VOICE_CHANNEL: channel, _VOICE_SESSION: session_id}}
         else:
-            doc.pop("tts_voice_channel_id", None)
-        await self._save_guild_doc(guild_id, doc)
+            # O zero tem precedência até sobre um legado inserido depois da saída.
+            update = {"$set": {_VOICE_CHANNEL: 0}, "$unset": {_VOICE_SESSION: ""}}
+            if expected_session is _UNSPECIFIED and gid in self.guild_cache:
+                expected_session = self.get_tts_voice_session(gid)
+
+        lock = self._guild_write_locks.setdefault(gid, asyncio.Lock())
+        async with lock:
+            applied = await self._write_voice_session(gid, channel, update, expected_session)
+            await self.reload_guild_cache(gid)
+            return applied
+
+    async def _write_voice_session(self, gid, channel, update, expected):
+        identity = {"type": "guild", "guild_id": gid}
+        if channel and expected is _UNSPECIFIED:
+            await self.coll.update_one(identity, update, upsert=True)
+            return True
+
+        # O filtro da voz é independente das revisões do painel. Nunca repetir
+        # um conflito trocando a sessão esperada pela que acabou de entrar.
+        if expected is not _UNSPECIFIED and expected is not None and expected[1] is not None:
+            if not isinstance(expected[1], str) or not expected[1]:
+                raise ValueError("Identidade de sessão de voz inválida")
+            query = {**identity, _VOICE_CHANNEL: int(expected[0]), _VOICE_SESSION: expected[1]}
+        else:
+            # Na primeira escrita, o canal pode vir de um documento sem tipo.
+            # Uma inserção simultânea da guild tipada nunca pode ser sobrescrita.
+            typed, legacy = await self._guild_sources(gid)
+            current = _voice_session({**legacy, **(typed or {})})
+            if expected is _UNSPECIFIED:
+                # A chamada antiga sem cache só pode remover um registro sem
+                # identidade. Nunca adotar uma sessão nova para apagá-la.
+                if current and current[1] is not None:
+                    return False
+                expected = current
+            if current != expected or (not channel and current is None):
+                return False
+            if typed is None:
+                result = await self.coll.update_one(
+                    identity, {"$setOnInsert": update["$set"]}, upsert=True,
+                )
+                if result.upserted_id is not None:
+                    return True
+                # Outra configuração pode ter criado a guild sem alterar a
+                # sessão herdada. Manter a condição original na guild recém-criada.
+                typed, legacy = await self._guild_sources(gid)
+                if typed is None or _voice_session({**legacy, **typed}) != expected:
+                    return False
+            query = dict(identity)
+            for key in (_VOICE_CHANNEL, _VOICE_SESSION):
+                query[key] = typed.get(key, {"$exists": False})
+        result = await self.coll.update_one(query, update)
+        return bool(result.matched_count)
 
     def _invalidate_resolved_tts_cache(self, *, guild_id: int | None = None, user_id: int | None = None):
         if guild_id is None and user_id is None:
@@ -329,11 +755,8 @@ class SettingsDB:
         return True
 
     async def set_gincana_enabled(self, guild_id: int, value: bool):
-        doc = self._get_guild_doc(guild_id)
         enabled = bool(value)
-        doc["gincana_enabled"] = enabled
-        doc["anti_mzk_enabled"] = enabled
-        await self._save_guild_doc(guild_id, doc)
+        await self._save_guild_doc(guild_id, {"gincana_enabled": enabled, "anti_mzk_enabled": enabled})
 
     def get_gincana_input_mode(self, guild_id: int) -> str:
         g = self.guild_cache.get(int(guild_id), {}) or {}
@@ -344,9 +767,7 @@ class SettingsDB:
         mode = str(value or "triggers").strip().casefold()
         if mode not in {"triggers", "commands"}:
             mode = "triggers"
-        doc = self._get_guild_doc(int(guild_id))
-        doc["gincana_input_mode"] = mode
-        await self._save_guild_doc(int(guild_id), doc)
+        await self._save_guild_doc(int(guild_id), {"gincana_input_mode": mode})
 
     def get_gincana_channel_id(self, guild_id: int) -> int:
         g = self.guild_cache.get(int(guild_id), {}) or {}
@@ -360,12 +781,10 @@ class SettingsDB:
             parsed = max(0, int(channel_id or 0))
         except (TypeError, ValueError):
             parsed = 0
-        doc = self._get_guild_doc(int(guild_id))
         if parsed:
-            doc["gincana_channel_id"] = parsed
+            await self._save_guild_doc(int(guild_id), {"gincana_channel_id": parsed})
         else:
-            doc.pop("gincana_channel_id", None)
-        await self._save_guild_doc(int(guild_id), doc)
+            await self._save_guild_doc(int(guild_id), {}, unset=("gincana_channel_id",))
 
     def get_gincana_role_ids(self, guild_id: int) -> list[int]:
         g = self.guild_cache.get(guild_id, {})
@@ -381,27 +800,21 @@ class SettingsDB:
         return result
 
     async def add_gincana_role_id(self, guild_id: int, role_id: int) -> bool:
-        doc = self._get_guild_doc(guild_id)
         role_ids = self.get_gincana_role_ids(guild_id)
         role_id = int(role_id)
         if role_id in role_ids:
             return False
         role_ids.append(role_id)
-        doc["gincana_role_ids"] = role_ids
-        doc["anti_mzk_role_ids"] = role_ids
-        await self._save_guild_doc(guild_id, doc)
+        await self._save_guild_doc(guild_id, {"gincana_role_ids": role_ids, "anti_mzk_role_ids": role_ids})
         return True
 
     async def remove_gincana_role_id(self, guild_id: int, role_id: int) -> bool:
-        doc = self._get_guild_doc(guild_id)
         role_ids = self.get_gincana_role_ids(guild_id)
         role_id = int(role_id)
         if role_id not in role_ids:
             return False
         new_role_ids = [rid for rid in role_ids if rid != role_id]
-        doc["gincana_role_ids"] = new_role_ids
-        doc["anti_mzk_role_ids"] = new_role_ids
-        await self._save_guild_doc(guild_id, doc)
+        await self._save_guild_doc(guild_id, {"gincana_role_ids": new_role_ids, "anti_mzk_role_ids": new_role_ids})
         return True
 
     def get_gincana_staff_role_id(self, guild_id: int) -> int:
@@ -412,14 +825,11 @@ class SettingsDB:
             return 0
 
     async def set_gincana_staff_role_id(self, guild_id: int, role_id: int | None):
-        doc = self._get_guild_doc(guild_id)
         try:
             parsed = max(0, int(role_id or 0))
         except Exception:
             parsed = 0
-        doc["gincana_staff_role_id"] = parsed
-        doc["anti_mzk_staff_role_id"] = parsed
-        await self._save_guild_doc(guild_id, doc)
+        await self._save_guild_doc(guild_id, {"gincana_staff_role_id": parsed, "anti_mzk_staff_role_id": parsed})
 
     def get_gincana_focus_map(self, guild_id: int) -> Dict[int, int]:
         return dict(self._get_modo_censura_focus_map(guild_id))
@@ -491,50 +901,30 @@ class SettingsDB:
                     result[effect_name][str(user_id)] = cleaned
         return result
 
-    async def set_gincana_timed_effect(self, guild_id: int, effect_name: str, key: str, record: Dict[str, Any]):
-        doc = self._get_guild_doc(int(guild_id))
-        effects = doc.get("gincana_timed_effects", {}) or {}
-        if not isinstance(effects, dict):
-            effects = {}
-
+    @staticmethod
+    def _gincana_effect_path(effect_name: str, key: str) -> str | None:
         effect_name = str(effect_name or "").strip()
-        if effect_name not in {"pica", "dj", "rola"}:
-            return
+        key = str(key)
+        if effect_name not in {"pica", "dj", "rola"} or not key or "." in key or key.startswith("$") or "\x00" in key:
+            return None
+        return f"gincana_timed_effects.{effect_name}.{key}"
 
-        bucket = effects.get(effect_name, {}) or {}
-        if not isinstance(bucket, dict):
-            bucket = {}
-        bucket[str(key)] = dict(record or {})
-        effects[effect_name] = bucket
-        doc["gincana_timed_effects"] = effects
-        await self._save_guild_doc(int(guild_id), doc)
+    async def set_gincana_timed_effect(self, guild_id: int, effect_name: str, key: str, record: Dict[str, Any]):
+        path = self._gincana_effect_path(effect_name, key)
+        if path:
+            await self._save_guild_doc(int(guild_id), {path: dict(record or {})})
 
     async def remove_gincana_timed_effect(self, guild_id: int, effect_name: str, key: str):
-        doc = self._get_guild_doc(int(guild_id))
-        effects = doc.get("gincana_timed_effects", {}) or {}
-        if not isinstance(effects, dict):
-            effects = {}
-
-        effect_name = str(effect_name or "").strip()
-        bucket = effects.get(effect_name, {}) or {}
-        if isinstance(bucket, dict):
-            bucket.pop(str(key), None)
-            effects[effect_name] = bucket
-
-        if all(not (v or {}) for v in effects.values() if isinstance(v, dict)):
-            doc.pop("gincana_timed_effects", None)
-        else:
-            doc["gincana_timed_effects"] = effects
-        await self._save_guild_doc(int(guild_id), doc)
+        path = self._gincana_effect_path(effect_name, key)
+        if path:
+            await self._save_guild_doc(int(guild_id), {}, unset=(path,))
 
     def anti_mzk_enabled(self, guild_id: int) -> bool:
         g = self.guild_cache.get(guild_id, {})
         return bool(g.get("anti_mzk_enabled", True))
 
     async def set_anti_mzk_enabled(self, guild_id: int, value: bool):
-        doc = self._get_guild_doc(guild_id)
-        doc["anti_mzk_enabled"] = bool(value)
-        await self._save_guild_doc(guild_id, doc)
+        await self._save_guild_doc(guild_id, {"anti_mzk_enabled": bool(value)})
 
     def get_anti_mzk_role_ids(self, guild_id: int) -> list[int]:
         g = self.guild_cache.get(guild_id, {})
@@ -548,7 +938,6 @@ class SettingsDB:
         return result
 
     async def add_anti_mzk_role_id(self, guild_id: int, role_id: int) -> bool:
-        doc = self._get_guild_doc(guild_id)
         role_ids = self.get_anti_mzk_role_ids(guild_id)
 
         role_id = int(role_id)
@@ -556,20 +945,17 @@ class SettingsDB:
             return False
 
         role_ids.append(role_id)
-        doc["anti_mzk_role_ids"] = role_ids
-        await self._save_guild_doc(guild_id, doc)
+        await self._save_guild_doc(guild_id, {"anti_mzk_role_ids": role_ids})
         return True
 
     async def remove_anti_mzk_role_id(self, guild_id: int, role_id: int) -> bool:
-        doc = self._get_guild_doc(guild_id)
         role_ids = self.get_anti_mzk_role_ids(guild_id)
 
         role_id = int(role_id)
         if role_id not in role_ids:
             return False
 
-        doc["anti_mzk_role_ids"] = [rid for rid in role_ids if rid != role_id]
-        await self._save_guild_doc(guild_id, doc)
+        await self._save_guild_doc(guild_id, {"anti_mzk_role_ids": [rid for rid in role_ids if rid != role_id]})
         return True
 
     def get_anti_mzk_staff_role_id(self, guild_id: int) -> int:
@@ -580,39 +966,30 @@ class SettingsDB:
             return 0
 
     async def set_anti_mzk_staff_role_id(self, guild_id: int, role_id: int | None):
-        doc = self._get_guild_doc(guild_id)
         try:
-            doc["anti_mzk_staff_role_id"] = max(0, int(role_id or 0))
+            parsed = max(0, int(role_id or 0))
         except Exception:
-            doc["anti_mzk_staff_role_id"] = 0
-        await self._save_guild_doc(guild_id, doc)
+            parsed = 0
+        await self._save_guild_doc(guild_id, {"anti_mzk_staff_role_id": parsed})
 
 
     def _get_modo_censura_focus_map(self, guild_id: int) -> Dict[int, int]:
         g = self.guild_cache.get(guild_id, {})
         raw = g.get("modo_censura_focus_users", {}) or {}
         cleaned: Dict[int, int] = {}
-        changed = False
 
         for key, value in raw.items():
             try:
                 uid = int(key)
             except (TypeError, ValueError):
-                changed = True
                 continue
 
             try:
                 stored_value = int(value)
             except (TypeError, ValueError):
                 stored_value = 1
-                changed = True
 
             cleaned[uid] = max(1, stored_value)
-
-        if changed:
-            doc = self._get_guild_doc(guild_id)
-            doc["modo_censura_focus_users"] = {str(uid): stored for uid, stored in cleaned.items()}
-            self.guild_cache[guild_id] = doc
 
         return cleaned
 
@@ -621,7 +998,6 @@ class SettingsDB:
 
     async def toggle_modo_censura_focus_users(self, guild_id: int, user_ids: list[int]) -> tuple[list[int], list[int], Dict[int, int]]:
         current = self._get_modo_censura_focus_map(guild_id)
-        doc = self._get_guild_doc(guild_id)
         added: list[int] = []
         removed: list[int] = []
 
@@ -638,18 +1014,17 @@ class SettingsDB:
                 current[uid] = 1
                 added.append(uid)
 
-        doc["modo_censura_focus_users"] = {str(uid): stored for uid, stored in current.items()}
-        await self._save_guild_doc(guild_id, doc)
+        if added or removed:
+            updates = {f"modo_censura_focus_users.{uid}": current[uid] for uid in added if uid in current}
+            unset = tuple(f"modo_censura_focus_users.{uid}" for uid in dict.fromkeys(removed) if uid not in current)
+            await self._save_guild_doc(guild_id, updates, unset=unset)
         return added, removed, dict(current)
 
     async def clear_modo_censura_focus_users(self, guild_id: int) -> Dict[int, int]:
-        doc = self._get_guild_doc(guild_id)
-        doc["modo_censura_focus_users"] = {}
-        await self._save_guild_doc(guild_id, doc)
+        await self._save_guild_doc(guild_id, {"modo_censura_focus_users": {}})
         return {}
 
     async def set_modo_censura_focus_users(self, guild_id: int, user_ids: list[int]) -> Dict[int, int]:
-        doc = self._get_guild_doc(guild_id)
         cleaned: Dict[int, int] = {}
         for raw_uid in user_ids or []:
             try:
@@ -659,8 +1034,7 @@ class SettingsDB:
             if uid <= 0:
                 continue
             cleaned[uid] = 1
-        doc["modo_censura_focus_users"] = {str(uid): stored for uid, stored in cleaned.items()}
-        await self._save_guild_doc(guild_id, doc)
+        await self._save_guild_doc(guild_id, {"modo_censura_focus_users": {str(uid): stored for uid, stored in cleaned.items()}})
         return dict(cleaned)
 
     def get_modo_censura_focus_sync_groups(self, guild_id: int) -> list[list[int]]:
@@ -733,13 +1107,11 @@ class SettingsDB:
 
         cleaned = [sorted(group) for group in remaining if len(group) >= 2]
         cleaned.sort(key=lambda group: (group[0], len(group), group))
-        doc = self._get_guild_doc(guild_id)
-        doc["modo_censura_focus_sync_groups"] = cleaned
-        await self._save_guild_doc(guild_id, doc)
+        await self._save_guild_doc(guild_id, {"modo_censura_focus_sync_groups": cleaned})
         return sorted(merged)
 
     def _tts_access_rules(self, guild_id: int) -> dict[str, Any]:
-        stored = self._get_guild_doc(guild_id).get("tts_access")
+        stored = self.guild_cache.get(guild_id, {}).get("tts_access")
         stored = stored if isinstance(stored, dict) else {}
         raw_ids = stored.get("ignored_ids")
         ignored_ids = set()
@@ -762,7 +1134,7 @@ class SettingsDB:
         await self.coll.update_one({"type": "guild", "guild_id": guild_id}, {"$set": updates}, upsert=True)
         doc = self._get_guild_doc(guild_id)
         doc.update(updates)
-        self.guild_cache[guild_id] = doc
+        self.guild_cache[guild_id] = dict(doc)
 
     async def set_tts_voice_required(self, guild_id: int, required: bool) -> None:
         async with self._tts_access_lock:
@@ -808,12 +1180,8 @@ class SettingsDB:
             "ttv_pitch_semitones": str(tts.get("ttv_pitch_semitones", "") if tts.get("ttv_pitch_semitones") is not None else ""),
             "ttv_speech_rate": str(tts.get("ttv_speech_rate", "") if tts.get("ttv_speech_rate") is not None else ""),
             "teto_pitch_semitones": str(tts.get("teto_pitch_semitones", "") if tts.get("teto_pitch_semitones") is not None else ""),
-            "bot_prefix": str(g.get("bot_prefix", "_") or "_"),
+            **_guild_prefixes(g),
             "tts_prefix": str(g.get("tts_prefix", ",") or ","),
-            "atts_prefix": str(g.get("atts_prefix", getattr(config, "TTS_ATTS_PREFIX", "%")) or getattr(config, "TTS_ATTS_PREFIX", "%")),
-            "teto_prefix": str(g.get("teto_prefix", getattr(config, "TTS_TETO_PREFIX", "'")) or getattr(config, "TTS_TETO_PREFIX", "'")),
-            "gtts_prefix": str(g.get("gtts_prefix", g.get("tts_prefix", ".")) or "."),
-            "edge_prefix": str(g.get("edge_prefix", ",") or ","),
             "speech_limit_seconds": int(g.get("speech_limit_seconds", 30) or 30),
             "announce_author": bool(g.get("announce_author_enabled", False)),
             "auto_leave": True,
@@ -852,9 +1220,16 @@ class SettingsDB:
         auto_leave: Optional[bool] = None,
         ignored_tts_role_id: Optional[int] = None,
         ignored_tts_role_enabled: Optional[bool] = None,
+        migrate_gtts_from: str | _GttsMigration | None = None,
     ):
-        doc = self._get_guild_doc(guild_id)
-        tts = doc.get("tts_defaults", {}) or {}
+        """Aplicar só os ajustes informados.
+
+        migrate_gtts_from identifica a escolha da abertura do modal simples
+        ou o símbolo a migrar nas chamadas legadas.
+        Ao pedir somente a migração, retorna se houve mudança confirmada.
+        """
+        doc = {}
+        tts = {}
 
         if enabled is not None:
             doc["tts_enabled"] = bool(enabled)
@@ -913,9 +1288,8 @@ class SettingsDB:
         if ignored_tts_role_enabled is not None:
             doc["ignored_tts_role_enabled"] = bool(ignored_tts_role_enabled)
 
-        doc["tts_defaults"] = tts
-        self._invalidate_resolved_tts_cache(guild_id=guild_id)
-        await self._save_guild_doc(guild_id, doc)
+        doc.update({f"tts_defaults.{name}": value for name, value in tts.items()})
+        return await self._save_guild_doc(guild_id, doc, migrate_gtts_from=migrate_gtts_from)
 
     def get_ignored_tts_role_id(self, guild_id: int) -> int:
         g = self.guild_cache.get(guild_id, {})
@@ -932,19 +1306,17 @@ class SettingsDB:
         return bool(g.get("ignored_tts_role_enabled", False))
 
     async def set_ignored_tts_role_id(self, guild_id: int, role_id: int | None):
-        doc = self._get_guild_doc(guild_id)
         try:
-            doc["ignored_tts_role_id"] = max(0, int(role_id or 0))
+            parsed = max(0, int(role_id or 0))
         except Exception:
-            doc["ignored_tts_role_id"] = 0
-        if doc["ignored_tts_role_id"] > 0:
-            doc["ignored_tts_role_enabled"] = True
-        await self._save_guild_doc(guild_id, doc)
+            parsed = 0
+        updates = {"ignored_tts_role_id": parsed}
+        if parsed > 0:
+            updates["ignored_tts_role_enabled"] = True
+        await self._save_guild_doc(guild_id, updates)
 
     async def set_ignored_tts_role_enabled(self, guild_id: int, enabled: bool):
-        doc = self._get_guild_doc(guild_id)
-        doc["ignored_tts_role_enabled"] = bool(enabled)
-        await self._save_guild_doc(guild_id, doc)
+        await self._save_guild_doc(guild_id, {"ignored_tts_role_enabled": bool(enabled)})
 
 
     def get_voice_moderation_settings(self, guild_id: int) -> Dict[str, Any]:
@@ -985,62 +1357,26 @@ class SettingsDB:
         cooldown_seconds: Optional[float] = None,
         max_intensity: Optional[int] = None,
     ):
-        doc = self._get_guild_doc(guild_id)
-        current = self.get_voice_moderation_settings(guild_id)
-        data = doc.get("voice_moderation", {}) or {}
-
+        updates: Dict[str, Any] = {}
         if enabled is not None:
-            data["enabled"] = bool(enabled)
-        else:
-            data.setdefault("enabled", bool(current.get("enabled", False)))
-
+            updates["voice_moderation.enabled"] = bool(enabled)
         if disconnect_enabled is not None:
-            data["disconnect_enabled"] = bool(disconnect_enabled)
-        else:
-            data.setdefault("disconnect_enabled", bool(current.get("disconnect_enabled", True)))
-
-        if threshold_rms is not None:
+            updates["voice_moderation.disconnect_enabled"] = bool(disconnect_enabled)
+        for name, value, convert, minimum, maximum in (
+            ("threshold_rms", threshold_rms, int, 500, 30000),
+            ("hits_to_trigger", hits_to_trigger, int, 1, 20),
+            ("window_seconds", window_seconds, float, 0.2, 10.0),
+            ("cooldown_seconds", cooldown_seconds, float, 1.0, 600.0),
+            ("max_intensity", max_intensity, int, 3000, 32768),
+        ):
+            if value is None:
+                continue
             try:
-                data["threshold_rms"] = max(500, min(30000, int(threshold_rms)))
-            except Exception:
-                data["threshold_rms"] = int(current.get("threshold_rms", 4500) or 4500)
-        else:
-            data.setdefault("threshold_rms", int(current.get("threshold_rms", 4500) or 4500))
-
-        if hits_to_trigger is not None:
-            try:
-                data["hits_to_trigger"] = max(1, min(20, int(hits_to_trigger)))
-            except Exception:
-                data["hits_to_trigger"] = int(current.get("hits_to_trigger", 3) or 3)
-        else:
-            data.setdefault("hits_to_trigger", int(current.get("hits_to_trigger", 3) or 3))
-
-        if window_seconds is not None:
-            try:
-                data["window_seconds"] = max(0.2, min(10.0, float(window_seconds)))
-            except Exception:
-                data["window_seconds"] = float(current.get("window_seconds", 1.2) or 1.2)
-        else:
-            data.setdefault("window_seconds", float(current.get("window_seconds", 1.2) or 1.2))
-
-        if cooldown_seconds is not None:
-            try:
-                data["cooldown_seconds"] = max(1.0, min(600.0, float(cooldown_seconds)))
-            except Exception:
-                data["cooldown_seconds"] = float(current.get("cooldown_seconds", 12.0) or 12.0)
-        else:
-            data.setdefault("cooldown_seconds", float(current.get("cooldown_seconds", 12.0) or 12.0))
-
-        if max_intensity is not None:
-            try:
-                data["max_intensity"] = max(3000, min(32768, int(max_intensity)))
-            except Exception:
-                data["max_intensity"] = int(current.get("max_intensity", 11752) or 11752)
-        else:
-            data.setdefault("max_intensity", int(current.get("max_intensity", 11752) or 11752))
-
-        doc["voice_moderation"] = data
-        await self._save_guild_doc(guild_id, doc)
+                updates[f"voice_moderation.{name}"] = max(minimum, min(maximum, convert(value)))
+            except (TypeError, ValueError, OverflowError):
+                continue
+        if updates:
+            await self._save_guild_doc(guild_id, updates)
 
     async def set_voice_moderation_enabled(self, guild_id: int, value: bool):
         await self.update_voice_moderation_settings(guild_id, enabled=bool(value))
@@ -1726,22 +2062,22 @@ def get_weekly_points_leaderboard(self, guild_id: int, *, limit: int = 10) -> li
         role_id: Optional[int] = None,
         role_was_mentionable: Optional[bool] = None,
     ):
-        doc = self._get_guild_doc(guild_id)
-        cooldown = doc.get("role_cooldown", {}) or {}
-        cooldown["active"] = bool(active)
+        updates: Dict[str, Any] = {"role_cooldown.active": bool(active)}
         if ends_at is not None:
-            cooldown["ends_at"] = ends_at
+            updates["role_cooldown.ends_at"] = ends_at
         if role_id is not None:
-            cooldown["role_id"] = int(role_id)
+            updates["role_cooldown.role_id"] = int(role_id)
         if role_was_mentionable is not None:
-            cooldown["role_was_mentionable"] = bool(role_was_mentionable)
-        doc["role_cooldown"] = cooldown
-        await self._save_guild_doc(guild_id, doc)
+            updates["role_cooldown.role_was_mentionable"] = bool(role_was_mentionable)
+        await self._save_guild_doc(guild_id, updates)
 
     async def clear_role_cooldown(self, guild_id: int):
-        doc = self._get_guild_doc(guild_id)
-        doc["role_cooldown"] = {"active": False, "ends_at": "", "role_id": 0, "role_was_mentionable": None}
-        await self._save_guild_doc(guild_id, doc)
+        await self._save_guild_doc(guild_id, {
+            "role_cooldown.active": False,
+            "role_cooldown.ends_at": "",
+            "role_cooldown.role_id": 0,
+            "role_cooldown.role_was_mentionable": None,
+        })
 
     @staticmethod
     def utcnow_iso() -> str:
@@ -2340,14 +2676,13 @@ async def _settingsdb_schedule_chip_season_reset(self, guild_id: int, *, reset_a
     state = self.get_chip_season_state(guild_id)
     if bool(state.get("active", False)) and float(state.get("reset_at", 0.0) or 0.0) > time.time():
         return False, state
-    doc = self._get_guild_doc(guild_id)
-    doc["chip_season"] = max(1, int(doc.get("chip_season", 1) or 1))
-    doc["chip_season_reset_active"] = True
-    doc["chip_season_reset_executing"] = False
-    doc["chip_season_reset_at"] = float(reset_at or 0)
-    doc["chip_season_reset_triggered_at"] = float(time.time())
-    doc["chip_season_reset_triggered_by"] = int(triggered_by or 0)
-    await self._save_guild_doc(guild_id, doc)
+    await self._save_guild_doc(guild_id, {
+        "chip_season_reset_active": True,
+        "chip_season_reset_executing": False,
+        "chip_season_reset_at": float(reset_at or 0),
+        "chip_season_reset_triggered_at": float(time.time()),
+        "chip_season_reset_triggered_by": int(triggered_by or 0),
+    })
     return True, self.get_chip_season_state(guild_id)
 
 async def _settingsdb_try_acquire_chip_season_reset_lock(self, guild_id: int, *, now: float | None = None) -> bool:
@@ -2366,7 +2701,7 @@ async def _settingsdb_try_acquire_chip_season_reset_lock(self, guild_id: int, *,
     if getattr(result, "modified_count", 0):
         doc = self._get_guild_doc(guild_id)
         doc["chip_season_reset_executing"] = True
-        self.guild_cache[guild_id] = doc
+        self.guild_cache[guild_id] = dict(doc)
         return True
     return False
 
@@ -2433,14 +2768,15 @@ async def _settingsdb_complete_chip_season_reset(self, guild_id: int, *, execute
     executed = float(executed_at or time.time())
     doc = self._get_guild_doc(guild_id)
     next_season = max(1, int(doc.get("chip_season", 1) or 1)) + 1
-    doc["chip_season"] = next_season
-    doc["chip_season_reset_active"] = False
-    doc["chip_season_reset_executing"] = False
-    doc["chip_season_reset_at"] = 0.0
-    doc["chip_season_reset_triggered_at"] = 0.0
-    doc["chip_season_reset_triggered_by"] = 0
-    doc["chip_season_last_reset_at"] = executed
-    await self._save_guild_doc(guild_id, doc)
+    await self._save_guild_doc(guild_id, {
+        "chip_season": next_season,
+        "chip_season_reset_active": False,
+        "chip_season_reset_executing": False,
+        "chip_season_reset_at": 0.0,
+        "chip_season_reset_triggered_at": 0.0,
+        "chip_season_reset_triggered_by": 0,
+        "chip_season_last_reset_at": executed,
+    })
     return int(next_season)
 
 SettingsDB.get_chip_season_state = _settingsdb_get_chip_season_state
@@ -2673,9 +3009,7 @@ def _settingsdb_get_color_roles_config(self, guild_id: int) -> Dict[str, Any]:
 
 
 async def _settingsdb_set_color_roles_config(self, guild_id: int, config: Dict[str, Any]):
-    doc = self._get_guild_doc(guild_id)
-    doc["color_roles"] = deepcopy(config)
-    await self._save_guild_doc(guild_id, doc)
+    await self._save_guild_doc(guild_id, {"color_roles": deepcopy(config)})
 
 
 SettingsDB.get_color_roles_config = _settingsdb_get_color_roles_config
@@ -2736,9 +3070,7 @@ def _settingsdb_get_role_icons_config(self, guild_id: int) -> Dict[str, Any]:
 
 
 async def _settingsdb_set_role_icons_config(self, guild_id: int, config: Dict[str, Any]):
-    doc = self._get_guild_doc(int(guild_id))
-    doc["role_icons"] = deepcopy(config)
-    await self._save_guild_doc(int(guild_id), doc)
+    await self._save_guild_doc(int(guild_id), {"role_icons": deepcopy(config)})
 
 
 SettingsDB.get_role_icons_config = _settingsdb_get_role_icons_config
@@ -2954,9 +3286,7 @@ def _settingsdb_get_forms_config(self, guild_id: int) -> Dict[str, Any]:
 
 
 async def _settingsdb_set_forms_config(self, guild_id: int, config: Dict[str, Any]):
-    doc = self._get_guild_doc(guild_id)
-    doc["forms"] = deepcopy(config)
-    await self._save_guild_doc(guild_id, doc)
+    await self._save_guild_doc(guild_id, {"forms": deepcopy(config)})
 
 
 SettingsDB.get_forms_config = _settingsdb_get_forms_config
@@ -3138,13 +3468,12 @@ def _settingsdb_get_tickets_config(self, guild_id: int) -> Dict[str, Any]:
 
 
 async def _settingsdb_set_tickets_config(self, guild_id: int, config: Dict[str, Any]):
-    doc = self._get_guild_doc(guild_id)
     try:
         from cogs.tickets.utils import sanitize_config
-        doc["tickets"] = sanitize_config(config)
+        tickets = sanitize_config(config)
     except Exception:
-        doc["tickets"] = deepcopy(config)
-    await self._save_guild_doc(guild_id, doc)
+        tickets = deepcopy(config)
+    await self._save_guild_doc(guild_id, {"tickets": tickets})
 
 
 SettingsDB.get_tickets_config = _settingsdb_get_tickets_config
@@ -3218,7 +3547,7 @@ async def _settingsdb_set_antibot_config(self, guild_id: int, config: Dict[str, 
     doc["type"] = "guild"
     doc["guild_id"] = guild_id
     doc["antibot"] = normalized
-    self.guild_cache[guild_id] = doc
+    self.guild_cache[guild_id] = dict(doc)
 
 
 SettingsDB.get_antibot_config = _settingsdb_get_antibot_config

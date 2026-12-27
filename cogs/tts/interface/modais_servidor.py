@@ -22,6 +22,10 @@ from .operacoes_painel import salvar_atualizacoes_modal_tts
 
 
 class ModalPrefixosServidor(discord.ui.Modal, title="Prefixos do servidor"):
+    _rotulos = {
+        "bot_prefix": "bot", "atts_prefix": "Piper", "teto_prefix": "TTV",
+        "gtts_prefix": "gTTS", "edge_prefix": "Edge",
+    }
     bot_prefix = discord.ui.TextInput(label="Prefixo do bot", placeholder="Ex.: _", required=True, max_length=8)
     atts_prefix = discord.ui.TextInput(label="Prefixo do Piper", placeholder="Ex.: %", required=True, max_length=8)
     teto_prefix = discord.ui.TextInput(label="Prefixo do TTV", placeholder="Ex.: '", required=True, max_length=8)
@@ -35,9 +39,9 @@ class ModalPrefixosServidor(discord.ui.Modal, title="Prefixos do servidor"):
         guild_id = int(getattr(panel_message, "guild", None).id) if getattr(panel_message, "guild", None) else 0
         try:
             db = cog._get_db()
-            defaults = db.get_guild_tts_defaults(guild_id) if db is not None and guild_id else {}
+            defaults = db.get_guild_tts_defaults(guild_id) if db is not None and guild_id else None
         except Exception:
-            defaults = {}
+            defaults = None
         bot_prefix = str((defaults or {}).get("bot_prefix") or getattr(config, "PREFIX", "_") or "_")[:8]
         atts_prefix = str((defaults or {}).get("atts_prefix") or getattr(config, "TTS_ATTS_PREFIX", "%") or "%")[:8]
         teto_prefix = str((defaults or {}).get("teto_prefix") or getattr(config, "TTS_TETO_PREFIX", "'") or "'")[:8]
@@ -47,38 +51,42 @@ class ModalPrefixosServidor(discord.ui.Modal, title="Prefixos do servidor"):
         # O modal já abre com um valor migrável, sem exigir que a staff descubra
         # manualmente por que uma configuração histórica ficou inválida.
         occupied = {bot_prefix, atts_prefix, teto_prefix, edge_prefix}
+        self._migrar_gtts_de = None
         if not gtts_prefix or gtts_prefix in occupied:
+            self._migrar_gtts_de = gtts_prefix
             gtts_prefix = next((candidate for candidate in (".", "!", ";", "~", "?") if candidate not in occupied), ".")
         self.bot_prefix.default = bot_prefix
         self.atts_prefix.default = atts_prefix
         self.teto_prefix.default = teto_prefix
         self.gtts_prefix.default = gtts_prefix
         self.edge_prefix.default = edge_prefix
+        # Guardar o que a pessoa viu, inclusive a sugestão de migração.
+        # O cache pode ter sido renovado enquanto o formulário ficou aberto.
+        # SettingsDB fornece os cinco valores. Leitores antigos que omitem
+        # chaves continuam permitindo inicializá-las no primeiro envio.
+        self._iniciais = {
+            key: getattr(self, key).default for key in self._rotulos
+            if defaults is None or key in defaults
+        }
 
     async def on_submit(self, interaction: discord.Interaction):
-        values = {
-            "bot_prefix": valor_item(self.bot_prefix)[:8],
-            "atts_prefix": valor_item(self.atts_prefix)[:8],
-            "teto_prefix": valor_item(self.teto_prefix)[:8],
-            "gtts_prefix": valor_item(self.gtts_prefix)[:8],
-            "edge_prefix": valor_item(self.edge_prefix)[:8],
-        }
-        valid, validation_error = validate_prefix_values(**values)
-        if not valid:
-            await interaction.response.send_message(
-                embed=self.cog._make_embed("Prefixo inválido", validation_error, ok=False),
-                ephemeral=True,
-            )
-            return
-        updates = dict(values)
-        updates["tts_prefix"] = values["gtts_prefix"]
-        parts = [
-            f"bot: {values['bot_prefix']}",
-            f"Piper: {values['atts_prefix']}",
-            f"TTV: {values['teto_prefix']}",
-            f"gTTS: {values['gtts_prefix']}",
-            f"Edge: {values['edge_prefix']}",
-        ]
+        values = {key: valor_item(getattr(self, key))[:8] for key in self._rotulos}
+        updates = {k: v for k, v in values.items() if v != self._iniciais.get(k)}
+        # O campo vazio deve ser recusado antes que o setter aplique um padrão.
+        # Na edição parcial só o banco conhece os demais prefixos atuais.
+        if not all(values.values()) or len(updates) == len(values):
+            valid, validation_error = validate_prefix_values(**values)
+            if not valid:
+                await interaction.response.send_message(
+                    embed=self.cog._make_embed("Prefixo inválido", validation_error, ok=False),
+                    ephemeral=True,
+                )
+                return
+        parts = [f"{self._rotulos[k]} `{v}`" for k, v in updates.items()]
+        if "gtts_prefix" in updates:
+            updates["tts_prefix"] = values["gtts_prefix"]
+        elif self._migrar_gtts_de is not None:
+            updates["migrate_gtts_from"] = self._migrar_gtts_de
         await salvar_atualizacoes_modal_tts(
             self.cog,
             interaction,
@@ -86,7 +94,7 @@ class ModalPrefixosServidor(discord.ui.Modal, title="Prefixos do servidor"):
             server=True,
             updates=updates,
             success_title="Prefixos atualizados",
-            success_description="Salvo: " + ", ".join(parts) + ".",
+            success_description=", ".join(parts) if parts else "Prefixo legado do gTTS atualizado.",
         )
 
 

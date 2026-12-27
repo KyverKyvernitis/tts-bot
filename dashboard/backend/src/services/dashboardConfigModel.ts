@@ -92,7 +92,7 @@ export function planDashboardUpdates(docs: DashboardDocs, updates: Record<string
       throw error;
     }
   }
-  if (saved.some((fieldId) => DASHBOARD_PREFIX_FIELD_IDS.has(fieldId))) validateDashboardPrefixes(docs.guild);
+  if (saved.some((fieldId) => DASHBOARD_PREFIX_FIELD_IDS.has(fieldId))) validateDashboardPrefixes(docs.guild, saved);
   if (saved.includes("general.timezone")) changedSections.add("birthday");
   if (saved.includes("color_roles.panel_layout")) {
     const layout = normalizeColorPanelLayout(getPath(docs.guild, "color_roles.panel_layout"));

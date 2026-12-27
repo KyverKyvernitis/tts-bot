@@ -13,6 +13,7 @@ import discord
 
 from . import emojis, foruns, onboarding
 from .comparacao import (
+    ADMIN,
     ORDEM,
     Mudanca,
     Plano,
@@ -25,11 +26,15 @@ from .comparacao import (
 from .estado import Aviso, Banco, Servidor
 from .hierarquia import OrdemCargos, faixa_cargos, hierarquia
 from .inventario import (
+    MANTER_ADMIN,
+    CargoProtegido,
     autorizar,
     capturar_acessos,
+    cargos_administrador,
     ler_par,
     montar,
     regras_canal,
+    separar_regras,
     url_midia,
     validar_exclusao,
 )
@@ -79,6 +84,11 @@ def motivo(erro, m=None):
     if isinstance(erro, Aviso):
         return str(erro)
     if isinstance(erro, discord.HTTPException):
+        if m and m.acao == "excluir" and m.item.tipo == "cargo":
+            if erro.code == 10011:
+                return "O cargo não existe mais no destino."
+            if erro.code == 50013:
+                return "O Discord recusou a exclusão deste cargo. Confira a hierarquia (50013)."
         if erro.code == 50024:
             if m and m.item.canal in (5, 13, 15):
                 return "O Discord recusou esse tipo de canal. Confira Comunidade no destino (50024)."
@@ -90,7 +100,7 @@ def motivo(erro, m=None):
             return "O Discord recusou os dados do item sem indicar o campo (50035)."
         if erro.code == 50013 or isinstance(erro, discord.Forbidden):
             if m and m.item.tipo == "cargo":
-                return "Dê Gerenciar cargos ao bot e deixe o cargo dele acima dos cargos vinculados."
+                return "A Osaka precisa da permissão Gerenciar cargos e de um cargo acima do alvo."
             if m and m.item.tipo == "topico":
                 return "Confira Enviar mensagens e Gerenciar tópicos no fórum de destino."
             return "Confira as permissões e a posição do cargo do bot."
@@ -139,7 +149,8 @@ async def _preparar(http, plano, m, mapa):
                     campos.pop(campo, None)
     foruns.preparar(plano, m, campos, mapa)
     if "permission_overwrites" in campos and m.acao == "editar":
-        campos["permission_overwrites"].extend(plano.destino.itens[m.alvo].locais)
+        alvo = plano.destino.itens[m.alvo]
+        campos["permission_overwrites"].extend(alvo.cargos_locais if plano.completo else alvo.locais)
     for campo in ("icon", "banner"):
         if campos.get(campo):
             url = url_midia(plano.origem.id, m.chave, m.item, campo)
@@ -208,6 +219,7 @@ def _confirmar_campos(plano, m, alvo, retorno):
     if item.canal == 15 and "available_tags" in m.campos:
         item.etiquetas = retorno.get("available_tags") or []
     adaptados = plano.adaptacoes(m)
+    acessos_confirmados = True
     for campo, valor in traduzir(m.dados, plano.mapa).items():
         parcial = "_parcial_" + campo
         plano.base[m.chave].pop(parcial, None)
@@ -216,6 +228,14 @@ def _confirmar_campos(plano, m, alvo, retorno):
             plano.outra_base[alvo][parcial] = True
         if campo == "available_tags":
             valor = foruns.definicoes(item.etiquetas)
+        if campo == "permission_overwrites" and plano.completo and not plano.so_estrutura:
+            # Um POST já confirmado mantém seu vínculo mesmo que a lista de
+            # acessos divirja. A próxima prévia oferece só a correção do canal.
+            regras, locais = separar_regras(retorno, destino.itens)
+            acessos_confirmados = (
+                "permission_overwrites" in retorno and regras == valor and locais == item.cargos_locais
+            )
+            valor, item.locais = regras, locais
         if campo in ("icon", "banner"):
             valor = retorno.get(campo)
             plano.base[m.chave]["_ok_" + campo] = campo not in adaptados
@@ -223,10 +243,11 @@ def _confirmar_campos(plano, m, alvo, retorno):
         item.dados[campo] = valor
         plano.base[m.chave][campo] = origem.itens[m.chave].dados[campo]
         plano.outra_base[alvo][campo] = valor
+    return acessos_confirmados
 
 
 def posicoes(plano: Plano, atual: Servidor, tipo: str):
-    """Ordena os pares nas vagas que eles já ocupam. Mantém os itens sem par nas suas vagas."""
+    """Ordena os cargos pela hierarquia e os canais pelas vagas de cada grupo."""
     if tipo == "cargo":
         movimento = OrdemCargos.iniciar(plano, atual).planejar(plano, atual)
         return movimento.dados if movimento else []
@@ -266,6 +287,7 @@ class Pedido:
     cargos: OrdemCargos | None = None
     perguntas: tuple[int, ...] = ()
     pendencia_onboarding: str = ""
+    acessos_confirmados: bool = True
 
 
 def _prioridade(m):
@@ -359,12 +381,27 @@ class Aplicacao:
         # Ordenar cargos ou canais não depende da rota de emojis nem da de sons.
         gid = int(p.destino.id)
         if tipo == "cargo":
-            _, guild, membro = await asyncio.gather(
-                autorizar(self.bot, p.origem.id, self.autor),
-                autorizar(self.bot, p.destino.id, self.autor),
-                self.bot.http.get_member(gid, self.bot.user.id),
+            origem, guild, membro_bot = await asyncio.gather(
+                autorizar(self.bot, p.origem.id, self.autor, http=self.http),
+                autorizar(self.bot, p.destino.id, self.autor, http=self.http),
+                self.http.get_member(gid, self.bot.user.id),
             )
-            return await self._ordenar_cargos(pedido, guild, membro)
+            if p.bots:
+                atuais = {str(r["id"]): r for r in origem["roles"]}
+                for k in p.bots:
+                    cargo = atuais.get(k)
+                    if (
+                        not cargo
+                        or str((cargo.get("tags") or {}).get("bot_id")) != p.origem.itens[k].bot_id
+                        or cargo["position"] != p.origem.itens[k].posicao
+                    ):
+                        raise Aviso("Os cargos de bots mudaram na origem. Confira a ordem em `_cmd push`.")
+            bots_locais = {p.destino.itens[k].bot_id for k in p.cargos_exclusivos} - {None}
+            if bots_locais and any(
+                str((r.get("tags") or {}).get("bot_id")) in bots_locais for r in origem["roles"]
+            ):
+                raise Aviso("Os cargos de bots mudaram na origem. Confira a ordem em `_cmd push`.")
+            return await self._ordenar_cargos(pedido, guild, membro_bot)
         guild = await autorizar(self.bot, p.destino.id, self.autor)
         membro = await self.bot.http.get_member(gid, self.bot.user.id)
         canais = await self.bot.http.get_all_guild_channels(gid)
@@ -377,12 +414,12 @@ class Aplicacao:
         depois = {d["id"]: d["position"] for d in mudancas}
         return atual, antes, depois
 
-    async def _ordenar_cargos(self, pedido, guild, membro):
+    async def _ordenar_cargos(self, pedido, guild, membro_bot):
         # Um passo por vez. O coordenador salva a sequência confirmada entre
         # passos e a fila normal trata cancelamento, reinício e HTTP 429.
         async def ler():
-            roles = await self.bot.http.get_roles(self.destino)
-            return montar(dict(guild, roles=roles), [], [], [], membro)
+            roles = await self.http.get_roles(self.destino)
+            return montar(dict(guild, roles=roles), [], [], [], membro_bot)
 
         atual = await ler()
         sequencia = hierarquia(atual)
@@ -408,9 +445,11 @@ class Aplicacao:
             return atual, {}, {}
         dados = movimento.dados
         logger.info(
-            "Push %s | ordem=cargos pares=%d corretos=%d desempate=%s destino_min=%d destino_max=%d enviar=%d",
+            "Push %s | ordem=cargos pares=%d exclusivos=%d corretos=%d desempate=%s "
+            "destino_min=%d destino_max=%d enviar=%d",
             self.lote.lote,
             len(ordem.pares),
+            len(ordem.exclusivos),
             ordem.certos,
             movimento.desempate,
             min(d["position"] for d in dados),
@@ -438,7 +477,7 @@ class Aplicacao:
 
         conferido = None
         if resposta and all("position" in r and "permissions" in r for r in resposta):
-            conferido = montar(dict(guild, roles=resposta), [], [], [], membro)
+            conferido = montar(dict(guild, roles=resposta), [], [], [], membro_bot)
         if (
             movimento.desempate
             or not conferido
@@ -460,7 +499,7 @@ class Aplicacao:
                 nova_faixa.empatados,
             )
         ordem.conferir(movimento, conferido, atual)
-        alterados = [k for k in ordem.pares if atual.itens[k].posicao != conferido.itens[k].posicao]
+        alterados = [k for k in ordem.moveis if atual.itens[k].posicao != conferido.itens[k].posicao]
         antes = {k: atual.itens[k].posicao for k in alterados}
         depois = {k: conferido.itens[k].posicao for k in alterados}
         return conferido, antes, depois
@@ -486,10 +525,10 @@ class Aplicacao:
         atual, antes, depois = resultado
         p = self.plano
         tipos = {"cargo"} if tipo == "cargo" else {"categoria", "canal"}
-        for origem, alvo in p.mapa.items():
+        for origem, alvo in p.mapa_ordem(tipo).items():
             if alvo in atual.itens and origem in p.origem.itens and atual.itens[alvo].tipo in tipos:
-                p.base[origem]["_posicao"] = p.origem.itens[origem].posicao
-                p.outra_base[alvo]["_posicao"] = depois.get(alvo, atual.itens[alvo].posicao)
+                p.base.setdefault(origem, {})["_posicao"] = p.origem.itens[origem].posicao
+                p.outra_base.setdefault(alvo, {})["_posicao"] = depois.get(alvo, atual.itens[alvo].posicao)
                 if alvo in p.destino.itens:
                     p.destino.itens[alvo].posicao = p.outra_base[alvo]["_posicao"]
         return tipo, antes, depois
@@ -623,17 +662,27 @@ class Aplicacao:
             self._propagar_falhas()
         await self._salvar(registro)
 
-    async def _conferir_categoria(self, m):
-        # Mesmo depois da prévia, um filho pode ter sido criado ou uma edição
-        # anterior pode ter falhado. Nunca propagar regras para esse canal.
-        canais = await self.bot.http.get_all_guild_channels(self.destino)
-        atual = next((c for c in canais if str(c["id"]) == m.alvo), None)
+    async def _conferir_acessos(self, m):
+        # Uma exceção incluída depois do backup não foi aprovada para remoção.
+        canais = ()
+        if m.item.tipo == "categoria":
+            canais = await self.http.get_all_guild_channels(self.destino)
+            atual = next((c for c in canais if str(c["id"]) == m.alvo), None)
+        else:
+            atual = await self.http.get_channel(int(m.alvo))
         destino = self.plano.destino.itens[m.alvo]
         esperado = regras_canal(
             {"permission_overwrites": destino.dados["permission_overwrites"] + destino.locais}
         )
-        if not atual or atual.get("type") != 4 or regras_canal(atual) != esperado:
+        if (
+            not atual
+            or str(atual.get("id")) != m.alvo
+            or str(atual.get("guild_id", self.destino)) != str(self.destino)
+            or atual.get("type") != destino.canal
+            or regras_canal(atual) != esperado
+        ):
             raise Aviso(DESATUALIZADO)
+        # Uma categoria pode propagar a mudança a um filho que ficou de fora.
         for canal in canais:
             if str(canal.get("parent_id")) == m.alvo and (
                 not canal.get("name") or regras_canal(canal) == esperado
@@ -649,7 +698,7 @@ class Aplicacao:
         if m.acao == "ordenar":
             return await self._ordenar(pedido)
         if m.acao == "excluir":
-            alvo = await validar_exclusao(self.bot, p.origem, p.destino, m)
+            alvo = await validar_exclusao(self.bot, p.origem, p.destino, m, http=self.http)
             if self.parar.is_set():
                 return None
             pedido.enviado = True
@@ -657,8 +706,8 @@ class Aplicacao:
             return alvo
         # Fixar o mapa antes de baixar arquivos. Os pares de outras filas podem mudar.
         mapa = dict(p.mapa)
-        if p.completo and m.acao == "editar" and m.item.tipo == "categoria" and m.altera_acessos:
-            await self._conferir_categoria(m)
+        if p.completo and m.acao == "editar" and "permission_overwrites" in m.campos:
+            await self._conferir_acessos(m)
         dados = await _preparar(self.bot.http, p, m, mapa)
         if (
             p.so_estrutura
@@ -676,6 +725,20 @@ class Aplicacao:
             return None
         pedido.enviado = True
         retorno = await _enviar(self.http, self.destino, m, dados, self.razao)
+        if (
+            p.completo
+            and not p.so_estrutura
+            and "permission_overwrites" in dados
+            and "permission_overwrites" not in retorno
+        ):
+            # Se faltar a lista na resposta, conferir sem repetir o POST/PATCH.
+            try:
+                atual = await self.http.get_channel(int(retorno["id"]))
+            except FALHAS_REDE:
+                pass  # A ausência da confirmação vira pendência, mantendo o vínculo.
+            else:
+                if str(atual.get("id")) == str(retorno["id"]) and "permission_overwrites" in atual:
+                    retorno = dict(retorno, permission_overwrites=atual["permission_overwrites"])
         if m.item.tipo == "topico" and m.acao == "editar":
             meta = retorno.get("thread_metadata", {})
             if any(meta.get(k) != m.dados[k] for k in foruns.ESTADO if k in m.campos):
@@ -694,7 +757,7 @@ class Aplicacao:
         criar = m.acao == "criar"
         antes = None if criar else fotografia(p.destino.itens[m.alvo])
         alvo = str(resultado["sound_id" if m.item.tipo == "som" else "id"]) if criar else m.alvo
-        _confirmar_campos(p, m, alvo, resultado)
+        pedido.acessos_confirmados = _confirmar_campos(p, m, alvo, resultado)
         if criar and m.item.tipo == "topico":
             # O Discord só aceita arquivar/trancar após criar. Gravar o par e o
             # selo do PATCH na mesma transação, antes de iniciar outra requisição.
@@ -761,6 +824,21 @@ class Aplicacao:
             self.lote.esperas.pop(grupo)
             self.reler.discard(grupo)
 
+    def _aguardar_limite(self, m, ate):
+        grupo = fila(m)
+        espera = ate - time.time()
+        self.lote.esperas[grupo] = ate
+        if espera >= 29:
+            self.reler.add(grupo)
+        logger.warning(
+            "Push %s | fila=%s item=%s limite retomada=%.3f espera=%.2fs",
+            self.lote.lote,
+            grupo,
+            m.chave,
+            ate,
+            espera,
+        )
+
     async def _receber(self, tarefa):
         pedido = self.ativos.pop(tarefa)
         if pedido.perguntas:
@@ -777,18 +855,20 @@ class Aplicacao:
             if m.acao == "criar" and (not pedido.enviado or rejeitado or ate):
                 self.plano.vinculo.pendentes.pop(m.chave, None)
             if ate:
-                self.lote.esperas[grupo] = ate
-                if ate - time.time() >= 29:
-                    self.reler.add(grupo)
-                logger.warning(
-                    "Push %s | fila=%s item=%s limite retomada=%.3f espera=%.2fs",
-                    self.lote.lote,
-                    grupo,
-                    m.chave,
-                    ate,
-                    ate - time.time(),
-                )
+                self._aguardar_limite(m, ate)
             else:
+                # Só uma recusa específica do cargo ou sua ausência confirmada
+                # libera as próximas exclusões. Falhas de rede continuam bloqueando.
+                if (
+                    m.acao == "excluir"
+                    and m.item.tipo == "cargo"
+                    and (
+                        isinstance(erro, CargoProtegido)
+                        or isinstance(erro, discord.HTTPException)
+                        and (erro.code == 10011 or pedido.enviado and erro.code == 50013)
+                    )
+                ):
+                    self.lote.itens[i].cargo_mantido = True
                 self._falhar(i, motivo(erro, m))
                 if (emojis.novo(m) or emojis.novo_som(m)) and getattr(erro, "code", None) in emojis.LOTACAO:
                     # A resposta do Discord prevalece sobre a estimativa local.
@@ -822,7 +902,7 @@ class Aplicacao:
                         return
                     self.lote.ordem_cargos = pedido.cargos
                     logger.info(
-                        "Push %s | ordem=cargos confirmada pares=%d passos=%d",
+                        "Push %s | ordem=cargos confirmada cargos=%d passos=%d",
                         self.lote.lote,
                         pedido.cargos.certos,
                         pedido.cargos.passos,
@@ -830,7 +910,10 @@ class Aplicacao:
                 chave, antes, depois = self._confirmar(pedido, retorno)
                 registro = (self.lote.lote, self.autor, self.destino, m.acao, chave, antes, depois)
                 etapa = self.lote.itens[i]
-                if pedido.estado:
+                if not pedido.acessos_confirmados:
+                    self._falhar(i, "O Discord não confirmou as permissões. Confira os cargos no destino.")
+                    esperar = True
+                elif pedido.estado:
                     esperar = True
                 elif pedido.adiar:
                     # Só aguardar referências que ainda podem chegar neste lote.
@@ -927,17 +1010,35 @@ class Aplicacao:
             tarefa = asyncio.create_task(self._requisitar(pedido))
             self.ativos[tarefa] = pedido
             return
-        if prontos[0].m.acao == "excluir" and self.lote.falhas:
+        if prontos[0].m.acao == "excluir" and self.lote.bloqueia_exclusoes:
             for i in list(self.pendentes):
                 self._falhar(i, "Exclusão suspensa. Revise as falhas primeiro.")
             await self._salvar()
             return
         excluir = prontos[0].m.acao == "excluir"
-        if excluir or time.monotonic() >= self.renovar:
-            await asyncio.gather(
-                autorizar(self.bot, self.plano.origem.id, self.autor),
-                autorizar(self.bot, self.plano.destino.id, self.autor),
-            )
+        riscos = [
+            pedido.m.alvo
+            for pedido in prontos
+            if pedido.m.pode_retirar_admin
+            and (excluir or int(self.plano.destino.itens[pedido.m.alvo].dados["permissions"]) & ADMIN)
+        ]
+        if excluir or riscos or time.monotonic() >= self.renovar:
+            # Na fase de exclusão há um único pedido. Se até a leitura de
+            # acesso receber 429, exibir a espera e repetir a autorização depois.
+            http = self.http if excluir else self.bot.http
+            try:
+                _, (guild, membro) = await asyncio.gather(
+                    autorizar(self.bot, self.plano.origem.id, self.autor, http=http),
+                    autorizar(self.bot, self.plano.destino.id, self.autor, com_membro=True, http=http),
+                )
+            except (discord.RateLimited, discord.HTTPException) as erro:
+                if not excluir or not (ate := prazo(erro)):
+                    raise
+                self._aguardar_limite(prontos[0].m, ate)
+                await self._salvar()
+                return
+            if riscos and (admins := cargos_administrador(guild, membro)) and admins.issubset(riscos):
+                raise Aviso(MANTER_ADMIN)
             self.renovar = time.monotonic() + 30
         if self.parar.is_set():
             return

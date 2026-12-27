@@ -102,7 +102,7 @@ export interface DashboardConfigService {
   getSummary(guildId: string): Promise<DashboardGuildSummary>;
   getSettings(guildId: string): Promise<{ guildId: string; sections: DashboardSectionDefinition[]; values: Record<string, unknown> }>;
   getCommandContext(guildId: string): Promise<DashboardCommandContext>;
-  updateSettings(guildId: string, updates: Record<string, unknown>): Promise<{ ok: true; values: Record<string, unknown>; saved: string[]; revision?: number; changed_sections?: string[] }>;
+  updateSettings(guildId: string, updates: Record<string, unknown>, authorizePublication: () => Promise<void>): Promise<{ ok: true; values: Record<string, unknown>; saved: string[]; revision?: number; changed_sections?: string[] }>;
 }
 
 export interface CreateDashboardConfigServiceOptions {

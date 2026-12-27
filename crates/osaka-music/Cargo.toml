@@ -9,3 +9,6 @@ description = "Comparador offline do protocolo, reprodução e histórico do Mus
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.10.9"
+
+[dev-dependencies]
+osaka-store = { path = "../osaka-store" }

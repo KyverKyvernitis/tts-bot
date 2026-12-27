@@ -1,13 +1,14 @@
 import { DashboardConfigValueError } from "./dashboardTypes.js";
-import { getPath } from "./dashboardObjectUtils.js";
 
-export const DASHBOARD_PREFIX_FIELD_IDS = new Set([
-  "general.bot_prefix",
-  "tts.atts_prefix",
-  "tts.teto_prefix",
-  "tts.gtts_prefix",
-  "tts.edge_prefix",
-]);
+const prefixes = [
+  { id: "general.bot_prefix", key: "bot_prefix", label: "bot" },
+  { id: "tts.atts_prefix", key: "atts_prefix", label: "ATTS" },
+  { id: "tts.teto_prefix", key: "teto_prefix", label: "TextToVocaloid" },
+  { id: "tts.gtts_prefix", key: "gtts_prefix", label: "gTTS" },
+  { id: "tts.edge_prefix", key: "edge_prefix", label: "Edge" },
+];
+export const DASHBOARD_PREFIX_FIELD_IDS = new Set(prefixes.map(p => p.id));
+export const DASHBOARD_PREFIX_KEYS = prefixes.map(p => p.key);
 
 export function normalizeDashboardPrefix(raw: unknown, maxLength = 8): string {
   return String(raw ?? "").trim().slice(0, maxLength);
@@ -32,22 +33,19 @@ export function normalizeDashboardTimeZone(raw: unknown): string {
   return timeZone;
 }
 
-export function validateDashboardPrefixes(guild: Record<string, unknown>): void {
-  const entries: Array<[string, string]> = [
-    ["bot", normalizeDashboardPrefix(getPath(guild, "bot_prefix"))],
-    ["ATTS", normalizeDashboardPrefix(getPath(guild, "atts_prefix"))],
-    ["TextToVocaloid", normalizeDashboardPrefix(getPath(guild, "teto_prefix"))],
-    ["gTTS", normalizeDashboardPrefix(getPath(guild, "gtts_prefix"))],
-    ["Edge", normalizeDashboardPrefix(getPath(guild, "edge_prefix"))],
-  ];
-  const seen = new Map<string, string>();
-  for (const [label, value] of entries) {
-    if (!value) throw new Error(`O prefixo de ${label} não pode ficar vazio.`);
+export function validateDashboardPrefixes(guild: Record<string, unknown>, changed: readonly string[] = []): void {
+  const seen = new Map<string, { id: string; label: string }>();
+  for (const { id, key, label } of prefixes) {
+    const value = normalizeDashboardPrefix(guild[key]);
+    if (!value) throw new DashboardConfigValueError(id, `O prefixo de ${label} não pode ficar vazio.`);
     if (/\s/u.test(value) || Array.from(value).some((character) => character.codePointAt(0)! < 33)) {
-      throw new Error(`O prefixo de ${label} não pode conter espaços ou caracteres invisíveis.`);
+      throw new DashboardConfigValueError(id, `O prefixo de ${label} não pode conter espaços ou caracteres invisíveis.`);
     }
     const other = seen.get(value);
-    if (other) throw new Error(`Os prefixos de ${other} e ${label} não podem ser iguais (${value}).`);
-    seen.set(value, label);
+    if (other) {
+      const field = changed.includes(other.id) && !changed.includes(id) ? other.id : id;
+      throw new DashboardConfigValueError(field, `Os prefixos de ${other.label} e ${label} não podem ser iguais (${value}).`);
+    }
+    seen.set(value, { id, label });
   }
 }

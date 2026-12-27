@@ -867,12 +867,9 @@ class TTSAudioMixin(ArrangementAudioMixin, SharedSynthesisMixin):
 
         self.guild_states.pop(guild_id, None)
 
-        cleanup = getattr(self, "_cleanup_guild_runtime_state", None)
-        if cleanup is not None:
-            try:
-                cleanup(guild_id)
-            except Exception:
-                logger.exception("[tts_voice] Falha ao limpar estado runtime da guild=%s", guild_id)
+        # A fila pode terminar, inclusive por _clear, com a conexão ainda
+        # ativa ou em restauração. Só o estado de reprodução termina aqui.
+        getattr(self, "_last_announced_author_by_guild", {}).pop(guild_id, None)
 
         return True
 
@@ -8483,6 +8480,10 @@ class TTSAudioMixin(ArrangementAudioMixin, SharedSynthesisMixin):
         return False
 
     async def _disconnect_idle(self, guild: discord.Guild) -> bool:
+        vc = self._get_voice_client_for_guild(guild)
+        channel_id = getattr(self._voice_client_channel(vc), "id", None)
+        capture = getattr(self, "_capture_voice_session", None)
+        expected = capture(guild.id, channel_id) if capture else None
         if hasattr(self, "_get_guild_toggle_value"):
             try:
                 auto_leave_enabled = await self._maybe_await(
@@ -8501,7 +8502,11 @@ class TTSAudioMixin(ArrangementAudioMixin, SharedSynthesisMixin):
                     self._log_debug(f"[tts_voice] Idle timeout ignorado | auto_leave desativado | guild={guild.id}")
                 return False
 
-        vc = self._get_voice_client_for_guild(guild)
+        if (self._get_voice_client_for_guild(guild) is not vc
+                or getattr(self._voice_client_channel(vc), "id", None) != channel_id
+                or (capture and capture(guild.id, channel_id) != expected)
+                or (expected and expected[1] and not self._matches_voice_binding(guild, vc, expected))):
+            return False
         if vc is None or not self._voice_client_is_connected(vc) or self._voice_client_channel(vc) is None:
             return True
 
@@ -8524,14 +8529,22 @@ class TTSAudioMixin(ArrangementAudioMixin, SharedSynthesisMixin):
             return False
 
         try:
+            getattr(self, "_voice_post_connect_pending", {}).pop(guild.id, None)
             await vc.disconnect(force=False)
-            self._schedule_worker_voice_agent_clear_session(guild.id, reason="idle_disconnect")
-            if hasattr(self, "_clear_remembered_voice_channel"):
+            current = self._get_voice_client_for_guild(guild)
+            if current is None or (current is vc and (not capture or capture(guild.id, channel_id) == expected)):
+                self._schedule_worker_voice_agent_clear_session(guild.id, reason="idle_disconnect")
+            if expected is not None and hasattr(self, "_clear_remembered_voice_channel"):
                 with contextlib.suppress(Exception):
-                    await self._maybe_await(self._clear_remembered_voice_channel(guild.id))
+                    await self._clear_remembered_voice_channel(guild.id, expected_session=expected)
             logger.info("[tts_voice] Desconectado por inatividade | guild=%s", guild.id)
             return True
-        except Exception as e:
+        except (asyncio.CancelledError, Exception) as e:
+            current = self._get_voice_client_for_guild(guild)
+            if expected is not None and (current is not vc or not self._voice_client_is_connected(vc)):
+                self._release_voice_binding(guild.id, expected, uncertain=True)
+            if isinstance(e, asyncio.CancelledError):
+                raise
             logger.warning("[tts_voice] Erro ao desconectar por inatividade | guild=%s erro=%s", guild.id, e)
             return False
 
