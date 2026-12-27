@@ -36,6 +36,7 @@ class ModalPrefixosServidor(discord.ui.Modal, title="Prefixos do servidor"):
         super().__init__()
         self.cog = cog
         self.panel_message = panel_message
+        self._enviado = False
         guild_id = int(getattr(panel_message, "guild", None).id) if getattr(panel_message, "guild", None) else 0
         try:
             db = cog._get_db()
@@ -70,6 +71,20 @@ class ModalPrefixosServidor(discord.ui.Modal, title="Prefixos do servidor"):
         }
 
     async def on_submit(self, interaction: discord.Interaction):
+        # O ViewStore pode despachar outra entrega antes do fim da primeira.
+        # Consumir esta instância antes de aguardar o banco, a resposta ou o anúncio.
+        if self._enviado:
+            return
+        self._enviado = True
+        try:
+            await self._salvar_prefixos(interaction)
+        except BaseException:
+            # O discord.py só remove o modal no retorno normal. Liberá-lo
+            # também se a tarefa falhar ou for cancelada, sem repetir a escrita.
+            self.stop()
+            raise
+
+    async def _salvar_prefixos(self, interaction: discord.Interaction):
         values = {key: valor_item(getattr(self, key))[:8] for key in self._rotulos}
         updates = {k: v for k, v in values.items() if v != self._iniciais.get(k)}
         # O campo vazio deve ser recusado antes que o setter aplique um padrão.
