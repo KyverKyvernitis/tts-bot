@@ -289,7 +289,7 @@ fn missing_cut_in_serialized_nine_blocks_voice_until_the_same_nine_is_repaired()
 fn direct_deserialization_distinguishes_an_absent_marker_from_an_explicit_zero() {
     let (mut store, seven, control) = baseline(json!({"tts": 7}));
     let id = seven.guild_id;
-    assert_eq!(store.voice(id), Ok(&seven));
+    assert_suspended(&store, &seven, &control);
     let mut wire = json!({
         "guild_id": GUILD, "dashboard_revision": 9, "tts_enabled": true,
         "dashboard_section_revisions": {"tts": 9}
@@ -376,7 +376,8 @@ fn contradiction_at_the_current_revision_blocks_voice_but_older_reads_do_not() {
     assert!(store.observe(contradicts_seven.clone()).is_err());
     assert_suspended(&store, &seven, &control);
     assert!(store.observe(seven.clone()).unwrap().is_empty());
-    assert_eq!(store.voice(id), Ok(&seven));
+    // Repetir a referência histórica da 7 ainda não fornece a marca.
+    assert_suspended(&store, &seven, &control);
 
     let eight = seven.advance(7, "tts", Some(false)).unwrap();
     let nine = eight.advance(8, "tts", Some(true)).unwrap();
