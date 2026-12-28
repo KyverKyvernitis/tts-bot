@@ -221,6 +221,35 @@ impl Suspension {
         );
     }
 
+    // Sem revisão global legível, um indício de desligamento pede a fonte
+    // atual. Ele não fornece limites numéricos para a reconciliação.
+    fn uncertain_tts(
+        previous: Option<&GuildDocument>,
+        record: &Value,
+        enabled: Option<bool>,
+        cut: Option<u64>,
+    ) -> bool {
+        let active = previous.map_or(0, GuildDocument::tts_revision);
+        match record["dashboard_section_revisions"]["tts"].as_u64() {
+            Some(tts) if tts < active => false,
+            Some(tts) if tts == active => previous.is_some_and(|old| {
+                tts > 0
+                    && (enabled.is_some_and(|on| on != old.tts_enabled)
+                        || cut.is_some_and(|rev| {
+                            old.cut_present && rev > old.tts_last_disabled_revision && rev <= tts
+                        }))
+            }),
+            Some(tts) => enabled == Some(false) || cut.is_none_or(|rev| rev > active && rev <= tts),
+            None => {
+                enabled == Some(false)
+                    && cut.is_some_and(|rev| rev > active)
+                    && record["dashboard_changed_sections"]
+                        .as_array()
+                        .is_some_and(|sections| sections.iter().any(|s| s == "tts"))
+            }
+        }
+    }
+
     /// Mesmo que a conversão falhe no primeiro registro, o lote pode conter
     /// pistas úteis. Como em GuildDocument::from_records, o tipado só é a
     /// fonte dos carimbos quando traz o campo de revisão do painel.
@@ -230,19 +259,22 @@ impl Suspension {
         let mut legacy: Option<Self> = None;
         let mut typed_revision_readable = false;
         let mut legacy_voice_risk = false;
+        let mut unversioned_risk = false;
         for record in records {
-            let Some(revision) = record.get("dashboard_revision") else {
-                continue;
-            };
             if serde_json::from_value::<GuildId>(record["guild_id"].clone()).ok() != Some(id) {
                 continue;
             }
             let Some(source) = guild_source(record.get("type"), record.get("user_id")) else {
                 continue;
             };
-            let global = revision.as_u64();
             let enabled = record["tts_enabled"].as_bool();
             let cut = record["tts_last_disabled_revision"].as_u64();
+            let Some(revision) = record.get("dashboard_revision") else {
+                // Só consultar esta pista se nenhum registro for dono da revisão.
+                unversioned_risk |= Self::uncertain_tts(previous, record, enabled, cut);
+                continue;
+            };
+            let global = revision.as_u64();
             let mut hints = Self::default();
             if let Some(global) = global {
                 let announced = record["dashboard_changed_sections"]
@@ -258,6 +290,9 @@ impl Suspension {
                 hints.record(previous, global, announced, stamps, enabled, cut);
             } else {
                 hints.global = known;
+                if Self::uncertain_tts(previous, record, enabled, cut) {
+                    hints.require_confirmation();
+                }
             }
             let slot = match source {
                 GuildSource::Typed => {
@@ -290,6 +325,7 @@ impl Suspension {
         }
         legacy.unwrap_or_else(|| Self {
             global: known,
+            needs_confirmation: unversioned_risk,
             ..Self::default()
         })
     }

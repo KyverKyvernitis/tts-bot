@@ -178,6 +178,10 @@ impl GuildDocument {
         self.section_revision("tts")
     }
 
+    fn missing_cut(&self) -> bool {
+        self.tts_revision() > 0 && !self.cut_present
+    }
+
     fn mark_tts_complete(&mut self) {
         self.enabled_present = true;
         self.cut_present = true;
@@ -215,7 +219,11 @@ impl GuildDocument {
         self.validate_sections()?;
         let tts = self.tts_revision();
         let cut = self.tts_last_disabled_revision;
-        if (tts > 0 && !self.enabled_present)
+        // Uma edição do campo público ou de extra não pode fabricar uma
+        // marca na próxima serialização de uma referência incompleta.
+        if (!self.cut_present && cut != 0)
+            || self.extra.contains_key("tts_last_disabled_revision")
+            || (tts > 0 && !self.enabled_present)
             || (tts > 0
                 && !self.cut_present
                 && self.dashboard_changed_sections.iter().any(|s| s == "tts"))
@@ -266,7 +274,13 @@ impl GuildDocument {
         if old.tts_revision() > 0 && old.cut_present && !self.cut_present {
             return Err(Error::InvalidRevision);
         }
-        let cut_changed = self.tts_last_disabled_revision != old.tts_last_disabled_revision;
+        // Um corte histórico pode preencher a lacuna se já era possível
+        // no último estado conhecido. Ele não explica um novo desligamento.
+        let cut = self.tts_last_disabled_revision;
+        let historical = old.missing_cut()
+            && self.cut_present
+            && (cut < old.tts_revision() || (cut == old.tts_revision() && !old.tts_enabled));
+        let cut_changed = !historical && cut != old.tts_last_disabled_revision;
         if (cut_changed && self.tts_last_disabled_revision <= old.dashboard_revision)
             || (cut_changed
                 && !old.tts_enabled
@@ -386,11 +400,16 @@ impl Store {
             .map(|guild| &guild.document)
     }
 
+    /// Uma referência histórica pode fornecer preferências sem autorizar
+    /// a voz. Verifique a marca mesmo em cópias antigas já restauradas.
     pub fn voice(&self, guild_id: GuildId) -> Result<&GuildDocument, Error> {
-        if self.suspended.contains_key(&guild_id.get()) {
+        let document = self.get(guild_id);
+        if self.suspended.contains_key(&guild_id.get())
+            || document.is_some_and(GuildDocument::missing_cut)
+        {
             return Err(Error::Suspended);
         }
-        self.get(guild_id).ok_or(Error::Unavailable)
+        document.ok_or(Error::Unavailable)
     }
 
     /// Fronteira para leituras externas. Inclui falhas ocorridas antes de
@@ -453,7 +472,19 @@ impl Store {
             .get(&guild_id.get())
             .map(|guild| &guild.document);
         let from_source = matches!(origin, Observation::Confirmation);
-        let mut validation = match previous {
+        // Na mesma revisão a única mudança permitida ao completar a
+        // referência é a marca. Compare a imagem inteira antes de gravá-la.
+        let completed = previous
+            .filter(|old| {
+                revision == old.dashboard_revision && old.missing_cut() && document.cut_present
+            })
+            .map(|old| GuildDocument {
+                tts_last_disabled_revision: document.tts_last_disabled_revision,
+                cut_present: true,
+                ..old.clone()
+            });
+        let comparison = completed.as_ref().or(previous);
+        let mut validation = match comparison {
             Some(old) if revision < old.dashboard_revision => {
                 // Uma mudança de outra seção pode ter avançado a revisão global
                 // sem substituir a revisão de voz que esta imagem contradiz.
@@ -479,12 +510,12 @@ impl Store {
         // A confirmação exige uma imagem completa. Na mesma revisão ela não
         // pode atestar um conteúdo diferente daquele que ficará disponível.
         // Conservar os indícios de uma leitura incompleta no caminho de erro.
-        if from_source
+        if (from_source || completed.is_some())
             && validation.is_ok()
             && (!document.enabled_present
                 || !document.cut_present
                 || document.tts_revision() == 0
-                || previous
+                || comparison
                     .is_some_and(|old| old.dashboard_revision == revision && old != &document))
         {
             validation = Err(Error::InvalidRevision);
@@ -531,6 +562,9 @@ impl Store {
 
         let old = &guild.document;
         if revision == old.dashboard_revision {
+            if let Some(completed) = completed {
+                guild.document = completed;
+            }
             return Ok(Vec::new());
         }
 
@@ -606,7 +640,7 @@ impl Store {
         key: &ReceiptKey,
         consumer: impl FnOnce(&GuildDocument) -> Result<usize, Error>,
     ) -> Result<usize, Error> {
-        let suspended = self.suspended.contains_key(&key.guild_id.get());
+        let suspended = matches!(self.voice(key.guild_id), Err(Error::Suspended));
         let (document, receipt) = self.receipt_mut(key)?;
         match *receipt {
             Receipt::Pending if suspended => Err(Error::Suspended),
