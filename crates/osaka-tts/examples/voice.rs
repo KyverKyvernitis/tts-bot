@@ -2,7 +2,7 @@
 //! wire decoder. Unknown events/expectations must fail instead of being skipped.
 use osaka_tts::{queue::Snapshot, Cancel, Comparator, Outcome, Play, Session};
 use serde_json::{json, Value};
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use tts_policy::pending::Entry;
 
 fn text(value: &Value) -> &str {
@@ -14,7 +14,8 @@ fn number(value: &Value) -> u64 {
 }
 
 // Keep absence distinct from a recorded zero. A legacy document without a
-// per-section revision can be hydrated, but a newer TTS write needs its marker.
+// per-section revision can be hydrated. A positive TTS stamp needs the marker
+// on every read, including the first read and birthday-only updates.
 fn decode(doc: &Value, previous: Option<Snapshot>) -> Option<Snapshot> {
     let revision = match doc.get("dashboard_revision") {
         None if previous.is_none() => 0,
@@ -27,7 +28,6 @@ fn decode(doc: &Value, previous: Option<Snapshot>) -> Option<Snapshot> {
         None => None,
     };
     let advancing = previous.is_some_and(|p| revision > p.revision);
-    let mut changed_tts = false;
     if let Some(stamps) = sections.filter(|map| !map.is_empty()) {
         let mut current = false;
         for (name, stamp) in stamps {
@@ -46,7 +46,6 @@ fn decode(doc: &Value, previous: Option<Snapshot>) -> Option<Snapshot> {
                 if stamps.get(section)?.as_u64()? != revision {
                     return None;
                 }
-                changed_tts |= section == "tts";
             }
         }
     } else if advancing {
@@ -55,7 +54,7 @@ fn decode(doc: &Value, previous: Option<Snapshot>) -> Option<Snapshot> {
     let tts_revision = sections
         .and_then(|s| s.get("tts"))
         .map_or(Some(0), Value::as_u64)?;
-    let needs_marker = (changed_tts && tts_revision > 0)
+    let needs_marker = tts_revision > 0
         || previous.is_some_and(|p| p.last_disabled != 0 || tts_revision != p.tts_revision);
     let last_disabled = match doc.get("tts_last_disabled_revision") {
         Some(marker) => marker.as_u64()?,
@@ -70,23 +69,176 @@ fn decode(doc: &Value, previous: Option<Snapshot>) -> Option<Snapshot> {
     })
 }
 
-fn observe(model: &mut Comparator, event: &Value, latest: Snapshot) {
-    let previous = model.queue().snapshot().unwrap();
-    let revision = event["dashboard_revision"]
-        .as_u64()
-        .unwrap_or(latest.revision);
-    if revision < previous.revision {
-        return;
-    }
-    // Validate the actual image supplied by the reader. Never replace a
-    // missing field with a value inferred from the synthetic writer's log.
-    match decode(event, Some(previous)) {
-        Some(image) if revision != latest.revision || image == latest => {
-            if model.observe(image).is_err() {
-                assert!(model.queue().suspended());
+// The queue models transitions after admission. A cut first confirmed at or
+// before the initial admission belongs to the history, not to a new transition.
+#[derive(Default)]
+struct Panel {
+    historical_cut: Option<u64>,
+    needs_source: bool,
+    read_floor: u64,
+    writes: BTreeMap<u64, Option<bool>>,
+}
+
+impl Panel {
+    fn restore(&mut self, model: &mut Comparator, initial: &Value) -> Snapshot {
+        if let Some(image) = decode(initial, None) {
+            if model.observe(image).is_ok() {
+                self.historical_cut = Some(0);
+                return image;
             }
         }
-        _ => model.invalidate(revision),
+        // Restore A and the existing reservations from the v1 history. This
+        // provisional state cannot authorize new work or supply a cut.
+        let revision = initial["dashboard_revision"].as_u64().unwrap_or(0);
+        let history = Snapshot {
+            revision,
+            tts_revision: initial["dashboard_section_revisions"]["tts"]
+                .as_u64()
+                .filter(|&stamp| stamp <= revision)
+                .unwrap_or(0),
+            enabled: true,
+            last_disabled: 0,
+        };
+        model.observe(history).unwrap();
+        history
+    }
+
+    fn cut(&self, state: Snapshot) -> Option<u64> {
+        self.historical_cut
+            .map(|prior| prior.max(state.last_disabled))
+    }
+
+    // An explicit contradiction requires a direct source confirmation, which
+    // v1 does not provide. Mere omission can be repaired by a complete read.
+    fn conflicts(&self, state: Snapshot, event: &Value, revision: u64) -> bool {
+        let Some(cut) = self.cut(state) else {
+            return false;
+        };
+        if state.tts_revision == 0 || revision > state.revision {
+            return false;
+        }
+        let stamp = event["dashboard_section_revisions"]["tts"].as_u64();
+        let marker = event["tts_last_disabled_revision"].as_u64();
+        let opposite = event["tts_enabled"]
+            .as_bool()
+            .is_some_and(|on| on != state.enabled);
+        if revision == state.revision {
+            return opposite
+                || stamp.is_some_and(|r| r > 0 && r <= revision && r != state.tts_revision)
+                || marker.is_some_and(|r| r <= revision && r != cut);
+        }
+        // A late image can still contradict the active TTS stamp when only
+        // another section has advanced. Superseded TTS stamps are harmless.
+        stamp == Some(state.tts_revision)
+            && state.tts_revision <= revision
+            && (opposite || marker.is_some_and(|r| r > cut && r <= state.tts_revision))
+    }
+
+    fn record(&mut self, event: &Value) {
+        let revision = number(&event["revision"]);
+        let change = (event["section"] == "tts").then(|| event["enabled"].as_bool().unwrap());
+        self.writes.entry(revision).or_insert(change);
+    }
+
+    // Only a continuous log can drive the write-only scenarios. Never fill
+    // in a missing marker on a read, even if the log contains every write.
+    fn through(&self, mut state: Snapshot, limit: u64) -> Snapshot {
+        while state.revision < limit {
+            let Some(&change) = self.writes.get(&(state.revision + 1)) else {
+                break;
+            };
+            state.revision += 1;
+            if let Some(enabled) = change {
+                state.tts_revision = state.revision;
+                if state.enabled && !enabled {
+                    state.last_disabled = state.revision;
+                }
+                state.enabled = enabled;
+            }
+        }
+        state
+    }
+
+    fn ready(&self, state: Snapshot) -> Option<Snapshot> {
+        let latest = self.through(state, u64::MAX);
+        self.writes
+            .last_key_value()
+            .is_none_or(|(&rev, _)| rev <= latest.revision)
+            .then_some(latest)
+    }
+
+    // A read may bridge a gap if it accounts for the known TTS transitions.
+    fn consistent(&self, previous: Snapshot, image: Snapshot) -> bool {
+        let known = self.through(previous, image.revision);
+        if known.revision == image.revision {
+            return image == known;
+        }
+        if image.tts_revision < known.tts_revision || image.last_disabled < known.last_disabled {
+            return false;
+        }
+        let mut last_on = known.enabled.then_some(known.revision);
+        for (&rev, &change) in self.writes.range(known.revision + 1..=image.revision) {
+            let Some(on) = change else { continue };
+            if image.tts_revision < rev
+                || (image.tts_revision == rev && image.enabled != on)
+                || (!on && last_on.is_some_and(|r| image.last_disabled <= r))
+            {
+                return false;
+            }
+            if on {
+                last_on = Some(rev);
+            }
+        }
+        true
+    }
+
+    fn observe(&mut self, model: &mut Comparator, event: &Value) {
+        let previous = model.queue().snapshot().unwrap();
+        let Some(revision) = event["dashboard_revision"].as_u64() else {
+            return model.invalidate(previous.revision);
+        };
+        // While the reader is valid, consecutive writes can supersede a late
+        // event. Once a read fails, a write cannot count as its repair.
+        let current = if model.queue().suspended() {
+            previous
+        } else {
+            self.through(previous, u64::MAX)
+        };
+        if self.conflicts(current, event, revision) {
+            self.needs_source = true;
+            return model.invalidate(current.revision);
+        }
+        // The queue may replay a receipt for an older read, even while a
+        // newer one is incomplete. A replay cannot confirm the initial cut.
+        if self.needs_source || revision < self.read_floor.max(current.revision) {
+            return;
+        }
+        self.read_floor = revision;
+        let Some(mut image) = decode(event, Some(previous)) else {
+            return model.invalidate(revision);
+        };
+        // A confirmed historical cut (e.g. 3 for a reservation admitted at 7)
+        // must survive rereads without evicting the reservation or replaying it.
+        let prior = match self.historical_cut {
+            Some(cut) => cut,
+            None if image.last_disabled < previous.tts_revision => image.last_disabled,
+            None => 0,
+        };
+        if image.last_disabled < prior {
+            return model.invalidate(revision);
+        }
+        if image.last_disabled == prior {
+            image.last_disabled = 0;
+        }
+        if !self.consistent(previous, image) {
+            return model.invalidate(revision);
+        }
+        if model.observe(image).is_err() {
+            assert!(model.queue().suspended());
+        } else {
+            // A cancellation can still block playback after a successful read.
+            self.historical_cut = Some(prior);
+        }
     }
 }
 
@@ -115,12 +267,12 @@ fn run(guild_id: u64, initial: &Value, case: &Value) {
         generation: number(&session["generation"]),
     };
     let mut model = Comparator::new(guild_id, origin.clone(), 20).unwrap();
-    let mut latest = decode(initial, None).expect("initial TTS snapshot");
-    model.observe(latest).unwrap();
+    let mut panel = Panel::default();
+    let latest = panel.restore(&mut model, initial);
     assert_eq!(model.queue().generation(), initial["queue_generation"]);
 
     // The initial playing item and delayed play have no queue token in v1.
-    let mut names = HashMap::new();
+    let mut names = HashMap::from([(1, "A".to_owned())]);
     let mut starts_a = 0;
     let mut starts_b = 0;
     let mut finished = vec![];
@@ -139,7 +291,9 @@ fn run(guild_id: u64, initial: &Value, case: &Value) {
             group: "a".into(),
             signature: "a".into(),
         };
-        assert!(model.admit(state, vec![entry]).unwrap().accepted);
+        if !model.admit(state, vec![entry]).unwrap().accepted {
+            return false;
+        }
         assert_eq!(model.reserve(), Some(1));
         assert!(model.prepared(1));
         if let Some(deadline) = item.get("deadline_ms") {
@@ -158,7 +312,7 @@ fn run(guild_id: u64, initial: &Value, case: &Value) {
     if !initial["playing"].is_null() {
         let playing = &initial["playing"];
         assert_eq!(playing["first_frame_observed"], true);
-        names.insert(1, text(&playing["id"]).to_owned());
+        assert_eq!(playing["id"], "A");
         assert!(start_a(&mut model, playing, latest));
         starts_a += 1;
     }
@@ -182,6 +336,10 @@ fn run(guild_id: u64, initial: &Value, case: &Value) {
         enqueue(&mut model, item, latest);
     }
 
+    if panel.historical_cut.is_none() {
+        model.invalidate(latest.revision);
+    }
+
     let mut events = case["events"].as_array().unwrap().clone();
     events.sort_by_key(|e| (number(&e["at_ms"]), number(&e["seq"])));
     let mut lost = None;
@@ -189,26 +347,30 @@ fn run(guild_id: u64, initial: &Value, case: &Value) {
     let mut tts_effects = 0;
     let mut target = None;
     for e in &events {
-        let before = model.queue().snapshot().unwrap().tts_revision;
-        match text(&e["event"]) {
-            "write" => {
-                latest.revision = number(&e["revision"]);
-                if e["section"] == "tts" {
-                    latest.tts_revision = latest.revision;
-                    let enabled = e["enabled"].as_bool().unwrap();
-                    if latest.enabled && !enabled {
-                        latest.last_disabled = latest.revision;
-                    }
-                    latest.enabled = enabled;
+        let event = text(&e["event"]);
+        if matches!(event, "write" | "observe") {
+            if let Some(id) = e.get("guild_id") {
+                let target = id.as_u64().unwrap_or_else(|| text(id).parse().unwrap());
+                if target != guild_id {
+                    continue;
                 }
             }
-            "observe" => {
-                observe(&mut model, e, latest);
-                let applied = model.queue().snapshot().unwrap();
-                if applied.revision > latest.revision {
-                    latest = applied;
-                }
+        }
+        let before = model.queue().snapshot().unwrap();
+        let latest = if matches!(event, "admit" | "try_first_frame" | "delayed_play") {
+            if model.queue().suspended() {
+                continue;
             }
+            let Some(ready) = panel.ready(before) else {
+                continue;
+            };
+            ready
+        } else {
+            before
+        };
+        match event {
+            "write" => panel.record(e),
+            "observe" => panel.observe(&mut model, e),
             "admit" => enqueue(&mut model, e, latest),
             "prepared" => {
                 model.prepared(number(&e["token"]));
@@ -296,15 +458,20 @@ fn run(guild_id: u64, initial: &Value, case: &Value) {
             }
             event => panic!("unexpected event {event}"),
         }
-        tts_effects += usize::from(model.queue().snapshot().unwrap().tts_revision != before);
+        tts_effects +=
+            usize::from(model.queue().snapshot().unwrap().tts_revision != before.tts_revision);
     }
 
     // Observe a final write, but a rejected read requires an explicit correction.
     if !model.queue().suspended() {
         let before = model.queue().snapshot().unwrap();
-        if latest.revision > before.revision {
-            model.observe(latest).unwrap();
-            tts_effects += usize::from(latest.tts_revision != before.tts_revision);
+        if let Some(latest) = panel.ready(before) {
+            if latest.revision > before.revision {
+                model.observe(latest).unwrap();
+                tts_effects += usize::from(latest.tts_revision != before.tts_revision);
+            }
+        } else if let Some((&revision, _)) = panel.writes.last_key_value() {
+            model.invalidate(revision);
         }
     }
     let queue = model.queue();
@@ -315,7 +482,7 @@ fn run(guild_id: u64, initial: &Value, case: &Value) {
             "tts_revision" => json!(state.tts_revision),
             "suspended" => json!(queue.suspended()),
             "redelivered_count" => json!(redelivered),
-            "cut" => json!(state.last_disabled),
+            "cut" => json!(panel.cut(state)),
             "next" => json!(queue.next().map(|t| &names[&t])),
             "playing" => json!(queue.current().map(|t| &names[&t])),
             "starts_A" => json!(starts_a),
@@ -346,6 +513,10 @@ fn run(guild_id: u64, initial: &Value, case: &Value) {
         assert_eq!(result, *expected, "{} {key}", case["id"]);
     }
 }
+
+#[cfg(test)]
+#[path = "voice/cut.rs"]
+mod cut;
 
 #[cfg(test)]
 mod tests {
