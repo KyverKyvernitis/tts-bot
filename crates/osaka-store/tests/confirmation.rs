@@ -304,3 +304,25 @@ fn a_typed_edit_cannot_invent_a_confirmed_mark_after_restart() {
         assert!(restored.pending(id()).is_empty());
     }
 }
+
+#[test]
+fn extra_preferences_cannot_replace_fields_of_the_serialized_record() {
+    let mut raw = references()[0].clone();
+    raw["dashboard_section_revisions"] = json!({"tts":6,"birthday":7});
+    for (field, value) in [
+        ("dashboard_section_revisions", json!({"birthday":7})),
+        ("guild_id", json!(123)),
+        ("dashboard_revision", json!(8)),
+        ("dashboard_changed_sections", json!(["tts"])),
+        ("tts_enabled", json!(false)),
+        (CUT, json!(0)),
+    ] {
+        let mut doc = document(&raw);
+        doc.extra.insert(field.into(), value);
+        let mut store = Store::default();
+        assert_eq!(store.observe(doc), Err(Error::InvalidRevision), "{field}");
+        let restored = restart(&store);
+        assert_eq!(restored.voice(id()), Err(Error::Suspended));
+        assert!(restored.get(id()).is_none());
+    }
+}

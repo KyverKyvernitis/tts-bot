@@ -181,3 +181,32 @@ fn an_obsolete_stamp_or_a_shadowed_record_cannot_demand_source_confirmation() {
         assert!(store.pending(id).is_empty());
     }
 }
+
+#[test]
+fn a_revision_key_without_a_number_cannot_hide_an_unversioned_disable() {
+    let old = active(1);
+    let id = old.guild_id;
+    let mut hint = json!(old.advance(12, "tts", Some(false)).unwrap());
+    hint.as_object_mut().unwrap().remove("dashboard_revision");
+    for (kind, other) in [("guild", ""), ("", "guild")] {
+        hint["type"] = json!(kind);
+        for rev in [Value::Null, json!(12)] {
+            let mut owner = damaged(&old, rev.clone());
+            owner["type"] = json!(other);
+            for records in [[hint.clone(), owner.clone()], [owner, hint.clone()]] {
+                let mut s = Store::default();
+                s.observe(old.clone()).unwrap();
+                let result = s.observe_records(id, records);
+                if rev.is_null() {
+                    assert!(result.is_err());
+                    let mut s = restart(&s);
+                    assert_eq!(s.observe(old.clone()), Err(Error::Suspended));
+                    assert_eq!(s.reconfirm_voice(id, old.clone()), Ok(vec![]));
+                } else {
+                    assert_eq!(result, Ok(vec![]));
+                    assert_eq!(s.voice(id), Ok(&old));
+                }
+            }
+        }
+    }
+}

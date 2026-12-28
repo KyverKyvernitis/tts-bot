@@ -222,7 +222,7 @@ impl GuildDocument {
         // Uma edição do campo público ou de extra não pode fabricar uma
         // marca na próxima serialização de uma referência incompleta.
         if (!self.cut_present && cut != 0)
-            || self.extra.contains_key("tts_last_disabled_revision")
+            || self.shadows_record_fields()
             || (tts > 0 && !self.enabled_present)
             || (tts > 0
                 && !self.cut_present

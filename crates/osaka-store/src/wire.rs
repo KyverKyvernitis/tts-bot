@@ -18,6 +18,23 @@ pub(super) struct Record {
     fields: BTreeMap<String, Value>,
 }
 
+impl GuildDocument {
+    // Na saída, serde(flatten) reúne as preferências e os campos do registro.
+    // Uma preferência de mesmo nome poderia substituir um carimbo ao restaurar.
+    pub(super) fn shadows_record_fields(&self) -> bool {
+        [
+            "guild_id",
+            "dashboard_revision",
+            "dashboard_section_revisions",
+            "dashboard_changed_sections",
+            "tts_enabled",
+            "tts_last_disabled_revision",
+        ]
+        .iter()
+        .any(|&key| self.extra.contains_key(key))
+    }
+}
+
 impl TryFrom<Record> for GuildDocument {
     type Error = Error;
 

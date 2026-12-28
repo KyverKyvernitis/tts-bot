@@ -258,6 +258,7 @@ impl Suspension {
         let mut typed: Option<Self> = None;
         let mut legacy: Option<Self> = None;
         let mut typed_revision_readable = false;
+        let mut any_revision_readable = false;
         let mut legacy_voice_risk = false;
         let mut unversioned_risk = false;
         for record in records {
@@ -277,6 +278,7 @@ impl Suspension {
             let global = revision.as_u64();
             let mut hints = Self::default();
             if let Some(global) = global {
+                any_revision_readable = true;
                 let announced = record["dashboard_changed_sections"]
                     .as_array()
                     .into_iter()
@@ -315,19 +317,17 @@ impl Suspension {
                 *slot = Some(hints);
             }
         }
-        if let Some(mut owner) = typed {
-            // Uma revisão tipada ilegível não autoriza importar os carimbos
-            // do legado. Só uma consulta à fonte resolve o possível corte.
-            if !typed_revision_readable && legacy_voice_risk {
-                owner.require_confirmation();
-            }
-            return owner;
-        }
-        legacy.unwrap_or_else(|| Self {
+        // Uma fonte sem revisão legível não pode ocultar o possível corte
+        // de outra nem importar seus carimbos. A fonte atual resolve a dúvida.
+        let ambiguous_legacy = typed.is_some() && !typed_revision_readable && legacy_voice_risk;
+        let mut owner = typed.or(legacy).unwrap_or_else(|| Self {
             global: known,
-            needs_confirmation: unversioned_risk,
             ..Self::default()
-        })
+        });
+        if ambiguous_legacy || (!any_revision_readable && unversioned_risk) {
+            owner.require_confirmation();
+        }
+        owner
     }
 
     pub fn merge(&mut self, hints: Self) {
