@@ -633,3 +633,88 @@ fn pending_cuts_need_a_revision_to_reenable_between_them() {
         );
     }
 }
+
+#[test]
+fn a_confirmed_write_rejects_a_foreign_section_without_requiring_it_on_repair() {
+    let on = json!({"event":"write","section":"tts","revision":8,"enabled":true});
+    let mut good = read(8, Some(json!(0)));
+    good["dashboard_changed_sections"] = json!(["tts"]);
+    let wait = json!({"starts_B":0,"suspended":true,"next":"B","discarded_once":[]});
+    let play = json!({"starts_B":1,"suspended":false,"next":"C","discarded_once":[]});
+    for prior in [on, good.clone()] {
+        for marker in [None, Some(json!(0))] {
+            for birthday in [0, 8] {
+                let mut wrong = read(8, marker.clone());
+                wrong["dashboard_section_revisions"]["birthday"] = json!(birthday);
+                let mut trace = vec![prior.clone(), wrong, prepared(), finish_a(), frame()];
+                check(&initial(), &trace, wait.clone());
+                for repair in [good.clone(), read(9, Some(json!(0)))] {
+                    trace.extend([repair, frame(), frame()]);
+                    check(&initial(), &trace, play.clone());
+                    trace.truncate(5);
+                }
+            }
+        }
+    }
+
+    // Without a write, an unconfirmed 8 can still require birthday.
+    let mut partial = read(8, None);
+    partial["dashboard_section_revisions"]["birthday"] = json!(8);
+    let mut trace = vec![partial, good.clone(), prepared(), finish_a(), frame()];
+    check(&initial(), &trace, wait);
+    good["dashboard_section_revisions"]["birthday"] = json!(8);
+    trace.extend([good, frame()]);
+    check(&initial(), &trace, play);
+}
+
+#[test]
+fn a_birthday_write_does_not_confirm_a_spurious_tts_section() {
+    let birthday = json!({"event":"write","section":"birthday","revision":8});
+    let valid = json!({"event":"observe","dashboard_revision":8,
+        "dashboard_section_revisions":{"birthday":8},"dashboard_changed_sections":["birthday"],
+        "tts_enabled":true,"tts_last_disabled_revision":0});
+    for marker in [None, Some(json!(0))] {
+        let mut invalid = read(8, marker);
+        invalid["dashboard_section_revisions"]["birthday"] = json!(8);
+        let mut trace = vec![birthday.clone(), invalid, prepared(), finish_a(), frame()];
+        check(&initial(), &trace, json!({"starts_B":0,"suspended":true}));
+        trace.extend([valid.clone(), frame()]);
+        check(
+            &initial(),
+            &trace,
+            json!({"starts_B":1,"suspended":false,"next":"C","discarded_once":[]}),
+        );
+    }
+}
+
+#[test]
+fn a_profile_cannot_repair_a_read_or_supply_a_cut_or_section() {
+    for meta in [
+        json!({"type":"user"}),
+        json!({"user_id":"42"}),
+        json!({"type":"guild","user_id":42}),
+        json!({"type":null,"user_id":"42"}),
+    ] {
+        for (cut, extra) in [(0, false), (8, false), (0, true)] {
+            let mut row = read(9, Some(json!(cut)));
+            row.as_object_mut()
+                .unwrap()
+                .extend(meta.as_object().unwrap().clone());
+            if extra {
+                row["dashboard_section_revisions"]["birthday"] = json!(9);
+            }
+            let mut trace = vec![read(9, None), row, prepared(), finish_a(), frame()];
+            check(
+                &initial(),
+                &trace,
+                json!({"starts_B":0,"suspended":true,"next":"B","discarded_once":[]}),
+            );
+            trace.extend([read(9, Some(json!(0))), frame()]);
+            check(
+                &initial(),
+                &trace,
+                json!({"starts_B":1,"suspended":false,"next":"C","discarded_once":[]}),
+            );
+        }
+    }
+}

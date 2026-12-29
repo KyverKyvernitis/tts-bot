@@ -35,10 +35,10 @@ fn decode(doc: &Value, previous: Option<Snapshot>, floor: &ReadFloor) -> Option<
             if name.trim().is_empty() || stamp > revision {
                 return None;
             }
-            // A previously unseen section cannot be backdated into a
-            // complete read. Writes alone do not establish a section map.
-            if stamp <= floor.last_complete
-                && floor.sections.get(name).copied().unwrap_or(0) != stamp
+            // Neither a full read nor a contiguous, single-section write
+            // allows a different section to be backdated into its revision.
+            if stamp <= floor.mapped_through
+                && floor.confirmed.get(name).copied().unwrap_or(0) != stamp
             {
                 return None;
             }
@@ -81,12 +81,26 @@ fn decode(doc: &Value, previous: Option<Snapshot>, floor: &ReadFloor) -> Option<
 #[derive(Default)]
 struct ReadFloor {
     global: u64,
-    last_complete: u64,
+    // Separate the exact map from lower bounds found in partial reads.
+    mapped_through: u64,
+    confirmed: HashMap<String, u64>,
     sections: HashMap<String, u64>,
     cuts: BTreeSet<u64>,
 }
 
 impl ReadFloor {
+    fn accept(&mut self, event: &Value, revision: u64) {
+        self.mapped_through = revision;
+        self.confirmed.clear();
+        if let Some(stamps) = event["dashboard_section_revisions"].as_object() {
+            for (name, stamp) in stamps {
+                self.confirmed.insert(name.clone(), number(stamp));
+            }
+        }
+        self.sections.clear();
+        self.cuts.clear();
+    }
+
     fn require(&mut self, name: &str, revision: u64) {
         if !name.trim().is_empty() {
             let stamp = self.sections.entry(name.to_owned()).or_default();
@@ -99,7 +113,7 @@ impl ReadFloor {
             for (name, value) in stamps {
                 if let Some(stamp) = value
                     .as_u64()
-                    .filter(|&r| self.last_complete < r && r <= revision)
+                    .filter(|&r| self.mapped_through < r && r <= revision)
                 {
                     self.require(name, stamp);
                 }
@@ -110,7 +124,7 @@ impl ReadFloor {
     fn include(&mut self, event: &Value, revision: u64, previous: Option<Snapshot>) {
         self.global = self.global.max(revision);
         let known = previous.map_or(0, |p| p.revision);
-        if revision <= self.last_complete {
+        if revision <= self.mapped_through {
             return;
         }
         self.stamps(event, revision);
@@ -140,6 +154,14 @@ impl ReadFloor {
     }
 
     fn covered_by(&self, event: &Value, image: Snapshot) -> bool {
+        let stamps = &event["dashboard_section_revisions"];
+        // A repeat of the same revision needs the exact set of keys.
+        // Even adding a new key with stamp zero changes the section map.
+        if image.revision == self.mapped_through
+            && stamps.as_object().map_or(0, |m| m.len()) != self.confirmed.len()
+        {
+            return false;
+        }
         // Two disables need an intervening enable. Recompute in revision
         // order because a late 8 can rule out 9 and make 10 possible again.
         let required = self.cuts.iter().copied().fold(0, |last, next| {
@@ -150,11 +172,11 @@ impl ReadFloor {
             }
         });
         (required == 0 || image.last_disabled == required)
-            && self.sections.iter().all(|(name, &minimum)| {
-                event["dashboard_section_revisions"][name]
-                    .as_u64()
-                    .is_some_and(|stamp| stamp >= minimum)
-            })
+            && self
+                .confirmed
+                .iter()
+                .chain(&self.sections)
+                .all(|(name, &minimum)| stamps[name].as_u64().is_some_and(|r| r >= minimum))
     }
 }
 
@@ -177,8 +199,7 @@ impl Panel {
     fn restore(&mut self, model: &mut Comparator, initial: &Value) -> Snapshot {
         if let Some(image) = decode(initial, None, &self.floor) {
             if model.observe(image).is_ok() {
-                self.floor.stamps(initial, image.revision);
-                self.floor.last_complete = image.revision;
+                self.floor.accept(initial, image.revision);
                 self.historical_cut = Some(0);
                 return image;
             }
@@ -241,18 +262,21 @@ impl Panel {
             });
     }
 
-    // A contiguous write can establish a section that the next read must
-    // cover. Never borrow a cut from the log or require a future write.
+    // A contiguous write establishes only the section it updated. Project
+    // the map before reading hints, without applying a cut or starting audio.
     fn require_written_sections(&mut self, revision: u64) {
-        let mut cursor = self.floor.last_complete;
+        let mut cursor = self.floor.mapped_through;
         while cursor < revision {
             cursor += 1;
             let Some(write) = self.writes.get(&cursor) else {
                 break;
             };
-            if let Write::Other(name) = write {
-                self.floor.require(name, cursor);
-            }
+            let section = match write {
+                Write::Tts(_) => "tts",
+                Write::Other(name) => name.as_str(),
+            };
+            self.floor.confirmed.insert(section.to_owned(), cursor);
+            self.floor.mapped_through = cursor;
         }
     }
 
@@ -310,6 +334,12 @@ impl Panel {
 
     fn observe(&mut self, model: &mut Comparator, event: &Value) {
         let previous = model.queue().snapshot().unwrap();
+        // A profile can share the guild ID. It cannot prove a cut, add a
+        // section requirement or authorize a waiting frame.
+        let kind = &event["type"];
+        if !event["user_id"].is_null() || !(kind.is_null() || kind == "" || kind == "guild") {
+            return model.invalidate(previous.revision);
+        }
         let Some(revision) = event["dashboard_revision"].as_u64() else {
             return model.invalidate(previous.revision);
         };
@@ -361,8 +391,7 @@ impl Panel {
             assert!(model.queue().suspended());
         } else {
             // A cancellation can still block playback after a successful read.
-            self.floor.last_complete = image.revision;
-            self.floor.cuts.clear();
+            self.floor.accept(event, image.revision);
             self.historical_cut = Some(prior);
         }
     }
