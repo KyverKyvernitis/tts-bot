@@ -54,9 +54,21 @@ fn filter(id: GuildId) -> Result<Document, Error> {
 // o painel poder encaminhar os eventos sem perder precisão em JavaScript.
 // Revisões Long continuam inteiros para o Store. Não preencher valores ausentes.
 fn value(key: &str, raw: Bson) -> Result<Value, Error> {
+    // A sessão é um identificador textual atribuído pelo bot. Converter um
+    // número em string aqui encobriria um tipo inválido no refresh.
+    let snowflake =
+        key != "tts_voice_session_id" && (key.ends_with("_id") || key.ends_with("_ids"));
     match raw {
-        Bson::Int64(n) if key.ends_with("_id") || key.ends_with("_ids") => Ok(n.to_string().into()),
+        Bson::Int64(n) if snowflake => Ok(n.to_string().into()),
         Bson::Int32(n) if key == "guild_id" => Ok(n.to_string().into()),
+        // Os nomes das seções não são nomes de campos de configuração.
+        Bson::Document(doc) if key == "dashboard_section_revisions" => {
+            let mut stamps = serde_json::Map::new();
+            for (section, stamp) in doc {
+                stamps.insert(section, value("", stamp)?);
+            }
+            Ok(Value::Object(stamps))
+        }
         Bson::Document(doc) => record(doc),
         Bson::Array(items) => items
             .into_iter()
@@ -134,12 +146,13 @@ mod tests {
         let rev = 2_147_483_648_i64;
         let raw = doc! {
             "guild_id": n, "dashboard_revision": rev,
-            "dashboard_section_revisions": {"tts":rev},
+            "dashboard_section_revisions": {"tts":rev, "role_id":rev},
             "tts_enabled": true, "tts_voice_channel_id": n+1,
             "nested": {"role_ids":[n, n+1]}, "user_id": Bson::Null,
         };
         let row = record(raw).unwrap();
         assert_eq!(row["guild_id"], n.to_string());
+        assert_eq!(row["dashboard_section_revisions"]["role_id"], rev);
         assert_eq!(row["tts_voice_channel_id"], (n + 1).to_string());
         assert_eq!(
             row["nested"]["role_ids"],
@@ -156,6 +169,29 @@ mod tests {
             assert_eq!(doc.tts_revision(), rev as u64);
             assert_eq!(json!(doc)["tts_last_disabled_revision"], cut);
         }
+    }
+
+    #[test]
+    fn a_numeric_session_must_not_become_valid_text_during_refresh() {
+        use osaka_store::Store;
+        let initial = doc! {
+            "guild_id": 411_i64, "tts_voice_channel_id": 422_i64,
+            "tts_voice_session_id": "original", "bot_prefix": "!"
+        };
+        let original = GuildDocument::from_records([record(initial.clone()).unwrap()]).unwrap();
+        let mut store = Store::default();
+        let id = original.guild_id;
+        store.observe(original.clone()).unwrap();
+        let request = store.begin_bot_read(id).unwrap();
+        let mut invalid = initial;
+        invalid.insert("tts_voice_session_id", 5_i64);
+        invalid.insert("bot_prefix", "?");
+        let reply = GuildDocument::from_records([record(invalid).unwrap()]).unwrap();
+        assert_eq!(
+            store.finish_bot_read(request, reply),
+            Err(Error::InvalidDocument)
+        );
+        assert_eq!(store.get(id), Some(&original));
     }
 
     #[test]
