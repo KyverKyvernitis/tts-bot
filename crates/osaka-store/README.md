@@ -42,6 +42,12 @@ O fuso muda `guild.timezone` e exige atualização do calendário. Só a altera�
 
 ### Retomada após leitura incompleta
 
+Uma primeira leitura histórica com carimbo de TTS positivo, sem anúncio de mudança de TTS e sem a marca de desligamento, pode fornecer preferências por `get`. Enquanto a marca faltar, `voice` e a aplicação de efeitos pendentes retornam `Error::Suspended`, inclusive após restaurar o Store. O legado sem carimbo positivo mantém o comportamento anterior.
+
+Na mesma revisão, `observe`, `observe_records` ou `reconfirm_voice` podem completar **somente** a marca desconhecida com zero explícito ou um corte histórico compatível. Os demais campos precisam coincidir. A marca persiste sem novo recibo ou repetição de efeitos. Consulte `voice` mesmo se a observação devolver uma lista vazia.
+
+Se um registro da guilda indicar um possível desligamento com revisão global ilegível, o Store exige `reconfirm_voice` com uma imagem atual da fonte. O indício não avança a revisão nem fixa um corte. Repetir o cache, completar apenas a marca antiga ou atualizar a sessão pelo bot não resolve essa dúvida. O pedido de confirmação sobrevive ao reinício.
+
 Por servidor, o `Store` guarda a maior revisão global observada e a maior revisão exigida de cada seção pendente. A lista de mudanças exige o carimbo da revisão anunciada, inclusive quando ele falta no mapa. Um carimbo intermediário válido também conta. Perfis e registros de outro servidor não elevam esses limites. Uma imagem salva no formato anterior conserva somente o limite global que ela registrou.
 
 | Partindo da 7 com TTS ligado | Leitura que mantém a suspensão | Correção aceita |

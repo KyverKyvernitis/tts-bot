@@ -57,20 +57,20 @@ async function localDashboard() {
   };
   server = app.listen(0, "127.0.0.1");
   await once(server, "listening");
-  return async (id, choice) => {
+  return async (id, updates) => {
     assert.match(id, /^\d{18}$/);
     checks = 0;
     const url = `http://127.0.0.1:${server.address().port}/api/dashboard/guild/${id}/settings`;
-    const response = await localFetch(url, choice === undefined ? {} : {
+    const response = await localFetch(url, updates === undefined ? {} : {
       method: "PATCH", headers: { origin, "Content-Type": "application/json" },
-      body: JSON.stringify({ updates: { "tts.gtts_prefix": choice } }),
+      body: JSON.stringify({ updates }),
     });
     assert.equal(response.status, 200);
     assert.match(response.headers.get("cache-control"), /no-store/);
     const data = await response.json();
     assert.equal(data.ok, true);
-    if (choice !== undefined) assert.equal(checks, 2);
-    return choice === undefined ? prefixes(data) : { revision: data.revision, prefixes: prefixes(data) };
+    if (updates !== undefined) assert.equal(checks, 2);
+    return updates === undefined ? prefixes(data) : { revision: data.revision, prefixes: prefixes(data) };
   };
 }
 
@@ -78,13 +78,31 @@ try {
   let request;
   send(lab.options.mongoUri);
   for await (const line of input) {
-    const { action, id, field, choice, botFirst } = JSON.parse(line);
-    if (action === "restart") {
-      await lab.restart();
+    const { action, id, field, choice, botFirst, updates } = JSON.parse(line);
+    if (action === "restart" || action === "uri") {
+      if (action === "restart") await lab.restart();
       send(lab.options.mongoUri);
     } else if (action === "patch") {
       request ??= await localDashboard();
-      send(await request(id, choice));
+      if (updates === undefined) {
+        send(await request(id, { "tts.gtts_prefix": choice }));
+        continue;
+      }
+      // Contar só as escritas do serviço Node durante o PATCH da reentrega.
+      const collection = Object.getPrototypeOf(lab.coll);
+      const original = collection.updateOne;
+      let writes = 0;
+      collection.updateOne = async function (...args) {
+        const result = await original.apply(this, args);
+        if (result.matchedCount || result.upsertedCount) writes++;
+        return result;
+      };
+      try {
+        const result = await request(id, updates);
+        send({ ...result, writes });
+      } finally {
+        collection.updateOne = original;
+      }
     } else if (action === "read") {
       send(request ? await request(id) : prefixes(await lab.service.getSettings(id)));
     } else {

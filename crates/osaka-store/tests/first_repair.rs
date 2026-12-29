@@ -146,7 +146,7 @@ fn confirmed_nine_survives_stale_reads_and_attempted_rewrites() {
 }
 
 #[test]
-fn empty_cursor_does_not_require_a_cut_on_the_first_legacy_read() {
+fn after_an_empty_cursor_legacy_preferences_load_before_voice_is_ready() {
     for input in [Raw, Typed] {
         let mut store = Store::default();
         let id = "123456789012345678".parse().unwrap();
@@ -154,12 +154,16 @@ fn empty_cursor_does_not_require_a_cut_on_the_first_legacy_read() {
         restart(&mut store);
         assert_eq!(store.voice(id), Err(Error::Suspended));
         assert!(store.get(id).is_none());
-        let legacy = json!({"guild_id":id,"dashboard_revision":7,
+        let mut legacy = json!({"guild_id":id,"dashboard_revision":7,
             "dashboard_section_revisions":{"tts":7},"tts_enabled":true});
-        assert_eq!(input.read(&mut store, id, legacy), Ok(vec![]));
-        let doc = store.voice(id).unwrap();
+        assert_eq!(input.read(&mut store, id, legacy.clone()), Ok(vec![]));
+        let doc = store.get(id).unwrap();
         assert_eq!((doc.dashboard_revision, doc.tts_revision()), (7, 7));
         assert!(doc.tts_enabled);
+        assert_eq!(store.voice(id), Err(Error::Suspended));
+        legacy["tts_last_disabled_revision"] = json!(3);
+        assert_eq!(input.read(&mut store, id, legacy), Ok(vec![]));
+        assert_eq!(store.voice(id).unwrap().tts_last_disabled_revision, 3);
         assert!(store.pending(id).is_empty());
     }
 }
