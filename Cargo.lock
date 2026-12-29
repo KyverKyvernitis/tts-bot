@@ -84,6 +84,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "bot"
+version = "0.1.0"
+dependencies = [
+ "osaka-discord",
+ "osaka-store",
+ "osaka-voice",
+ "serde",
+ "serde_json",
+ "tts-policy",
+]
+
+[[package]]
 name = "bumpalo"
 version = "3.20.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
