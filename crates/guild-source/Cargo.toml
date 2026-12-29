@@ -1,0 +1,18 @@
+[package]
+name = "guild-source"
+version = "0.1.0"
+edition = "2021"
+publish = false
+description = "Leitura local das configurações do painel para o ensaio de voz"
+
+[dependencies]
+mongodb = { version = "~3.10.2", default-features = false, features = ["sync", "compat-3-3-0", "bson-3", "rustls-tls"] }
+osaka-store = { path = "../osaka-store" }
+osaka-voice = { path = "../osaka-voice" }
+serde_json = "1"
+# O cliente síncrono do driver inicia um runtime próprio.
+tokio = { version = "1", default-features = false, features = ["rt-multi-thread"] }
+
+[dev-dependencies]
+bot = { path = "../bot" }
+tts-policy = { path = "../tts-policy" }

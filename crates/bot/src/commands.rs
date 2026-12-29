@@ -27,9 +27,18 @@ pub(crate) struct Command {
     #[serde(deserialize_with = "snowflake")]
     event_id: u64,
     utility: bool,
+    // Autorização efetiva informada pelo receptor simulado, fora do texto.
+    #[serde(default)]
+    can_clear: bool,
     now_ms: u64,
     deadline_ms: u64,
     input: Body,
+}
+
+impl Command {
+    pub(super) fn clear_id(&self) -> String {
+        format!("discord:{}:{}", self.bot_id, self.event_id)
+    }
 }
 
 #[derive(Deserialize, Hash)]
@@ -46,7 +55,17 @@ enum Body {
 
 #[derive(Default)]
 pub(crate) struct Commands {
-    seen: HashMap<(u64, u64, u64), (Identity, u64)>,
+    seen: HashMap<(u64, u64, u64), Seen>,
+}
+
+struct Seen {
+    identity: Identity,
+    input: u64,
+    clear_revision: Option<u64>,
+}
+
+fn clear_route(revision: u64) -> Value {
+    json!({"route": "clear", "revision": revision})
 }
 
 impl Commands {
@@ -66,20 +85,38 @@ impl Commands {
         // O Dispatcher toma texto emprestado durante uma linha. Entre linhas,
         // só a chave impede reexecução. O resumo distingue conflitos sem reter texto.
         let key = (id.bot_id, id.guild_id, id.event_id);
-        let receipt = (id, self.seen.hasher().hash_one(&event.input));
+        let input = self.seen.hasher().hash_one(&event.input);
         if let Some(prior) = self.seen.get(&key) {
-            return Err(if *prior == receipt {
-                "duplicate"
-            } else {
-                "conflict"
-            });
+            if prior.identity != id || prior.input != input {
+                return Err("conflict");
+            }
+            // Uma resposta perdida recupera o recibo da limpeza original,
+            // inclusive se o prefixo já mudou. Recusas continuam consumidas.
+            return prior.clear_revision.map(clear_route).ok_or("duplicate");
         }
         if self.seen.len() >= EVENT_LIMIT {
             return Err("command_limit");
         }
         // Uma recusa também consome o evento, mesmo se a permissão mudar.
-        self.seen.insert(key, receipt);
+        let receipt = self.seen.entry(key).or_insert(Seen {
+            identity: id,
+            input,
+            clear_revision: None,
+        });
         let doc = doc.filter(|d| d.guild_id == guild).ok_or("unavailable")?;
+        if let Body::Message { content } = &event.input {
+            if content.trim().to_lowercase() == format!("{}clear", doc.bot_prefix().to_lowercase())
+            {
+                if event.now_ms >= event.deadline_ms {
+                    return Err("expired");
+                }
+                if !event.can_clear {
+                    return Err("denied");
+                }
+                receipt.clear_revision = Some(doc.dashboard_revision);
+                return Ok(clear_route(doc.dashboard_revision));
+            }
+        }
         let input = match &event.input {
             Body::Message { content } => Input::Message {
                 content,
