@@ -5,6 +5,9 @@ pub mod admission;
 pub mod compatibility;
 pub mod history;
 pub mod jobs;
+pub mod mixer;
 pub mod playback;
 pub mod protocol;
 pub mod session;
+
+pub use playback::worker_mixer;
