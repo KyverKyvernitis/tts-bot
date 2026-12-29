@@ -2,6 +2,11 @@
 //! primeiros quadros. Nenhum chamador fornece um snapshot para autorizar a fila.
 #![forbid(unsafe_code)]
 
+mod cancellation;
+
+pub use cancellation::{CancelError, ClearReceipt, Playback, Terminal};
+pub use osaka_tts::{Play, Session};
+
 use osaka_store::{BotRead, Error, GuildDocument, GuildId, ReceiptKey, Store};
 use osaka_tts::queue::{Admission, GuildQueue, Snapshot};
 use serde_json::Value;
@@ -12,11 +17,14 @@ pub struct VoiceConsumer {
     store: Store,
     capacity: usize,
     active: BTreeMap<u64, ActiveQueue>,
+    // Reentregas do ensaio ainda podem chegar depois de release_idle.
+    history: BTreeMap<u64, cancellation::History>,
 }
 
 struct ActiveQueue {
     queue: GuildQueue,
     instance: Arc<()>,
+    last_playback: Option<Playback>,
 }
 
 /// Um token só identifica uma fala dentro da instância que o reservou.
@@ -30,6 +38,10 @@ pub struct Reservation {
 impl Reservation {
     pub fn token(&self) -> u64 {
         self.token
+    }
+
+    fn belongs_to(&self, slot: &ActiveQueue) -> bool {
+        Arc::ptr_eq(&slot.instance, &self.instance)
     }
 }
 
@@ -66,6 +78,7 @@ impl VoiceConsumer {
             store,
             capacity,
             active: BTreeMap::new(),
+            history: BTreeMap::new(),
         })
     }
 
@@ -269,6 +282,7 @@ impl VoiceConsumer {
                 ActiveQueue {
                     queue,
                     instance: Arc::new(()),
+                    last_playback: None,
                 },
             );
         }
@@ -288,7 +302,7 @@ impl VoiceConsumer {
     fn owner(&mut self, r: &Reservation) -> Option<&mut GuildQueue> {
         self.active
             .get_mut(&r.guild.get())
-            .filter(|slot| Arc::ptr_eq(&slot.instance, &r.instance))
+            .filter(|slot| r.belongs_to(slot))
             .map(|slot| &mut slot.queue)
     }
 
@@ -301,14 +315,9 @@ impl VoiceConsumer {
     }
 
     /// Chamar no primeiro quadro, sob a mesma ordem exclusiva das leituras.
+    /// Para ensaios antigos, a identidade local é gerada no início da fala.
     pub fn try_start(&mut self, r: &Reservation) -> Result<bool, Error> {
-        let state = snapshot(self.store.voice(r.guild)?);
-        let Some(queue) = self.owner(r) else {
-            return Ok(false);
-        };
-        queue
-            .try_start(state, r.token)
-            .map_err(|_| Error::InvalidRevision)
+        self.start(r, None)
     }
 
     pub fn finish(&mut self, r: &Reservation) -> bool {
