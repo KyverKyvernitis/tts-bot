@@ -84,24 +84,25 @@ descartadas uma vez. A nova entrega do recibo devolve 2 e preserva D.
 A edição de aniversário exige transação. Em standalone, a recusa preserva
 a revisão 9. No replica set, o painel chega à 10 com TTS na 9 e corte na 8.
 
-## Cruzar com a coordenação
+## Testar a integração do lote 04
 
-Em um diretório descartável, extraia a árvore central e sobreponha somente
-este pacote e o lock da entrega. O arquivo `lab/central.rs` usa métodos de
-`bot` introduzidos após a base de 04A. Copie-o somente nesse ensaio.
+O Cargo já compila `lab/central.rs` como exemplo `central` na árvore conjunta.
+Para conferir também a voz e o cancelamento no mesmo processo do bot, use o
+diretório `dashboard/backend` e as variáveis da etapa anterior. Os testes
+precisam dos três executáveis locais. Confira se não houve testes ignorados.
 
 ```sh
-# Na raiz, com ambos os commits disponíveis e o SHA de 04A em U1.
-LAB="$(mktemp -d)"
-git archive 40abc5c0bf29759a185f4482d8add61bdd2d6017 | tar -x -C "$LAB"
-git archive "$U1" Cargo.lock crates/guild-source | tar -x -C "$LAB"
-cd "$LAB"
-cp crates/guild-source/lab/central.rs crates/guild-source/examples/central.rs
-export CARGO_TARGET_DIR="$LAB/target"
+(
+  set -e
+  for perfil in debug release; do
+    export OSAKA_TEST_BOT="$BIN/$perfil/bot"
+    export OSAKA_TEST_GUILD_SOURCE="$BIN/$perfil/guild-source"
+    node --import tsx ../../crates/guild-source/lab/mongo.mjs "$BIN/$perfil" --central
+    node --import tsx --test tests/integration/dashboard-bot-*.test.ts
+  done
+)
 ```
 
-Repita os comandos de teste e compilação no diretório descartável e acrescente
-`--central` depois de `"$BIN/debug"` ou `"$BIN/release"` nas chamadas de Node.
 A prova chama `Replay::refresh_from` e `Replay::reconfirm_from` com a consulta
 dentro da função. A preparação de B sobrevive à contradição, mas o primeiro
 quadro só começa uma vez, após reconfirmação da fonte íntegra.

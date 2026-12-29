@@ -1,4 +1,4 @@
-//! Somente na cópia de integração de 40abc5c0 com 04A, como examples/central.rs.
+//! Reconfirmação de voz e leitura da sessão no processo integrado de laboratório.
 #![forbid(unsafe_code)]
 use bot::Replay;
 use guild_source::{replay_event, MongoSource, ReplayOp, Source};
