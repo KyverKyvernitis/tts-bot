@@ -2,7 +2,7 @@
 //! wire decoder. Unknown events/expectations must fail instead of being skipped.
 use osaka_tts::{queue::Snapshot, Cancel, Comparator, Outcome, Play, Session};
 use serde_json::{json, Value};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use tts_policy::pending::Entry;
 
 fn text(value: &Value) -> &str {
@@ -16,7 +16,7 @@ fn number(value: &Value) -> u64 {
 // Keep absence distinct from a recorded zero. A legacy document without a
 // per-section revision can be hydrated. A positive TTS stamp needs the marker
 // on every read, including the first read and birthday-only updates.
-fn decode(doc: &Value, previous: Option<Snapshot>) -> Option<Snapshot> {
+fn decode(doc: &Value, previous: Option<Snapshot>, floor: &ReadFloor) -> Option<Snapshot> {
     let revision = match doc.get("dashboard_revision") {
         None if previous.is_none() => 0,
         _ => doc["dashboard_revision"].as_u64()?,
@@ -33,6 +33,13 @@ fn decode(doc: &Value, previous: Option<Snapshot>) -> Option<Snapshot> {
         for (name, stamp) in stamps {
             let stamp = stamp.as_u64()?;
             if name.trim().is_empty() || stamp > revision {
+                return None;
+            }
+            // A previously unseen section cannot be backdated into a
+            // complete read. Writes alone do not establish a section map.
+            if stamp <= floor.last_complete
+                && floor.sections.get(name).copied().unwrap_or(0) != stamp
+            {
                 return None;
             }
             current |= stamp == revision;
@@ -69,20 +76,109 @@ fn decode(doc: &Value, previous: Option<Snapshot>) -> Option<Snapshot> {
     })
 }
 
+// A rejected read can still prove that a section changed or TTS was turned
+// off. Keep these requirements separate from the image applied to the queue.
+#[derive(Default)]
+struct ReadFloor {
+    global: u64,
+    last_complete: u64,
+    sections: HashMap<String, u64>,
+    cuts: BTreeSet<u64>,
+}
+
+impl ReadFloor {
+    fn require(&mut self, name: &str, revision: u64) {
+        if !name.trim().is_empty() {
+            let stamp = self.sections.entry(name.to_owned()).or_default();
+            *stamp = (*stamp).max(revision);
+        }
+    }
+
+    fn stamps(&mut self, event: &Value, revision: u64) {
+        if let Some(stamps) = event["dashboard_section_revisions"].as_object() {
+            for (name, value) in stamps {
+                if let Some(stamp) = value
+                    .as_u64()
+                    .filter(|&r| self.last_complete < r && r <= revision)
+                {
+                    self.require(name, stamp);
+                }
+            }
+        }
+    }
+
+    fn include(&mut self, event: &Value, revision: u64, previous: Option<Snapshot>) {
+        self.global = self.global.max(revision);
+        let known = previous.map_or(0, |p| p.revision);
+        if revision <= self.last_complete {
+            return;
+        }
+        self.stamps(event, revision);
+        let mut announced_tts = false;
+        if let Some(changed) = event["dashboard_changed_sections"].as_array() {
+            for name in changed.iter().filter_map(Value::as_str) {
+                self.require(name, revision);
+                announced_tts |= name == "tts";
+            }
+        }
+
+        // The marker and its supporting evidence must come from one read.
+        // An explicit off at the announced revision can survive a broken map.
+        let Some(cut) = event["tts_last_disabled_revision"].as_u64() else {
+            return;
+        };
+        if cut <= known || previous.is_some_and(|p| !p.enabled && cut == known + 1) {
+            return;
+        }
+        let enabled = event["tts_enabled"].as_bool();
+        let stamped = event["dashboard_section_revisions"]["tts"]
+            .as_u64()
+            .is_some_and(|r| cut <= r && r <= revision && (cut != r || enabled != Some(true)));
+        if stamped || (announced_tts && enabled == Some(false) && cut == revision) {
+            self.cuts.insert(cut);
+        }
+    }
+
+    fn covered_by(&self, event: &Value, image: Snapshot) -> bool {
+        // Two disables need an intervening enable. Recompute in revision
+        // order because a late 8 can rule out 9 and make 10 possible again.
+        let required = self.cuts.iter().copied().fold(0, |last, next| {
+            if last == 0 || next - last >= 2 {
+                next
+            } else {
+                last
+            }
+        });
+        (required == 0 || image.last_disabled == required)
+            && self.sections.iter().all(|(name, &minimum)| {
+                event["dashboard_section_revisions"][name]
+                    .as_u64()
+                    .is_some_and(|stamp| stamp >= minimum)
+            })
+    }
+}
+
+enum Write {
+    Tts(bool),
+    Other(String),
+}
+
 // The queue models transitions after admission. A cut first confirmed at or
 // before the initial admission belongs to the history, not to a new transition.
 #[derive(Default)]
 struct Panel {
     historical_cut: Option<u64>,
     needs_source: bool,
-    read_floor: u64,
-    writes: BTreeMap<u64, Option<bool>>,
+    floor: ReadFloor,
+    writes: BTreeMap<u64, Write>,
 }
 
 impl Panel {
     fn restore(&mut self, model: &mut Comparator, initial: &Value) -> Snapshot {
-        if let Some(image) = decode(initial, None) {
+        if let Some(image) = decode(initial, None, &self.floor) {
             if model.observe(image).is_ok() {
+                self.floor.stamps(initial, image.revision);
+                self.floor.last_complete = image.revision;
                 self.historical_cut = Some(0);
                 return image;
             }
@@ -90,6 +186,7 @@ impl Panel {
         // Restore A and the existing reservations from the v1 history. This
         // provisional state cannot authorize new work or supply a cut.
         let revision = initial["dashboard_revision"].as_u64().unwrap_or(0);
+        self.floor.include(initial, revision, None);
         let history = Snapshot {
             revision,
             tts_revision: initial["dashboard_section_revisions"]["tts"]
@@ -136,19 +233,38 @@ impl Panel {
 
     fn record(&mut self, event: &Value) {
         let revision = number(&event["revision"]);
-        let change = (event["section"] == "tts").then(|| event["enabled"].as_bool().unwrap());
-        self.writes.entry(revision).or_insert(change);
+        self.writes
+            .entry(revision)
+            .or_insert_with(|| match text(&event["section"]) {
+                "tts" => Write::Tts(event["enabled"].as_bool().unwrap()),
+                name => Write::Other(name.to_owned()),
+            });
+    }
+
+    // A contiguous write can establish a section that the next read must
+    // cover. Never borrow a cut from the log or require a future write.
+    fn require_written_sections(&mut self, revision: u64) {
+        let mut cursor = self.floor.last_complete;
+        while cursor < revision {
+            cursor += 1;
+            let Some(write) = self.writes.get(&cursor) else {
+                break;
+            };
+            if let Write::Other(name) = write {
+                self.floor.require(name, cursor);
+            }
+        }
     }
 
     // Only a continuous log can drive the write-only scenarios. Never fill
     // in a missing marker on a read, even if the log contains every write.
     fn through(&self, mut state: Snapshot, limit: u64) -> Snapshot {
         while state.revision < limit {
-            let Some(&change) = self.writes.get(&(state.revision + 1)) else {
+            let Some(change) = self.writes.get(&(state.revision + 1)) else {
                 break;
             };
             state.revision += 1;
-            if let Some(enabled) = change {
+            if let &Write::Tts(enabled) = change {
                 state.tts_revision = state.revision;
                 if state.enabled && !enabled {
                     state.last_disabled = state.revision;
@@ -177,8 +293,8 @@ impl Panel {
             return false;
         }
         let mut last_on = known.enabled.then_some(known.revision);
-        for (&rev, &change) in self.writes.range(known.revision + 1..=image.revision) {
-            let Some(on) = change else { continue };
+        for (&rev, change) in self.writes.range(known.revision + 1..=image.revision) {
+            let &Write::Tts(on) = change else { continue };
             if image.tts_revision < rev
                 || (image.tts_revision == rev && image.enabled != on)
                 || (!on && last_on.is_some_and(|r| image.last_disabled <= r))
@@ -210,11 +326,19 @@ impl Panel {
         }
         // The queue may replay a receipt for an older read, even while a
         // newer one is incomplete. A replay cannot confirm the initial cut.
-        if self.needs_source || revision < self.read_floor.max(current.revision) {
+        if self.needs_source || revision < current.revision {
             return;
         }
-        self.read_floor = revision;
-        let Some(mut image) = decode(event, Some(previous)) else {
+        // Even a response below the pending global revision can reveal a
+        // newer section or cut than the last accepted state.
+        self.require_written_sections(revision);
+        self.floor.include(event, revision, Some(previous));
+        if revision < self.floor.global {
+            return;
+        }
+        let Some(mut image) = decode(event, Some(previous), &self.floor)
+            .filter(|image| self.floor.covered_by(event, *image))
+        else {
             return model.invalidate(revision);
         };
         // A confirmed historical cut (e.g. 3 for a reservation admitted at 7)
@@ -237,6 +361,8 @@ impl Panel {
             assert!(model.queue().suspended());
         } else {
             // A cancellation can still block playback after a successful read.
+            self.floor.last_complete = image.revision;
+            self.floor.cuts.clear();
             self.historical_cut = Some(prior);
         }
     }
@@ -524,12 +650,18 @@ mod tests {
 
     #[test]
     fn a_missing_section_defaults_to_zero_even_after_a_birthday_write() {
-        let legacy = decode(&json!({"dashboard_revision":7, "tts_enabled":true}), None).unwrap();
+        let floor = ReadFloor::default();
+        let legacy = decode(
+            &json!({"dashboard_revision":7, "tts_enabled":true}),
+            None,
+            &floor,
+        )
+        .unwrap();
         let birthday = json!({"dashboard_revision":8, "tts_enabled":true,
             "dashboard_section_revisions":{"birthday":8}});
         assert_eq!(legacy.tts_revision, 0);
         assert_eq!(
-            decode(&birthday, Some(legacy)),
+            decode(&birthday, Some(legacy), &floor),
             Some(Snapshot {
                 revision: 8,
                 ..legacy
@@ -543,28 +675,49 @@ mod tests {
             "queue_generation":0, "session":{"bot_id":"1","worker_id":"w1","generation":7},
             "music":{"state":"playing"},"pending":[],
             "reserved":{"id":"B","token":2,"group":"b","signature":"b","admission_revision":7}});
-        let mut case = json!({"id":"ambiguous-writer","events":[
+        let case = json!({"id":"ambiguous-writer","events":[
             {"at_ms":101,"seq":1,"event":"prepared","token":2},
             {"at_ms":102,"seq":2,"event":"observe","dashboard_revision":9,
              "dashboard_changed_sections":["tts"],"tts_enabled":true},
             {"at_ms":103,"seq":3,"event":"try_first_frame","id":"B"}
         ],"expect":{"revision":7,"suspended":true,"starts_B":0,"next":"B"}});
-        run(1, &initial, &case);
-        for stamps in [json!({}), json!({"birthday":8}), json!({"birthday":9})] {
-            case["events"][1]["dashboard_section_revisions"] = stamps;
-            run(1, &initial, &case);
-        }
-        for cut in [0, 8] {
-            let mut fixed = case.clone();
-            fixed["events"].as_array_mut().unwrap().extend([
-                json!({"at_ms":104,"seq":4,"event":"observe","dashboard_revision":9,
-                    "dashboard_section_revisions":{"tts":9},"tts_enabled":true,
-                    "tts_last_disabled_revision":cut}),
-                json!({"at_ms":105,"seq":5,"event":"try_first_frame","id":"B"}),
-            ]);
-            fixed["expect"] = json!({"revision":9,"suspended":false,"cut":cut,
-                "starts_B":u64::from(cut==0),"discarded_once":if cut==0 {vec![]} else {vec!["B"]}});
-            run(1, &initial, &fixed);
+        for stamps in [
+            None,
+            Some(json!({})),
+            Some(json!({"birthday":8})),
+            Some(json!({"birthday":9})),
+        ] {
+            let mut partial = case.clone();
+            if let Some(stamps) = stamps {
+                partial["events"][1]["dashboard_section_revisions"] = stamps;
+            }
+            run(1, &initial, &partial);
+            for cut in [0, 8] {
+                let mut fixed = partial.clone();
+                fixed["events"].as_array_mut().unwrap().extend([
+                    json!({"at_ms":104,"seq":4,"event":"observe","dashboard_revision":9,
+                        "dashboard_section_revisions":{"tts":9},"tts_enabled":true,
+                        "tts_last_disabled_revision":cut}),
+                    json!({"at_ms":105,"seq":5,"event":"try_first_frame","id":"B"}),
+                ]);
+                if let Some(stamp) =
+                    partial["events"][1]["dashboard_section_revisions"].get("birthday")
+                {
+                    // A TTS-only reread still omits the observed birthday stamp.
+                    run(1, &initial, &fixed);
+                    let mut full = fixed["events"][3].clone();
+                    full["at_ms"] = json!(106);
+                    full["seq"] = json!(6);
+                    full["dashboard_section_revisions"]["birthday"] = stamp.clone();
+                    fixed["events"].as_array_mut().unwrap().extend([
+                        full,
+                        json!({"at_ms":107,"seq":7,"event":"try_first_frame","id":"B"}),
+                    ]);
+                }
+                fixed["expect"] = json!({"revision":9,"suspended":false,"cut":cut,
+                    "starts_B":u64::from(cut==0),"discarded_once":if cut==0 {vec![]} else {vec!["B"]}});
+                run(1, &initial, &fixed);
+            }
         }
     }
 
