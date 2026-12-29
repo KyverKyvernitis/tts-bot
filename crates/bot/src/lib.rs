@@ -3,6 +3,7 @@
 #![forbid(unsafe_code)]
 
 mod commands;
+mod source;
 mod voice;
 
 use commands::Commands;
@@ -40,14 +41,8 @@ impl Replay {
         let id: GuildId = serde_json::from_value(guild)?;
         let op = serde_json::from_value(event)?;
         let result = self.apply(id, op);
+        self.retain_live_handles(id);
         let queue = self.consumer.queue(id);
-        let playing = queue.and_then(|q| q.current());
-        let reserved = queue.and_then(|q| q.reserved());
-        // Um corte pode revogar B enquanto A ainda está tocando, inclusive
-        // quando a operação devolveu erro. A fila é a autoridade nos dois casos.
-        self.handles.retain(|&(guild, token), _| {
-            guild != id.get() || playing == Some(token) || reserved == Some(token)
-        });
         let store = self.consumer.store();
         let doc = store.get(id);
         let ready = store.voice(id).is_ok_and(|d| d.tts_enabled)
@@ -58,8 +53,8 @@ impl Replay {
             "tts_enabled": doc.map(|d| d.tts_enabled),
             "voice_ready": ready,
             "generation": queue.map(|q| q.generation()),
-            "playing": playing,
-            "reserved": reserved,
+            "playing": queue.and_then(|q| q.current()),
+            "reserved": queue.and_then(|q| q.reserved()),
             "next": queue.and_then(|q| q.next()),
             "discarded": queue.map(|q| q.discarded()).unwrap_or_default(),
         });
@@ -70,5 +65,16 @@ impl Replay {
             Err(code) => reply["error"] = Value::from(code),
         }
         Ok(reply)
+    }
+
+    fn retain_live_handles(&mut self, id: GuildId) {
+        let queue = self.consumer.queue(id);
+        let playing = queue.and_then(|q| q.current());
+        let reserved = queue.and_then(|q| q.reserved());
+        // Um corte pode revogar B enquanto A ainda está tocando, inclusive
+        // quando a operação devolveu erro. A fila é a autoridade nos dois casos.
+        self.handles.retain(|&(guild, token), _| {
+            guild != id.get() || playing == Some(token) || reserved == Some(token)
+        });
     }
 }
