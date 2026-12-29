@@ -15,3 +15,6 @@ pub use consumer::{observe, reconfirm, refresh, replay_event, ReplayOp};
 
 mod mongo;
 pub use mongo::MongoSource;
+
+mod session;
+pub use session::BotSession;

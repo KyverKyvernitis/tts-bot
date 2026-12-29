@@ -665,6 +665,7 @@ dependencies = [
  "mongodb",
  "osaka-store",
  "osaka-voice",
+ "serde",
  "serde_json",
  "tokio",
  "tts-policy",
