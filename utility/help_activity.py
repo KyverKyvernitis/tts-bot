@@ -17,6 +17,7 @@ _CATEGORY_BY_MODULE = {
     "musica": "music",
     "role_icons": "server",
     "say": "server",
+    "self_roles": "server",
     "tickets": "server",
     "tts": "voice",
     "welcome": "server",

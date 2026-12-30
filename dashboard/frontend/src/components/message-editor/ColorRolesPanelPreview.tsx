@@ -9,6 +9,7 @@ import {
   normalizeColorPanelLayout,
   updatePanelSlots,
 } from "../color-roles/colorRolesModel";
+import { SmartSelect } from "../SmartSelect";
 import { needsLightOutline } from "./messagePreviewModel";
 import type { PreviewCoreProps } from "./messagePreviewTypes";
 
@@ -90,6 +91,14 @@ export function ColorRolesPanelPreview(props: PreviewCoreProps) {
           );
         })}
       </div>
+
+      <SmartSelect
+        ariaLabel="Escolha uma cor" placeholder="Escolha uma cor"
+        value={selectedSlot ? String(selectedSlot.number) : ""}
+        options={panelSlots.map((slot, index) => ({ value: String(slot.number), label: `${index + 1}. ${slot.name}`.slice(0, 100) }))}
+        disabled={!interactive || !slotsField}
+        onChange={value => selectSlot(Number(value), true)}
+      />
 
       {interactive && selectedSlot && (
         <div className="osk-color-panel-canvas__selection-tools">

@@ -1085,6 +1085,16 @@
       "permission": "ticket_staff"
     },
     {
+      "key": "cargos",
+      "category": "server",
+      "group": "Personalização",
+      "description": "Edita e publica menus de cargos por categoria.",
+      "usage": "{bot_prefix}cargos",
+      "search_terms": ["registro", "pronomes", "jogos", "autocargos", "cargos"],
+      "permission": "administrator",
+      "detail_note": "Cada categoria tem seu próprio canal e seleção única ou múltipla."
+    },
+    {
       "key": "color",
       "category": "server",
       "group": "Personalização",

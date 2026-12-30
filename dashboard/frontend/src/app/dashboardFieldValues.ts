@@ -154,6 +154,7 @@ export function displayDashboardValue(
   if (field.type === "role_multi") return Array.isArray(value) && value.length ? `${value.length} cargo${value.length === 1 ? "" : "s"}` : "Nenhum cargo";
   if (field.type === "string_list") return Array.isArray(value) && value.length ? `${value.length} item${value.length === 1 ? "" : "s"}` : "Lista vazia";
   if (field.type === "form_fields") return Array.isArray(value) && value.length ? `${value.length} pergunta${value.length === 1 ? "" : "s"}` : "Nenhuma pergunta";
+  if (field.type === "role_panels") return Array.isArray(value) ? `${value.length} mensagens` : "Sem mensagens";
   if (field.type === "color_slots") return value && typeof value === "object" ? `${Object.keys(value as object).length} opções` : "Nenhuma opção";
   if (field.type === "color_panel_layout") return Array.isArray(value) ? `${value.length} painel${value.length === 1 ? "" : "éis"}` : "Nenhum painel";
   if (field.type === "channel" || field.type === "role") {

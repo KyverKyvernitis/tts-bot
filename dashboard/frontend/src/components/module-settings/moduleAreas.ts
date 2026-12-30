@@ -6,7 +6,7 @@ const AREAS: Record<string, ModuleArea[]> = {
   welcome: [area("entry", "Entrada", "Mensagem de entrada", "Aparência"), area("private", "Mensagem privada", "Mensagem privada"), area("roles", "Cargos", "Cargos")],
   forms: [area("panel", "Painel", "Canais", "Painel"), area("questions", "Perguntas", "Perguntas"), area("responses", "Respostas", "Resposta"), area("approval", "Aprovação", "Aprovação")],
   tickets: [area("panel", "Painel", "Painel"), area("service", "Atendimento", "Atendimento", "Comportamento"), area("flows", "Fluxos", "Fluxos", "Denúncias", "Textos"), area("permissions", "Permissões", "Permissões")],
-  color_roles: [area("panels", "Painéis e cores", "Painel"), area("messages", "Mensagens", "Mensagens")],
+  color_roles: [area("panels", "Cores", "Painel"), area("roles", "Registro", "Registro"), area("messages", "Respostas de cor", "Mensagens")],
   birthday: [area("register", "Cadastro", "Geral", "Canais", "Registro de datas"), area("announcements", "Avisos", "Avisos"), area("calendar", "Calendário", "Calendário")],
   tts: [area("voice", "Voz", "Voz"), area("behavior", "Comportamento", "Comportamento")],
   economy: [area("games", "Jogos do servidor", "Geral", "Permissões")],

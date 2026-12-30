@@ -20,6 +20,7 @@ import type {
   DashboardOptionsPayload,
 } from "../types/dashboard";
 import { SmartSelect } from "./SmartSelect";
+import { RolePanelsEditor } from "./dashboard-fields/RolePanelsEditor";
 import { RoleMultiEditor } from "./dashboard-fields/RoleMultiEditor";
 import { StringListEditor } from "./dashboard-fields/StringListEditor";
 import { FormFieldsEditor } from "./dashboard-fields/FormFieldsEditor";
@@ -42,7 +43,7 @@ export function DashboardFieldControl(props: DashboardFieldControlProps) {
   const errorId = useId();
   const error = feedback.errors[props.field.id] || (touched ? dashboardFieldError(props.field, props.value) : null);
   const attributes: AriaAttributes = { "aria-invalid": error ? true : undefined, "aria-describedby": error ? errorId : undefined };
-  const needsOptions = ["channel", "role", "role_multi", "color_slots"].includes(props.field.type);
+  const needsOptions = ["channel", "role", "role_multi", "role_panels", "color_slots"].includes(props.field.type);
   if (needsOptions && !props.guildOptions?.ok) return <div className="osk-field-control osk-field-unavailable" data-field-id={props.field.id}>
     <SmartSelect value="" options={[]} onChange={() => undefined} disabled ariaLabel={props.field.label} placeholder={feedback.optionsBusy ? "Carregando opções..." : "Opções indisponíveis"} />
     <small>A seleção atual está preservada.</small>{feedback.onRetryOptions && <button type="button" disabled={feedback.optionsBusy} onClick={feedback.onRetryOptions}>{feedback.optionsBusy ? "Carregando..." : "Tentar novamente"}</button>}
@@ -100,6 +101,10 @@ function FieldControl({ field, value, guildOptions, onChange, onTextSelection, s
 
   if (field.type === "form_fields") {
     return <FormFieldsEditor field={field} value={value} onChange={onChange} />;
+  }
+
+  if (field.type === "role_panels" && guildOptions?.ok) {
+    return <RolePanelsEditor field={field} value={value} guild={guildOptions} onChange={onChange} />;
   }
 
   if (field.type === "color_slots") {
