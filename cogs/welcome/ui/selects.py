@@ -103,7 +103,7 @@ class _MessageActionSelect(discord.ui.Select):
             return
         if action == "restore":
             cfg = {**self.panel.config, "public": dict(DEFAULT_PUBLIC)}
-            await self.panel.save_config(cfg, "Texto padrão restaurado.")
+            await self.panel.save_config(cfg, "Texto padrão restaurado")
         else:
             self.panel.notice = ""
             self.panel.go_to(action)
@@ -129,7 +129,7 @@ class _PresetSelect(discord.ui.Select):
         preset = PRESETS.get(key)
         if preset is None:
             await interaction.response.send_message(
-                view=_make_notice_view("Modelo indisponível", "Escolha uma opção da lista.", ok=False),
+                view=_make_notice_view("Modelo indisponível", "Escolha uma opção da lista", ok=False),
                 ephemeral=True,
             )
             return
@@ -146,7 +146,7 @@ class _PresetSelect(discord.ui.Select):
                 footer_text=cfg["public"]["footer"],
             )
         if await self.panel.save_config(cfg, ""):
-            self.panel.go_back(f"Modelo **{preset['label']}** aplicado.")
+            self.panel.go_back(f"Modelo **{preset['label']}** aplicado")
         self.panel._rebuild()
         await interaction.response.edit_message(view=self.panel)
 
@@ -164,7 +164,7 @@ class _RenderModeSelect(discord.ui.Select):
     async def callback(self, interaction: discord.Interaction):
         mode = str(self.values[0])
         cfg = self.panel.cog._switch_public_mode(self.panel.config, mode)
-        await self.panel.save_config(cfg, f"Modo ajustado para **{RENDER_MODE_LABELS.get(mode, 'Cartão')}**.")
+        await self.panel.save_config(cfg, f"Modo ajustado para **{RENDER_MODE_LABELS.get(mode, 'Cartão')}**")
         self.panel._rebuild(member=interaction.user if isinstance(interaction.user, discord.Member) else None)
         await interaction.response.edit_message(view=self.panel)
 
@@ -196,7 +196,7 @@ class _ChannelSelect(discord.ui.ChannelSelect):
         channel = await self.panel.cog._resolve_text_channel(interaction.guild, selected)
         if channel is None:
             await interaction.response.send_message(
-                view=_make_notice_view("Canal inválido", "Escolha um canal de texto.", ok=False),
+                view=_make_notice_view("Canal inválido", "Escolha um canal de texto", ok=False),
                 ephemeral=True,
             )
             return
@@ -230,7 +230,7 @@ class _ChannelActionSelect(discord.ui.Select):
         cfg["channel_id"] = 0
         cfg["enabled"] = False
         if await self.panel.save_config(cfg, ""):
-            self.panel.go_back("Canal removido.")
+            self.panel.go_back("Canal removido")
         self.panel._rebuild()
         await interaction.response.edit_message(view=self.panel)
 
@@ -251,7 +251,7 @@ class _WebhookNameModeSelect(discord.ui.Select):
         webhook = dict(cfg.get("webhook") or {})
         webhook["name_mode"] = str(self.values[0])
         cfg["webhook"] = webhook
-        await self.panel.save_config(cfg, f"Nome do webhook: **{WEBHOOK_NAME_LABELS.get(webhook['name_mode'], 'Nome personalizado')}**.")
+        await self.panel.save_config(cfg, f"Nome do webhook: **{WEBHOOK_NAME_LABELS.get(webhook['name_mode'], 'Nome personalizado')}**")
         self.panel._rebuild(member=interaction.user if isinstance(interaction.user, discord.Member) else None)
         await interaction.response.edit_message(view=self.panel)
 
@@ -271,7 +271,7 @@ class _WebhookActionSelect(discord.ui.Select):
         if action == "setup":
             if not _advanced_modal_supported("Label"):
                 await interaction.response.send_message(
-                    view=_make_notice_view("Ainda não disponível", "Não consegui abrir o formulário do webhook. Peça a quem cuida do bot para atualizá-lo.", ok=False),
+                    view=_make_notice_view("Ainda não disponível", "Peça a quem cuida do bot para atualizá-lo e liberar o formulário do webhook", ok=False),
                     ephemeral=True,
                 )
                 return
@@ -282,7 +282,7 @@ class _WebhookActionSelect(discord.ui.Select):
             return
         cfg = deepcopy(self.panel.config)
         cfg["webhook"] = self.panel.cog._default_webhook_config()
-        await self.panel.save_config(cfg, "Envio pelo bot ativado.")
+        await self.panel.save_config(cfg, "Envio pelo bot ativado")
         self.panel.screen = "webhook"
         self.panel._rebuild()
         await interaction.response.edit_message(view=self.panel)
@@ -305,7 +305,7 @@ class _WebhookExistingSelect(discord.ui.Select):
         selected = next((item for item in self.panel.webhook_choices if str(item.get("id")) == wid), None)
         if selected is None:
             await interaction.response.send_message(
-                view=_make_notice_view("Webhook indisponível", "Escolha uma opção válida.", ok=False),
+                view=_make_notice_view("Webhook indisponível", "Escolha uma opção válida", ok=False),
                 ephemeral=True,
             )
             return
@@ -319,7 +319,7 @@ class _WebhookExistingSelect(discord.ui.Select):
         })
         cfg["webhook"] = webhook_cfg
         if await self.panel.save_config(cfg, ""):
-            self.panel.go_back("Webhook escolhido.")
+            self.panel.go_back("Webhook escolhido")
         self.panel._rebuild()
         await interaction.response.edit_message(view=self.panel)
 
@@ -342,7 +342,7 @@ class _DmActionSelect(discord.ui.Select):
         if action == "config":
             if not _advanced_modal_supported("Label", "RadioGroup", "CheckboxGroup"):
                 await interaction.response.send_message(
-                    view=_make_notice_view("Ainda não disponível", "Não consegui abrir as opções de mensagem privada. Peça a quem cuida do bot para atualizá-lo.", ok=False),
+                    view=_make_notice_view("Ainda não disponível", "Peça a quem cuida do bot para atualizá-lo e liberar as opções de mensagem privada", ok=False),
                     ephemeral=True,
                 )
                 return
@@ -351,7 +351,7 @@ class _DmActionSelect(discord.ui.Select):
         cfg = deepcopy(self.panel.config)
         if action == "restore":
             cfg["dm"] = dict(DEFAULT_DM)
-            await self.panel.save_config(cfg, "Mensagem privada restaurada.")
+            await self.panel.save_config(cfg, "Mensagem privada restaurada")
             self.panel.screen = "dm"
         self.panel._rebuild(member=interaction.user if isinstance(interaction.user, discord.Member) else None)
         await interaction.response.edit_message(view=self.panel)
@@ -370,7 +370,7 @@ class _DmRenderModeSelect(discord.ui.Select):
     async def callback(self, interaction: discord.Interaction):
         cfg = deepcopy(self.panel.config)
         cfg["dm_render_mode"] = str(self.values[0])
-        await self.panel.save_config(cfg, f"Mensagem privada em **{RENDER_MODE_LABELS.get(cfg['dm_render_mode'], 'Cartão')}**.")
+        await self.panel.save_config(cfg, f"Mensagem privada em **{RENDER_MODE_LABELS.get(cfg['dm_render_mode'], 'Cartão')}**")
         self.panel.screen = "dm"
         self.panel._rebuild(member=interaction.user if isinstance(interaction.user, discord.Member) else None)
         await interaction.response.edit_message(view=self.panel)
@@ -390,11 +390,11 @@ class _RoleSelect(discord.ui.RoleSelect):
         cfg = deepcopy(self.panel.config)
         cfg["auto_role_ids"] = role_ids
         if skipped:
-            notice = "Salvei os cargos possíveis. Alguns precisam ficar abaixo do meu cargo."
+            notice = "Salvei os cargos que posso dar\nConfira se os demais estão abaixo do meu cargo"
         elif role_ids:
-            notice = "Cargos salvos."
+            notice = "Cargos salvos"
         else:
-            notice = "Nenhum cargo automático ficou salvo."
+            notice = "Nenhum cargo automático ficou salvo"
         await self.panel.save_config(cfg, notice)
         self.panel._rebuild()
         await interaction.response.edit_message(view=self.panel)
@@ -413,7 +413,7 @@ class _RoleActionSelect(discord.ui.Select):
     async def callback(self, interaction: discord.Interaction):
         cfg = deepcopy(self.panel.config)
         cfg["auto_role_ids"] = []
-        await self.panel.save_config(cfg, "Cargos automáticos removidos.")
+        await self.panel.save_config(cfg, "Cargos automáticos removidos")
         self.panel._rebuild()
         await interaction.response.edit_message(view=self.panel)
 
@@ -430,7 +430,7 @@ class _VisualStyleSelect(discord.ui.Select):
     async def callback(self, interaction: discord.Interaction):
         cfg = deepcopy(self.panel.config)
         cfg["style"] = str(self.values[0])
-        await self.panel.save_config(cfg, f"Visual ajustado para **{STYLE_LABELS.get(cfg['style'], 'Completo')}**.")
+        await self.panel.save_config(cfg, f"Visual ajustado para **{STYLE_LABELS.get(cfg['style'], 'Completo')}**")
         self.panel._rebuild(member=interaction.user if isinstance(interaction.user, discord.Member) else None)
         await interaction.response.edit_message(view=self.panel)
 
@@ -453,7 +453,7 @@ class _VisualActionSelect(discord.ui.Select):
         if action == "decorative_emojis":
             if not _advanced_modal_supported("Label", "CheckboxGroup"):
                 await interaction.response.send_message(
-                    view=_make_notice_view("Ainda não disponível", "Não consegui abrir as opções de emojis. Peça a quem cuida do bot para atualizá-lo.", ok=False),
+                    view=_make_notice_view("Ainda não disponível", "Peça a quem cuida do bot para atualizá-lo e liberar as opções de emojis", ok=False),
                     ephemeral=True,
                 )
                 return
@@ -463,7 +463,7 @@ class _VisualActionSelect(discord.ui.Select):
             cfg = deepcopy(self.panel.config)
             cfg["media_url"] = ""
             cfg["media_mode"] = "custom"
-            await self.panel.save_config(cfg, "Imagem removida.")
+            await self.panel.save_config(cfg, "Imagem removida")
             self.panel.screen = "visual"
         self.panel._rebuild(member=interaction.user if isinstance(interaction.user, discord.Member) else None)
         await interaction.response.edit_message(view=self.panel)
@@ -490,14 +490,14 @@ class _SpecialMainSelect(discord.ui.Select):
             return
         if action == "list":
             if not (self.panel.config.get("special_rules") or []):
-                self.panel.notice = "Ainda não há regras especiais."
+                self.panel.notice = "Ainda não há regras especiais"
             else:
                 self.panel.go_to("special_list")
-                self.panel.notice = "Escolha uma regra para editar."
+                self.panel.notice = "Escolha uma regra para editar"
         elif action == "refresh":
             ok = await self.panel.cog._refresh_invite_cache_for_guild(interaction.guild, self.panel.config)
             self.panel.config = await self.panel.cog._get_config(self.panel.guild_id)
-            self.panel.notice = "Convites atualizados." if ok else "Não consegui ver os convites agora."
+            self.panel.notice = "Convites atualizados" if ok else "Não consegui ver os convites agora"
         self.panel._rebuild()
         await interaction.response.edit_message(view=self.panel)
 
@@ -528,12 +528,12 @@ class _SpecialInviterSelect(discord.ui.UserSelect):
     async def callback(self, interaction: discord.Interaction):
         user = self.values[0] if self.values else None
         if user is None:
-            await interaction.response.send_message(view=_make_notice_view("Pessoa inválida", "Escolha uma pessoa da lista.", ok=False), ephemeral=True)
+            await interaction.response.send_message(view=_make_notice_view("Pessoa inválida", "Escolha uma pessoa da lista", ok=False), ephemeral=True)
             return
         cfg = deepcopy(self.panel.config)
         rules = list(cfg.get("special_rules") or [])
         if len(rules) >= MAX_SPECIAL_RULES:
-            await interaction.response.send_message(view=_make_notice_view("Limite atingido", "Remova uma regra antiga antes de criar outra.", ok=False), ephemeral=True)
+            await interaction.response.send_message(view=_make_notice_view("Limite atingido", "Remova uma regra antiga antes de criar outra", ok=False), ephemeral=True)
             return
         rule = self.panel.cog._make_rule(
             name=f"Convites de {getattr(user, 'display_name', getattr(user, 'name', 'membro'))}",
@@ -542,7 +542,7 @@ class _SpecialInviterSelect(discord.ui.UserSelect):
         )
         rules.append(rule)
         cfg["special_rules"] = rules
-        await self.panel.save_config(cfg, "Regra criada.")
+        await self.panel.save_config(cfg, "Regra criada")
         self.panel.selected_rule_id = rule["id"]
         self.panel.screen = "special_rule"
         self.panel._rebuild()
@@ -558,12 +558,12 @@ class _SpecialInviteChannelSelect(discord.ui.ChannelSelect):
     async def callback(self, interaction: discord.Interaction):
         channel = self.values[0] if self.values else None
         if channel is None:
-            await interaction.response.send_message(view=_make_notice_view("Canal inválido", "Escolha um canal da lista.", ok=False), ephemeral=True)
+            await interaction.response.send_message(view=_make_notice_view("Canal inválido", "Escolha um canal da lista", ok=False), ephemeral=True)
             return
         cfg = deepcopy(self.panel.config)
         rules = list(cfg.get("special_rules") or [])
         if len(rules) >= MAX_SPECIAL_RULES:
-            await interaction.response.send_message(view=_make_notice_view("Limite atingido", "Remova uma regra antiga antes de criar outra.", ok=False), ephemeral=True)
+            await interaction.response.send_message(view=_make_notice_view("Limite atingido", "Remova uma regra antiga antes de criar outra", ok=False), ephemeral=True)
             return
         rule = self.panel.cog._make_rule(
             name=f"Convites de #{getattr(channel, 'name', 'canal')}",
@@ -572,7 +572,7 @@ class _SpecialInviteChannelSelect(discord.ui.ChannelSelect):
         )
         rules.append(rule)
         cfg["special_rules"] = rules
-        await self.panel.save_config(cfg, "Regra criada.")
+        await self.panel.save_config(cfg, "Regra criada")
         self.panel.selected_rule_id = rule["id"]
         self.panel.screen = "special_rule"
         self.panel._rebuild()
@@ -622,11 +622,11 @@ class _SpecialRuleActionSelect(discord.ui.Select):
             idx = next((i for i, item in enumerate(rules) if str(item.get("id")) == self.rule_id), -1)
             if idx < 0:
                 self.panel.screen = "special"
-                self.panel.notice = "Essa regra não existe mais."
+                self.panel.notice = "Essa regra não existe mais"
             elif action == "toggle":
                 rules[idx]["enabled"] = not bool(rules[idx].get("enabled", True))
                 cfg["special_rules"] = rules
-                await self.panel.save_config(cfg, "Regra ligada." if rules[idx]["enabled"] else "Regra pausada.")
+                await self.panel.save_config(cfg, "Regra ligada" if rules[idx]["enabled"] else "Regra pausada")
             elif action == "clear":
                 old = rules[idx]
                 rules[idx] = self.panel.cog._make_rule(
@@ -637,11 +637,11 @@ class _SpecialRuleActionSelect(discord.ui.Select):
                     enabled=bool(old.get("enabled", True)),
                 )
                 cfg["special_rules"] = rules
-                await self.panel.save_config(cfg, "Ajustes da regra limpos.")
+                await self.panel.save_config(cfg, "Ajustes da regra limpos")
             elif action == "delete":
                 del rules[idx]
                 cfg["special_rules"] = rules
-                await self.panel.save_config(cfg, "Regra removida.")
+                await self.panel.save_config(cfg, "Regra removida")
                 self.panel.selected_rule_id = ""
                 self.panel.screen = "special"
         self.panel._rebuild()
@@ -658,7 +658,7 @@ class _SpecialRuleModeSelect(discord.ui.Select):
         super().__init__(placeholder="Formato da mensagem", min_values=1, max_values=1, options=options)
 
     async def callback(self, interaction: discord.Interaction):
-        await self.panel.update_selected_rule({"render_mode": str(self.values[0])}, "Modo da regra atualizado.")
+        await self.panel.update_selected_rule({"render_mode": str(self.values[0])}, "Modo da regra atualizado")
         self.panel.screen = "special_rule"
         self.panel._rebuild()
         await interaction.response.edit_message(view=self.panel)
@@ -672,13 +672,13 @@ class _SpecialRuleChannelSelect(discord.ui.ChannelSelect):
     async def callback(self, interaction: discord.Interaction):
         channel = await self.panel.cog._resolve_text_channel(interaction.guild, self.values[0] if self.values else None)
         if channel is None:
-            await interaction.response.send_message(view=_make_notice_view("Canal inválido", "Escolha um canal de texto.", ok=False), ephemeral=True)
+            await interaction.response.send_message(view=_make_notice_view("Canal inválido", "Escolha um canal de texto", ok=False), ephemeral=True)
             return
         missing = self.panel.cog._missing_channel_permissions(channel)
         if missing:
             await interaction.response.send_message(view=_make_notice_view("Não consigo usar esse canal", missing, ok=False), ephemeral=True)
             return
-        await self.panel.update_selected_rule({"channel_id": int(channel.id)}, f"Regra vai enviar em {channel.mention}.")
+        await self.panel.update_selected_rule({"channel_id": int(channel.id)}, f"Regra vai enviar em {channel.mention}")
         self.panel.screen = "special_rule"
         self.panel._rebuild()
         await interaction.response.edit_message(view=self.panel)
@@ -690,7 +690,7 @@ class _SpecialRuleChannelActionSelect(discord.ui.Select):
         super().__init__(placeholder="Mais opções do canal especial", min_values=1, max_values=1, options=[discord.SelectOption(label="Usar canal padrão", value="clear", emoji="↩️")])
 
     async def callback(self, interaction: discord.Interaction):
-        await self.panel.update_selected_rule({"channel_id": 0}, "A regra voltou a usar o canal padrão.")
+        await self.panel.update_selected_rule({"channel_id": 0}, "A regra voltou a usar o canal padrão")
         self.panel.screen = "special_rule"
         self.panel._rebuild()
         await interaction.response.edit_message(view=self.panel)
@@ -703,11 +703,11 @@ class _SpecialRuleRoleSelect(discord.ui.RoleSelect):
 
     async def callback(self, interaction: discord.Interaction):
         role_ids, skipped = self.panel.cog._safe_role_ids(interaction.guild, list(self.values or []))
-        notice = "Cargos extras salvos."
+        notice = "Cargos extras salvos"
         if skipped:
-            notice = "Salvei os cargos possíveis. Alguns precisam ficar abaixo do meu cargo."
+            notice = "Salvei os cargos que posso dar\nConfira se os demais estão abaixo do meu cargo"
         elif not role_ids:
-            notice = "Nenhum cargo extra ficou salvo nessa regra."
+            notice = "Nenhum cargo extra ficou salvo nessa regra"
         await self.panel.update_selected_rule({"auto_role_ids": role_ids}, notice)
         self.panel.screen = "special_rule"
         self.panel._rebuild()
@@ -725,7 +725,7 @@ class _LeaveSelect(discord.ui.Select):
 
     async def callback(self, interaction: discord.Interaction):
         cfg = {**self.panel.config, "delete_on_leave_enabled": self.values[0] == "delete"}
-        await self.panel.save_config(cfg, "Escolha salva.")
+        await self.panel.save_config(cfg, "Escolha salva")
         self.panel._rebuild()
         await interaction.response.edit_message(view=self.panel)
 
@@ -753,7 +753,7 @@ class _VariantListSelect(discord.ui.Select):
     async def callback(self, interaction: discord.Interaction):
         value = str(self.values[0])
         if value == "none":
-            await interaction.response.send_message(view=_make_notice_view("Nenhuma variação", "Crie uma variação primeiro.", ok=False), ephemeral=True)
+            await interaction.response.send_message(view=_make_notice_view("Nenhuma variação", "Crie uma variação primeiro", ok=False), ephemeral=True)
             return
         self.panel.selected_variant_id = value
         self.panel.go_to("variant_detail")
@@ -777,7 +777,7 @@ class _VariantActionSelect(discord.ui.Select):
         if action == "create":
             await interaction.response.send_modal(WelcomeVariantCreateModal(self.panel))
             return
-        self.panel.notice = "Você já chegou ao limite de variações." if action == "noop" else ""
+        self.panel.notice = "Você já chegou ao limite de variações" if action == "noop" else ""
         self.panel._rebuild(member=interaction.user if isinstance(interaction.user, discord.Member) else None)
         await interaction.response.edit_message(view=self.panel)
 
@@ -819,7 +819,7 @@ class _VariantEditActionSelect(discord.ui.Select):
             cfg["variants"] = [v for v in cfg.get("variants") or [] if str(v.get("id")) != str(self.panel.selected_variant_id)]
             if await self.panel.save_config(cfg, ""):
                 self.panel.selected_variant_id = ""
-                self.panel.go_back("Variação removida.")
+                self.panel.go_back("Variação removida")
         self.panel._rebuild(member=interaction.user if isinstance(interaction.user, discord.Member) else None)
         await interaction.response.edit_message(view=self.panel)
 

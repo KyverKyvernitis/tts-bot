@@ -23,7 +23,7 @@ class _ToggleButton(discord.ui.Button):
 
     async def callback(self, interaction: discord.Interaction):
         if self.enable and not self.panel.config["channel_id"]:
-            self.panel.notice = "Escolha um canal antes de ativar."
+            self.panel.notice = "Escolha um canal antes de ativar"
         else:
             cfg = {**self.panel.config, "enabled": self.enable}
             saved = await self.panel.save_config(cfg, "")

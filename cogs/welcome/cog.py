@@ -228,7 +228,7 @@ class WelcomeCog(WelcomeRulesMixin, WelcomeDeliveryMixin, WelcomeMediaMixin, Wel
         guild = getattr(channel, "guild", None)
         me = getattr(guild, "me", None) if guild is not None else None
         if me is None:
-            return "Não consegui conferir minhas permissões nesse canal."
+            return "Não consegui conferir minhas permissões nesse canal"
         perms = channel.permissions_for(me)
         missing: list[str] = []
         if not perms.view_channel:
@@ -238,7 +238,7 @@ class WelcomeCog(WelcomeRulesMixin, WelcomeDeliveryMixin, WelcomeMediaMixin, Wel
         if not perms.embed_links:
             missing.append("usar links/imagens")
         if missing:
-            return "Neste canal, preciso de permissão para " + ", ".join(missing) + "."
+            return "Neste canal, preciso de permissão para " + ", ".join(missing)
         return ""
 
     def _safe_role_ids(self, guild: discord.Guild | None, roles: list[Any]) -> tuple[list[int], list[str]]:
@@ -412,7 +412,7 @@ class WelcomeCog(WelcomeRulesMixin, WelcomeDeliveryMixin, WelcomeMediaMixin, Wel
                 )
                 with contextlib.suppress(discord.HTTPException):
                     return await ctx.send(
-                        "Não consegui abrir o painel de boas-vindas agora. Verifique minhas permissões no canal e tente novamente.",
+                        "Não consegui abrir o painel\nConfira minhas permissões no canal e tente de novo",
                         allowed_mentions=discord.AllowedMentions.none(),
                     )
                 return None
@@ -427,7 +427,7 @@ class WelcomeCog(WelcomeRulesMixin, WelcomeDeliveryMixin, WelcomeMediaMixin, Wel
             getattr(ctx.author, "id", None),
         )
         if not self._can_manage(ctx.author):
-            notice = _make_notice_view("Sem permissão", "Você precisa da permissão **Gerenciar servidor**.", ok=False)
+            notice = _make_notice_view("Sem permissão", "Você precisa da permissão **Gerenciar servidor**", ok=False)
             await self._reply_welcome_panel_safe(ctx, view=notice)
             return
         try:
@@ -441,7 +441,7 @@ class WelcomeCog(WelcomeRulesMixin, WelcomeDeliveryMixin, WelcomeMediaMixin, Wel
             )
             with contextlib.suppress(discord.HTTPException):
                 await ctx.reply(
-                    "Não consegui abrir as boas-vindas. Tente de novo em alguns segundos.",
+                    "Não consegui abrir o painel\nTente de novo em alguns segundos",
                     mention_author=False,
                     allowed_mentions=discord.AllowedMentions.none(),
                 )
@@ -463,7 +463,7 @@ class WelcomeCog(WelcomeRulesMixin, WelcomeDeliveryMixin, WelcomeMediaMixin, Wel
         )
         with contextlib.suppress(discord.HTTPException):
             await ctx.reply(
-                "Não consegui abrir o painel de boas-vindas agora. Tente novamente em alguns segundos.",
+                "Não consegui abrir o painel\nTente de novo em alguns segundos",
                 mention_author=False,
                 allowed_mentions=discord.AllowedMentions.none(),
             )

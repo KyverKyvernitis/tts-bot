@@ -47,12 +47,12 @@ DEFAULT_ACCENT = "#5865F2"
 DEFAULT_WEBHOOK_NAME = "Boas-vindas"
 DEFAULT_PUBLIC = {
     "title": "Bem-vindo(a)!",
-    "body": "Olá, {membro_mencao}. Seja bem-vindo(a) ao **{servidor}**.",
-    "footer": "Você é o membro #{contador}.",
+    "body": "{membro_mencao}, que bom ter você no **{servidor}**",
+    "footer": "Você é o membro #{contador}",
 }
 DEFAULT_DM = {
     "title": "Bem-vindo(a) ao {servidor}!",
-    "body": "Que bom ter você por aqui, {membro}. Aproveite o servidor.",
+    "body": "Fique à vontade por aqui, {membro}",
     "footer": "",
 }
 
@@ -81,35 +81,35 @@ PRESETS: dict[str, dict[str, str]] = {
         "label": "Simples",
         "emoji": "🌱",
         "title": "Bem-vindo(a)!",
-        "body": "Olá, {membro_mencao}. Seja bem-vindo(a) ao **{servidor}**.",
-        "footer": "Você é o membro #{contador}.",
+        "body": "{membro_mencao}, que bom ter você no **{servidor}**",
+        "footer": "Você é o membro #{contador}",
     },
     "community": {
         "label": "Comunidade",
         "emoji": "✨",
         "title": "Bem-vindo(a) ao {servidor}!",
-        "body": "Ei, {membro_mencao}! Entre, fique à vontade e aproveite o servidor.",
+        "body": "Ei, {membro_mencao}! Fique à vontade por aqui",
         "footer": "Membro #{contador}",
     },
     "gamer": {
         "label": "Gamer",
         "emoji": "🎮",
         "title": "Novo membro entrou na party",
-        "body": "{membro_mencao} acabou de chegar no **{servidor}**.",
-        "footer": "Agora somos {contador} membros.",
+        "body": "{membro_mencao} acabou de chegar no **{servidor}**",
+        "footer": "Agora somos {contador} membros",
     },
     "compact": {
         "label": "Compacto",
         "emoji": "💫",
         "title": "Bem-vindo(a), {membro}!",
-        "body": "Aproveite o **{servidor}**.",
+        "body": "Aproveite o **{servidor}**",
         "footer": "",
     },
     "invite": {
         "label": "Com convite",
         "emoji": "🎁",
         "title": "Bem-vindo(a), {membro}!",
-        "body": "{membro_mencao} chegou pelo convite de {convidador_mencao}.",
+        "body": "{membro_mencao} chegou pelo convite de {convidador_mencao}",
         "footer": "Convite: {convite_codigo}",
     },
 }

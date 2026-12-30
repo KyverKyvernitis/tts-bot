@@ -8,7 +8,7 @@ export function defaultWelcomeDoc(guildId: string): Record<string, unknown> {
     enabled: false,
     channel_id: 0,
     render_mode: "components_v2",
-    public: { title: "Bem-vindo(a)!", body: "Olá, {membro_mencao}. Seja bem-vindo(a) ao **{servidor}**.", footer: "Você é o membro #{contador}." },
+    public: { title: "Bem-vindo(a)!", body: "{membro_mencao}, que bom ter você no **{servidor}**", footer: "Você é o membro #{contador}" },
     dm_enabled: false,
     delete_on_leave_enabled: false,
     decorative_emoji_enabled: false,
@@ -24,7 +24,7 @@ export function defaultWelcomeDoc(guildId: string): Record<string, unknown> {
       description: "", color: "", color_mode: "fixed", thumbnail_mode: "none", thumbnail_url: "", image_mode: "custom", image_url: "",
       footer_text: "", footer_icon_mode: "none", footer_icon_url: "",
     },
-    dm: { title: "Bem-vindo(a) ao {servidor}!", body: "Que bom ter você por aqui, {membro}. Aproveite o servidor.", footer: "" },
+    dm: { title: "Bem-vindo(a) ao {servidor}!", body: "Fique à vontade por aqui, {membro}", footer: "" },
     webhook: { enabled: false, channel_id: 0, webhook_id: 0, webhook_token: "", name: "Boas-vindas", name_mode: "fixed", avatar_mode: "server", avatar_url: "" },
     variants: [], mode_configs: {}, invite_cache: {}, special_rules: [],
   };

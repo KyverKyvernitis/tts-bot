@@ -69,7 +69,7 @@ class WelcomeDmModal(discord.ui.Modal):
             "body": str(self.body_input.value or "").strip() or DEFAULT_DM["body"],
             "footer": str(self.footer_input.value or "").strip(),
         }
-        await self.panel.save_config(cfg, "Mensagem privada atualizada.")
+        await self.panel.save_config(cfg, "Mensagem privada atualizada")
         self.panel.screen = "dm"
         self.panel._rebuild(member=interaction.user if isinstance(interaction.user, discord.Member) else None)
         await interaction.response.edit_message(view=self.panel)
@@ -86,10 +86,10 @@ class WelcomeDmOptionsModal(discord.ui.Modal):
         for key, label in RENDER_MODE_LABELS.items():
             self.mode_group.add_option(label=label, value=key, description=RENDER_MODE_DESCRIPTIONS[key], default=current_mode == key)
         self.flags_group = discord.ui.CheckboxGroup(required=False, min_values=0, max_values=2)
-        self.flags_group.add_option(label="Enviar mensagem privada", value="dm_enabled", description="Manda no privado quando alguém entrar.", default=bool(cfg.get("dm_enabled", False)))
-        self.flags_group.add_option(label="Usar o mesmo modo da pública", value="same_mode", description="A DM acompanha o modo público.", default=str(cfg.get("dm_render_mode") or "") == str(cfg.get("render_mode") or "components_v2"))
+        self.flags_group.add_option(label="Enviar mensagem privada", value="dm_enabled", description="Manda no privado quando alguém entrar", default=bool(cfg.get("dm_enabled", False)))
+        self.flags_group.add_option(label="Usar o mesmo modo da pública", value="same_mode", description="A DM acompanha o modo público", default=str(cfg.get("dm_render_mode") or "") == str(cfg.get("render_mode") or "components_v2"))
         self.add_item(discord.ui.Label(text="Modo da mensagem privada", component=self.mode_group))
-        self.add_item(discord.ui.Label(text="Opções", description="Marque o que fica ativo.", component=self.flags_group))
+        self.add_item(discord.ui.Label(text="Opções", description="Marque o que fica ativo", component=self.flags_group))
 
     async def on_submit(self, interaction: discord.Interaction):
         selected = set(_modal_values(self.flags_group))
@@ -99,7 +99,7 @@ class WelcomeDmOptionsModal(discord.ui.Modal):
             cfg["dm_render_mode"] = str(cfg.get("render_mode") or "components_v2")
         else:
             cfg["dm_render_mode"] = _modal_value(self.mode_group, "components_v2")
-        await self.panel.save_config(cfg, "Mensagem privada configurada.")
+        await self.panel.save_config(cfg, "Mensagem privada configurada")
         self.panel.screen = "dm"
         self.panel._rebuild(member=interaction.user if isinstance(interaction.user, discord.Member) else None)
         await interaction.response.edit_message(view=self.panel)
@@ -114,7 +114,7 @@ class WelcomeVisualModal(discord.ui.Modal):
             self.style_group = discord.ui.RadioGroup(required=True)
             current_style = str(panel.config.get("style") or "complete")
             for key, label in STYLE_LABELS.items():
-                self.style_group.add_option(label=label, value=key, description="Escolha este estilo visual.", default=current_style == key)
+                self.style_group.add_option(label=label, value=key, description="Escolha este estilo visual", default=current_style == key)
             self.add_item(discord.ui.Label(text="Estilo", component=self.style_group))
         else:
             self.style_input = discord.ui.TextInput(
@@ -159,14 +159,14 @@ class WelcomeVisualModal(discord.ui.Modal):
         raw_hex = str(self.accent_input.value or "").strip()
         if not HEX_RE.fullmatch(raw_hex):
             await interaction.response.send_message(
-                view=_make_notice_view("Cor inválida", "Use uma cor no formato #5865F2.", ok=False),
+                view=_make_notice_view("Cor inválida", "Use uma cor no formato #5865F2", ok=False),
                 ephemeral=True,
             )
             return
         raw_url = str(self.image_input.value or "").strip()
         if raw_url and not URL_RE.fullmatch(raw_url):
             await interaction.response.send_message(
-                view=_make_notice_view("Imagem inválida", "Use um link começando com http:// ou https://.", ok=False),
+                view=_make_notice_view("Imagem inválida", "Use um link que comece com http:// ou https://", ok=False),
                 ephemeral=True,
             )
             return
@@ -186,7 +186,7 @@ class WelcomeVisualModal(discord.ui.Modal):
         media_mode = _modal_value(self.media_mode_group, "custom") if self.media_mode_group is not None else str(cfg.get("media_mode") or "custom")
         cfg["media_mode"] = _media_mode(media_mode)
         cfg["media_url"] = _clean_url(raw_url)
-        await self.panel.save_config(cfg, "Visual atualizado.")
+        await self.panel.save_config(cfg, "Visual atualizado")
         self.panel.screen = "visual"
         self.panel._rebuild(member=interaction.user if isinstance(interaction.user, discord.Member) else None)
         await interaction.response.edit_message(view=self.panel)
@@ -201,12 +201,12 @@ class WelcomeDecorativeEmojiModal(discord.ui.Modal):
         self.flags_group.add_option(
             label=f"Colorir até {self.limit} emojis da mensagem",
             value="decorative_emoji_enabled",
-            description="Se não conseguir colorir, mantém o emoji original.",
+            description="Se não conseguir colorir, mantém o emoji original",
             default=bool(panel.config.get("decorative_emoji_enabled", False)),
         )
         self.add_item(discord.ui.Label(
             text="Emojis decorativos",
-            description=f"Neste servidor: até {self.limit}. Se falhar, os emojis originais continuam.",
+            description=f"Até {self.limit} emojis neste servidor",
             component=self.flags_group,
         ))
 
@@ -216,7 +216,7 @@ class WelcomeDecorativeEmojiModal(discord.ui.Modal):
         cfg["decorative_emoji_enabled"] = "decorative_emoji_enabled" in selected
         await self.panel.save_config(
             cfg,
-            "Emojis decorativos ligados." if cfg["decorative_emoji_enabled"] else "Emojis decorativos desligados.",
+            "Emojis decorativos ligados" if cfg["decorative_emoji_enabled"] else "Emojis decorativos desligados",
         )
         self.panel.screen = "visual"
         self.panel._rebuild(member=interaction.user if isinstance(interaction.user, discord.Member) else None)
@@ -249,7 +249,7 @@ class WelcomeWebhookSetupModal(discord.ui.Modal):
         if action == "bot":
             webhook_cfg["enabled"] = False
             cfg["webhook"] = webhook_cfg
-            await self.panel.save_config(cfg, "Envio pelo bot ativado.")
+            await self.panel.save_config(cfg, "Envio pelo bot ativado")
             self.panel.screen = "webhook"
             self.panel._rebuild()
             await interaction.response.edit_message(view=self.panel)
@@ -257,23 +257,23 @@ class WelcomeWebhookSetupModal(discord.ui.Modal):
         if action == "existing":
             await self.panel.load_webhooks(interaction.guild)
             self.panel.go_to("webhook_existing")
-            self.panel.notice = "Escolha um webhook da lista."
+            self.panel.notice = "Escolha um webhook da lista"
             self.panel._rebuild()
             await interaction.response.edit_message(view=self.panel)
             return
         if action != "create":
-            self.panel.notice = "Escolha uma opção válida."
+            self.panel.notice = "Escolha uma opção válida"
             self.panel.screen = "webhook"
             self.panel._rebuild()
             await interaction.response.edit_message(view=self.panel)
             return
         channel = await self.panel.cog._configured_channel(interaction.guild, cfg)
         if channel is None:
-            self.panel.notice = "Escolha um canal antes de criar o webhook."
+            self.panel.notice = "Escolha um canal antes de criar o webhook"
         else:
             webhook = await self.panel.cog._create_or_get_welcome_webhook(channel, webhook_cfg)
             if webhook is None:
-                self.panel.notice = "Não consegui criar o webhook nesse canal. Veja se posso gerenciar webhooks."
+                self.panel.notice = "Confira se tenho a permissão **Gerenciar webhooks** nesse canal"
             else:
                 webhook_cfg.update({
                     "enabled": True,
@@ -282,7 +282,7 @@ class WelcomeWebhookSetupModal(discord.ui.Modal):
                     "webhook_token": str(getattr(webhook, "token", None) or webhook_cfg.get("webhook_token") or ""),
                 })
                 cfg["webhook"] = webhook_cfg
-                await self.panel.save_config(cfg, "Webhook pronto para as boas-vindas.")
+                await self.panel.save_config(cfg, "Webhook pronto para as boas-vindas")
         self.panel.screen = "webhook"
         self.panel._rebuild()
         await interaction.response.edit_message(view=self.panel)
@@ -332,7 +332,7 @@ class WelcomeWebhookAppearanceModal(discord.ui.Modal):
         raw_url = str(self.avatar_input.value or "").strip()
         if raw_url and not URL_RE.fullmatch(raw_url):
             await interaction.response.send_message(
-                view=_make_notice_view("Avatar inválido", "Use um link começando com http:// ou https://.", ok=False),
+                view=_make_notice_view("Avatar inválido", "Use um link que comece com http:// ou https://", ok=False),
                 ephemeral=True,
             )
             return
@@ -348,7 +348,7 @@ class WelcomeWebhookAppearanceModal(discord.ui.Modal):
             avatar_mode = "server"
         if avatar_mode == "custom" and not raw_url:
             await interaction.response.send_message(
-                view=_make_notice_view("Avatar incompleto", "Escolha um link quando usar avatar personalizado.", ok=False),
+                view=_make_notice_view("Avatar incompleto", "Escolha um link quando usar avatar personalizado", ok=False),
                 ephemeral=True,
             )
             return
@@ -360,7 +360,7 @@ class WelcomeWebhookAppearanceModal(discord.ui.Modal):
         webhook["avatar_mode"] = avatar_mode
         webhook["avatar_url"] = avatar_url
         cfg["webhook"] = webhook
-        await self.panel.save_config(cfg, "Aparência do envio salva.")
+        await self.panel.save_config(cfg, "Aparência do envio salva")
         self.panel.screen = "webhook"
         self.panel._rebuild(member=interaction.user if isinstance(interaction.user, discord.Member) else None)
         await interaction.response.edit_message(view=self.panel)
@@ -381,8 +381,8 @@ class WelcomeQuickOptionsModal(discord.ui.Modal):
         for key, label in RENDER_MODE_LABELS.items():
             self.mode_group.add_option(label=label, value=key, description=RENDER_MODE_DESCRIPTIONS[key], default=current_mode == key)
         self.flags_group = discord.ui.CheckboxGroup(required=False, min_values=0, max_values=2)
-        self.flags_group.add_option(label="Boas-vindas ligadas", value="enabled", description="Envia quando alguém entrar.", default=bool(cfg.get("enabled", False)))
-        self.flags_group.add_option(label="Mensagem privada ligada", value="dm_enabled", description="Também manda no privado.", default=bool(cfg.get("dm_enabled", False)))
+        self.flags_group.add_option(label="Boas-vindas ligadas", value="enabled", description="Envia quando alguém entrar", default=bool(cfg.get("enabled", False)))
+        self.flags_group.add_option(label="Mensagem privada ligada", value="dm_enabled", description="Também manda no privado", default=bool(cfg.get("dm_enabled", False)))
         self.add_item(discord.ui.Label(text="Modo da mensagem pública", component=self.mode_group))
         self.add_item(discord.ui.Label(text="Opções básicas", component=self.flags_group))
 
@@ -394,9 +394,9 @@ class WelcomeQuickOptionsModal(discord.ui.Modal):
         cfg["dm_enabled"] = "dm_enabled" in selected
         if cfg["enabled"] and not int(cfg.get("channel_id") or 0):
             cfg["enabled"] = False
-            notice = "Modo salvo. Escolha um canal antes de ligar."
+            notice = "Formato salvo\nEscolha um canal antes de ativar"
         else:
-            notice = "Ajuste rápido salvo."
+            notice = "Ajuste rápido salvo"
         await self.panel.save_config(cfg, notice)
         self.panel.screen = "mode"
         self.panel._rebuild(member=interaction.user if isinstance(interaction.user, discord.Member) else None)

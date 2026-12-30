@@ -91,7 +91,7 @@ class WelcomeAdminView(discord.ui.LayoutView):
         if int(getattr(interaction.user, "id", 0) or 0) != self.owner_id:
             try:
                 await interaction.response.send_message(
-                    view=_make_notice_view("Painel em uso", "Só quem abriu este painel pode usá-lo. Digite o comando para abrir o seu.", ok=False),
+                    view=_make_notice_view("Painel em uso", "Digite o comando para abrir seu próprio painel", ok=False),
                     ephemeral=True,
                 )
             except discord.HTTPException:
@@ -100,7 +100,7 @@ class WelcomeAdminView(discord.ui.LayoutView):
         if not self.cog._can_manage(interaction.user):
             try:
                 await interaction.response.send_message(
-                    view=_make_notice_view("Sem permissão", "Você precisa da permissão **Gerenciar servidor**.", ok=False),
+                    view=_make_notice_view("Sem permissão", "Você precisa da permissão **Gerenciar servidor**", ok=False),
                     ephemeral=True,
                 )
             except discord.HTTPException:
@@ -124,7 +124,7 @@ class WelcomeAdminView(discord.ui.LayoutView):
             log.exception("falha ao salvar boas-vindas guild=%s", self.guild_id)
             saved = False
         if not saved:
-            self.notice = "Não consegui salvar. Tente de novo em alguns segundos."
+            self.notice = "Não consegui salvar\nTente de novo em alguns segundos"
             return False
         self.config = await self.cog._get_config(self.guild_id)
         self.notice = notice
@@ -196,7 +196,7 @@ class WelcomeAdminView(discord.ui.LayoutView):
             log.exception("falha ao enviar preview de boas-vindas")
             with contextlib.suppress(Exception):
                 await interaction.followup.send(
-                    view=_make_notice_view("Não consegui mostrar a prévia", "Tente de novo em alguns segundos.", ok=False),
+                    view=_make_notice_view("Não consegui mostrar a prévia", "Tente de novo em alguns segundos", ok=False),
                     ephemeral=True,
                 )
         finally:
@@ -222,7 +222,7 @@ class WelcomeAdminView(discord.ui.LayoutView):
                 ok = await self.save_config(cfg, notice)
                 self.selected_rule_id = str(rule_id)
                 return ok
-        self.notice = "Essa regra não existe mais."
+        self.notice = "Essa regra não existe mais"
         return False
 
     async def update_selected_rule(self, updates: dict[str, Any], notice: str) -> bool:
@@ -246,7 +246,7 @@ class WelcomeAdminView(discord.ui.LayoutView):
                 ok = await self.save_config(cfg, notice)
                 self.selected_variant_id = str(variant_id)
                 return ok
-        self.notice = "Essa variação não existe mais."
+        self.notice = "Essa variação não existe mais"
         return False
 
     def _rebuild(self, *, member: discord.Member | None = None):
@@ -294,9 +294,9 @@ class WelcomeAdminView(discord.ui.LayoutView):
             status = "Ativas" if enabled else "Pausadas"
             lines.append(f"**{status}** em {_channel_mention(channel)}")
         elif enabled:
-            lines.append("As boas-vindas estão **ativas**. Escolha o canal para enviar as mensagens.")
+            lines.append("**Ativas**\nEscolha o canal de envio")
         else:
-            lines.append("Onde você quer receber os novos membros?\n-# Você decide quando ativar o envio.")
+            lines.append("Onde você quer receber os novos membros?\n-# Você decide quando ativar o envio")
         if channel and not enabled:
             extras = []
             if self.config["dm_enabled"]:
@@ -304,9 +304,9 @@ class WelcomeAdminView(discord.ui.LayoutView):
             if self.config["auto_role_ids"]:
                 extras.append("entregar os cargos")
             if extras:
-                lines.append("Ao ativar, também vou " + " e ".join(extras) + ".")
+                lines.append("Ao ativar, também vou " + " e ".join(extras))
         if any(v["enabled"] for v in self.config["variants"]):
-            lines.append("A prévia mostra uma das variações ativas.")
+            lines.append("A prévia mostra uma das variações ativas")
         if self.notice:
             lines.extend(["", self.notice])
 
@@ -342,7 +342,7 @@ class WelcomeAdminView(discord.ui.LayoutView):
         if footer:
             lines.append(_trim(footer, 250))
         if any(v["enabled"] for v in self.config["variants"]):
-            lines.extend(["", "Há variações ativas. A prévia mostra uma delas por sorteio."])
+            lines.extend(["", "A prévia mostra uma das variações ativas por sorteio"])
         if self.notice:
             lines.extend(["", self.notice])
         self.add_item(discord.ui.Container(
@@ -357,7 +357,7 @@ class WelcomeAdminView(discord.ui.LayoutView):
         percentages = self.cog._variant_percentages(variants)
         lines = [
             "## Variações da mensagem",
-            "Sorteio uma mensagem a cada entrada. Uma versão com peso 2 tem o dobro da chance de uma com peso 1.",
+            "Sorteio uma mensagem a cada entrada\nUma versão com peso 2 tem o dobro da chance de uma com peso 1",
             "",
             f"Variações: {len(variants)}/{MAX_WELCOME_VARIANTS}",
         ]
@@ -367,12 +367,12 @@ class WelcomeAdminView(discord.ui.LayoutView):
                 vid = str(variant.get("id"))
                 if bool(variant.get("enabled", True)):
                     chance = percentages.get(vid, 0.0)
-                    status = f"{chance:.0f}% aprox."
+                    status = f"cerca de {chance:.0f}%"
                 else:
                     status = "pausada"
                 lines.append(f"**{idx}. {variant.get('name') or 'Variação'}** · peso {int(variant.get('weight') or 1)} · {status}")
         else:
-            lines.extend(["", "Por enquanto, todos recebem a mesma mensagem."])
+            lines.extend(["", "Por enquanto, todos recebem a mesma mensagem"])
         if self.notice:
             lines.extend(["", self.notice])
         rows: list[discord.ui.Item[Any]] = [discord.ui.TextDisplay(_trim("\n".join(lines))), discord.ui.Separator()]
@@ -394,21 +394,21 @@ class WelcomeAdminView(discord.ui.LayoutView):
             chance = f"{chances[variant['id']]:.1f}".removesuffix(".0").replace(".", ",")
             lines.append(f"**Ativa** · Peso {variant['weight']} · {chance}% de chance")
         else:
-            lines.append("**Pausada** · Esta versão fica fora do sorteio.")
+            lines.append("**Pausada** · Esta versão fica fora do sorteio")
         if self.config["render_mode"] == "embed":
             embed = variant["embed"]
             body = embed["description"] or embed["content"]
         else:
             body = variant["public"]["body"]
-        lines.extend(["", _trim(body, 350) if body else "Usa o texto padrão."])
+        lines.extend(["", _trim(body, 350) if body else "Usa o texto padrão"])
         if variant["style"] != "inherit":
             lines.append(f"**Estilo**  {STYLE_LABELS[variant['style']]}")
         if variant["accent_color_mode"] == "member_avatar":
-            lines.append("A cor combina com a foto de quem entra.")
+            lines.append("A cor combina com a foto de quem entra")
         elif variant["accent_color"]:
             lines.append(f"**Cor**  `{variant['accent_color']}`")
         if variant["media_url"]:
-            lines.append("Esta versão tem uma imagem própria.")
+            lines.append("Esta versão tem uma imagem própria")
         if self.notice:
             lines.extend(["", self.notice])
         self.add_item(discord.ui.Container(
@@ -420,7 +420,7 @@ class WelcomeAdminView(discord.ui.LayoutView):
         ))
 
     def _build_presets(self):
-        lines = ["## Modelos prontos", "O modelo escolhido substitui o texto atual. Você pode editá-lo depois."]
+        lines = ["## Modelos prontos", "O modelo substitui o texto atual e pode ser editado depois"]
         if self.notice:
             lines.extend(["", self.notice])
         self.add_item(discord.ui.Container(
@@ -435,11 +435,11 @@ class WelcomeAdminView(discord.ui.LayoutView):
         mode = str(self.config.get("render_mode") or "components_v2")
         lines = [
             "## Formato da mensagem",
-            "Escolha como a mensagem pública deve aparecer.",
+            "Escolha como a mensagem pública deve aparecer",
             "",
             f"**Atual**\n{RENDER_MODE_LABELS.get(mode, 'Cartão')}",
             "",
-            "Cada formato guarda seus próprios ajustes.",
+            "Cada formato guarda seus próprios ajustes",
         ]
         if self.notice:
             lines.extend(["", self.notice])
@@ -452,7 +452,7 @@ class WelcomeAdminView(discord.ui.LayoutView):
         ))
 
     def _build_channel(self):
-        lines = ["## Trocar canal", f"O canal atual é {_channel_mention(self.config['channel_id'])}."]
+        lines = ["## Trocar canal", f"O canal atual é {_channel_mention(self.config['channel_id'])}"]
         if self.notice:
             lines.extend(["", self.notice])
         self.add_item(discord.ui.Container(
@@ -467,7 +467,7 @@ class WelcomeAdminView(discord.ui.LayoutView):
         webhook = dict(self.config.get("webhook") or {})
         lines = [
             "## Nome e foto de quem envia",
-            "Use um webhook para enviar a mensagem com outro nome e outra foto.",
+            "Use um webhook para enviar a mensagem com outro nome e outra foto",
             "",
             "**Envio por webhook**" if webhook.get("enabled") else "**Envio pelo bot**",
             f"{WEBHOOK_NAME_LABELS.get(str(webhook.get('name_mode') or 'fixed'), 'Nome personalizado')} · {_safe_webhook_name(webhook.get('name'))}",
@@ -484,9 +484,9 @@ class WelcomeAdminView(discord.ui.LayoutView):
         ))
 
     def _build_webhook_existing(self):
-        lines = ["# 📌 Webhooks encontrados", "Escolha um webhook para usar nas boas-vindas."]
+        lines = ["# 📌 Webhooks encontrados", "Escolha um webhook para usar nas boas-vindas"]
         if not self.webhook_choices:
-            lines.append("\nNão encontrei webhooks no canal salvo.")
+            lines.append("\nNão encontrei webhooks no canal salvo")
         if self.notice:
             lines.extend(["", self.notice])
         self.add_item(discord.ui.Container(
@@ -502,8 +502,8 @@ class WelcomeAdminView(discord.ui.LayoutView):
         status = "Ativada" if self.config["dm_enabled"] else "Desativada"
         lines = ["## Mensagem privada", f"**{status}** · {RENDER_MODE_LABELS[mode]}"]
         if self.config["dm_enabled"] and not self.config["enabled"]:
-            lines.append("O envio começa quando você ativar as boas-vindas.")
-        lines.append("Só você vê a prévia.")
+            lines.append("O envio começa quando você ativar as boas-vindas")
+        lines.append("Só você vê a prévia")
         if self.notice:
             lines.extend(["", self.notice])
         self.add_item(discord.ui.Container(
@@ -515,7 +515,7 @@ class WelcomeAdminView(discord.ui.LayoutView):
 
     def _build_dm_mode(self):
         mode = str(self.config.get("dm_render_mode") or self.config.get("render_mode") or "components_v2")
-        lines = ["## Formato da mensagem privada", "Escolha como a mensagem deve aparecer.", "", f"**Atual**\n{RENDER_MODE_LABELS.get(mode, 'Cartão')}"]
+        lines = ["## Formato da mensagem privada", "Escolha como a mensagem deve aparecer", "", f"**Atual**\n{RENDER_MODE_LABELS.get(mode, 'Cartão')}"]
         if self.notice:
             lines.extend(["", self.notice])
         self.add_item(discord.ui.Container(
@@ -528,13 +528,13 @@ class WelcomeAdminView(discord.ui.LayoutView):
 
     def _build_dm_preview(self):
         member = self._preview_member
-        self.add_item(discord.ui.Container(discord.ui.TextDisplay("## Prévia da mensagem privada\nFicaria assim no privado."), accent_color=_color_from_hex(self.config.get("accent_color"))))
+        self.add_item(discord.ui.Container(discord.ui.TextDisplay("## Prévia da mensagem privada\nFicaria assim no privado"), accent_color=_color_from_hex(self.config.get("accent_color"))))
         self.cog._append_render_preview(self, self.config, member=member, guild_id=self.guild_id, dm=True)
         self.add_item(discord.ui.ActionRow(_BackButton(self)))
 
     def _build_roles(self):
         role_ids = [int(r) for r in self.config.get("auto_role_ids") or []]
-        lines = ["## Cargos automáticos", "Com as boas-vindas ativas, quem entrar recebe estes cargos.", "", f"**Cargos atuais**\n{_role_list(self.cog.bot.get_guild(self.guild_id), role_ids)}"]
+        lines = ["## Cargos automáticos", "Com as boas-vindas ativas, quem entrar recebe estes cargos", "", f"**Cargos atuais**\n{_role_list(self.cog.bot.get_guild(self.guild_id), role_ids)}"]
         if self.notice:
             lines.extend(["", self.notice])
         rows: list[discord.ui.Item[Any]] = [discord.ui.TextDisplay("\n".join(lines)), discord.ui.Separator(), discord.ui.ActionRow(_RoleSelect(self))]
@@ -551,14 +551,14 @@ class WelcomeAdminView(discord.ui.LayoutView):
             if cfg["media_mode"] != "custom":
                 lines.append(MEDIA_MODE_LABELS[cfg["media_mode"]])
             elif cfg["media_url"]:
-                lines.append("Imagem salva.")
+                lines.append("Imagem salva")
         color = "Combina com a foto de quem entra" if cfg["accent_color_mode"] == "member_avatar" else f"`{cfg['accent_color']}`"
         lines.append(f"**Cor**  {color}")
         if cfg["decorative_emoji_enabled"]:
             limit = self.cog._decorative_emoji_limit_for_guild_id(self.guild_id)
-            lines.append(f"Até {limit} emojis acompanham a cor da mensagem.")
+            lines.append(f"Até {limit} emojis acompanham a cor da mensagem")
         else:
-            lines.append("Os emojis mantêm as cores originais.")
+            lines.append("Os emojis mantêm as cores originais")
         if self.notice:
             lines.extend(["", self.notice])
         self.add_item(discord.ui.Container(
@@ -573,7 +573,7 @@ class WelcomeAdminView(discord.ui.LayoutView):
         lines = ["## Variáveis", "Se você escrever `Oi, {membro}!`, a Ana vai ler **Oi, Ana!**", ""]
         for name, description in VARIABLE_HELP.items():
             lines.append(f"`{{{name}}}`  {description}")
-        lines.extend(["", "Para descobrir o convite usado, preciso conseguir ver os convites do servidor. Se não der, a mensagem sai normal."])
+        lines.extend(["", "Se eu não conseguir ver os convites do servidor, envio a mensagem sem identificar o convite"])
         self.add_item(discord.ui.Container(
             discord.ui.TextDisplay(_trim("\n".join(lines))),
             discord.ui.Separator(),
@@ -586,7 +586,7 @@ class WelcomeAdminView(discord.ui.LayoutView):
         lines = [
             f"## Regras por convite · {len(rules)}/{MAX_SPECIAL_RULES}",
             "",
-            "Primeiro verifico o código do convite, depois quem convidou e, por último, o canal.",
+            "Primeiro verifico o código do convite, depois quem convidou e, por último, o canal",
         ]
         if self.notice:
             lines.extend(["", self.notice])
@@ -600,7 +600,7 @@ class WelcomeAdminView(discord.ui.LayoutView):
 
     def _build_special_list(self):
         rules = list(self.config.get("special_rules") or [])
-        lines = ["## Regras por convite", "Escolha uma regra para editar."]
+        lines = ["## Regras por convite", "Escolha uma regra para editar"]
         if self.notice:
             lines.extend(["", self.notice])
         rows = [discord.ui.TextDisplay("\n".join(lines)), discord.ui.Separator()]
@@ -610,7 +610,7 @@ class WelcomeAdminView(discord.ui.LayoutView):
         self.add_item(discord.ui.Container(*rows, accent_color=_color_from_hex(self.config.get("accent_color"))))
 
     def _build_special_create_inviter(self):
-        lines = ["## Quem convidou", "Esta regra vale para os convites dessa pessoa."]
+        lines = ["## Quem convidou", "Esta regra vale para os convites dessa pessoa"]
         if self.notice:
             lines.extend(["", self.notice])
         self.add_item(discord.ui.Container(
@@ -622,7 +622,7 @@ class WelcomeAdminView(discord.ui.LayoutView):
         ))
 
     def _build_special_create_channel(self):
-        lines = ["## Canal do convite", "Esta regra vale para os convites desse canal."]
+        lines = ["## Canal do convite", "Esta regra vale para os convites desse canal"]
         if self.notice:
             lines.extend(["", self.notice])
         self.add_item(discord.ui.Container(
@@ -637,7 +637,7 @@ class WelcomeAdminView(discord.ui.LayoutView):
         rule = self.cog._find_rule(self.config, self.selected_rule_id)
         if not rule:
             self.screen = "special"
-            self.notice = "Essa regra não existe mais."
+            self.notice = "Essa regra não existe mais"
             self._build_special()
             return
         mode = RENDER_MODE_LABELS.get(rule["render_mode"], "Padrão")
@@ -667,7 +667,7 @@ class WelcomeAdminView(discord.ui.LayoutView):
             self.screen = "special"
             self._build_special()
             return
-        lines = ["## Formato da mensagem", "Este formato vale só para esta regra."]
+        lines = ["## Formato da mensagem", "Este formato vale só para esta regra"]
         if self.notice:
             lines.extend(["", self.notice])
         self.add_item(discord.ui.Container(
@@ -680,7 +680,7 @@ class WelcomeAdminView(discord.ui.LayoutView):
 
     def _build_special_rule_channel(self):
         rule = self.cog._find_rule(self.config, self.selected_rule_id) or {}
-        lines = ["## Canal da regra", "Escolha outro canal só para essa regra.", "", f"**Atual**\n{_channel_mention(rule.get('channel_id')) if int(rule.get('channel_id') or 0) else 'usar canal padrão'}"]
+        lines = ["## Canal da regra", "Escolha outro canal só para essa regra", "", f"**Atual**\n{_channel_mention(rule.get('channel_id')) if int(rule.get('channel_id') or 0) else 'usar canal padrão'}"]
         if self.notice:
             lines.extend(["", self.notice])
         self.add_item(discord.ui.Container(
@@ -695,7 +695,7 @@ class WelcomeAdminView(discord.ui.LayoutView):
     def _build_special_rule_roles(self):
         rule = self.cog._find_rule(self.config, self.selected_rule_id) or {}
         role_ids = [int(r) for r in rule.get("auto_role_ids") or []]
-        lines = ["## Cargos extras", "Esses cargos entram junto com os cargos padrão.", "", f"**Atuais**\n{_role_list(self.cog.bot.get_guild(self.guild_id), role_ids)}"]
+        lines = ["## Cargos extras", "Esses cargos entram junto com os cargos padrão", "", f"**Atuais**\n{_role_list(self.cog.bot.get_guild(self.guild_id), role_ids)}"]
         if self.notice:
             lines.extend(["", self.notice])
         self.add_item(discord.ui.Container(
@@ -719,7 +719,7 @@ class WelcomeAdminView(discord.ui.LayoutView):
 
     def _build_preview(self):
         member = self._preview_member
-        lines = ["## Prévia", self.notice or "Ficaria assim quando alguém entrar."]
+        lines = ["## Prévia", self.notice or "Ficaria assim quando alguém entrar"]
         self.add_item(discord.ui.Container(discord.ui.TextDisplay("\n".join(lines)), accent_color=_color_from_hex(self.config.get("accent_color"))))
         self.cog._append_render_preview(self, self.config, member=member, guild_id=self.guild_id, dm=False)
         self.add_item(discord.ui.ActionRow(_BackButton(self)))

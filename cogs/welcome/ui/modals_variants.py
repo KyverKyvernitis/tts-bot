@@ -34,8 +34,8 @@ class WelcomeVariantCreateModal(discord.ui.Modal):
     def __init__(self, panel: WelcomeAdminView):
         super().__init__(title="Nova variação")
         self.panel = panel
-        self.name_input = discord.ui.TextInput(label="Nome da variação", placeholder="Ex.: Mensagem divertida", default=f"Variação {len(panel.config.get('variants') or []) + 1}", max_length=MAX_VARIANT_NAME, required=True)
-        self.weight_input = discord.ui.TextInput(label="Peso no sorteio (1 a 100)", placeholder="1, 2, 3...", default="1", max_length=3, required=True)
+        self.name_input = discord.ui.TextInput(label="Nome da variação", placeholder="Mensagem divertida", default=f"Variação {len(panel.config.get('variants') or []) + 1}", max_length=MAX_VARIANT_NAME, required=True)
+        self.weight_input = discord.ui.TextInput(label="Peso no sorteio (1 a 100)", placeholder="1, 2, 3…", default="1", max_length=3, required=True)
         self.add_item(self.name_input)
         self.add_item(self.weight_input)
 
@@ -43,12 +43,12 @@ class WelcomeVariantCreateModal(discord.ui.Modal):
         try:
             weight = max(1, min(100, int(str(self.weight_input.value or "1").strip())))
         except ValueError:
-            await interaction.response.send_message(view=_make_notice_view("Chance inválida", "Use um número entre 1 e 100.", ok=False), ephemeral=True)
+            await interaction.response.send_message(view=_make_notice_view("Chance inválida", "Use um número entre 1 e 100", ok=False), ephemeral=True)
             return
         cfg = deepcopy(self.panel.config)
         variants = [self.panel.cog._normalize_variant(v) for v in cfg.get("variants") or []]
         if len(variants) >= MAX_WELCOME_VARIANTS:
-            await interaction.response.send_message(view=_make_notice_view("Limite atingido", f"Use até {MAX_WELCOME_VARIANTS} variações.", ok=False), ephemeral=True)
+            await interaction.response.send_message(view=_make_notice_view("Limite atingido", f"Use até {MAX_WELCOME_VARIANTS} variações", ok=False), ephemeral=True)
             return
         base_public = self.panel.cog._normalize_public_block(cfg.get("public"), default=DEFAULT_PUBLIC, allow_empty=True)
         base_embed = self.panel.cog._normalize_embed_config(cfg.get("embed"))
@@ -65,7 +65,7 @@ class WelcomeVariantCreateModal(discord.ui.Modal):
         })
         variants.append(variant)
         cfg["variants"] = variants[:MAX_WELCOME_VARIANTS]
-        if await self.panel.save_config(cfg, "Variação criada."):
+        if await self.panel.save_config(cfg, "Variação criada"):
             self.panel.selected_variant_id = variant["id"]
             self.panel.go_to("variant_detail")
         self.panel._rebuild(member=interaction.user if isinstance(interaction.user, discord.Member) else None)
@@ -85,7 +85,7 @@ class WelcomeVariantSettingsModal(discord.ui.Modal):
             self.enabled_group.add_option(label="Pausada", value="no", default=not enabled)
             self.add_item(discord.ui.Label(text="Status", component=self.enabled_group))
         self.name_input = discord.ui.TextInput(label="Nome da variação", default=str(variant.get("name") or "Variação")[:MAX_VARIANT_NAME], max_length=MAX_VARIANT_NAME, required=True)
-        self.weight_input = discord.ui.TextInput(label="Peso no sorteio (1 a 100)", placeholder="1, 2, 3...", default=str(int(variant.get("weight") or 1)), max_length=3, required=True)
+        self.weight_input = discord.ui.TextInput(label="Peso no sorteio (1 a 100)", placeholder="1, 2, 3…", default=str(int(variant.get("weight") or 1)), max_length=3, required=True)
         self.add_item(self.name_input)
         self.add_item(self.weight_input)
 
@@ -93,14 +93,14 @@ class WelcomeVariantSettingsModal(discord.ui.Modal):
         try:
             weight = max(1, min(100, int(str(self.weight_input.value or "1").strip())))
         except ValueError:
-            await interaction.response.send_message(view=_make_notice_view("Chance inválida", "Use um número entre 1 e 100.", ok=False), ephemeral=True)
+            await interaction.response.send_message(view=_make_notice_view("Chance inválida", "Use um número entre 1 e 100", ok=False), ephemeral=True)
             return
         enabled = _modal_value(self.enabled_group, "yes") != "no" if self.enabled_group is not None else True
         await self.panel.update_variant(self.panel.selected_variant_id, {
             "name": str(self.name_input.value or "Variação").strip() or "Variação",
             "weight": weight,
             "enabled": enabled,
-        }, "Variação atualizada.")
+        }, "Variação atualizada")
         self.panel.screen = "variant_detail"
         self.panel._rebuild(member=interaction.user if isinstance(interaction.user, discord.Member) else None)
         await interaction.response.edit_message(view=self.panel)
@@ -139,13 +139,13 @@ class WelcomeVariantContentModal(discord.ui.Modal):
                 "title": str(self.title_input.value or "").strip(),
                 "description": str(self.description_input.value or "").strip(),
                 "footer_text": str(self.footer_input.value or "").strip(),
-            }}, "Mensagem da variação salva.")
+            }}, "Mensagem da variação salva")
         else:
             await self.panel.update_variant(self.panel.selected_variant_id, {"public": {
                 "title": str(self.title_input.value or "").strip(),
                 "body": str(self.body_input.value or "").strip(),
                 "footer": str(getattr(self, "footer_input", None).value or "").strip() if hasattr(self, "footer_input") else "",
-            }}, "Mensagem da variação salva.")
+            }}, "Mensagem da variação salva")
         self.panel.screen = "variant_detail"
         self.panel._rebuild(member=interaction.user if isinstance(interaction.user, discord.Member) else None)
         await interaction.response.edit_message(view=self.panel)
@@ -188,10 +188,10 @@ class WelcomeVariantVisualModal(discord.ui.Modal):
         raw_hex = str(self.color_input.value or "").strip()
         raw_url = str(self.image_input.value or "").strip()
         if raw_hex and not HEX_RE.fullmatch(raw_hex):
-            await interaction.response.send_message(view=_make_notice_view("Cor inválida", "Use uma cor no formato #5865F2.", ok=False), ephemeral=True)
+            await interaction.response.send_message(view=_make_notice_view("Cor inválida", "Use uma cor no formato #5865F2", ok=False), ephemeral=True)
             return
         if raw_url and not URL_RE.fullmatch(raw_url):
-            await interaction.response.send_message(view=_make_notice_view("Imagem inválida", "Use um link começando com http:// ou https://.", ok=False), ephemeral=True)
+            await interaction.response.send_message(view=_make_notice_view("Imagem inválida", "Use um link que comece com http:// ou https://", ok=False), ephemeral=True)
             return
         style = _modal_value(self.style_group, "inherit") if self.style_group is not None else "inherit"
         if style not in {"inherit", *STYLE_LABELS.keys()}:
@@ -205,7 +205,7 @@ class WelcomeVariantVisualModal(discord.ui.Modal):
             "accent_color_mode": color_mode,
             "media_url": _clean_url(raw_url),
             "media_mode": _media_mode(_modal_value(self.media_mode_group, "custom") if self.media_mode_group is not None else "custom"),
-        }, "Visual da variação salvo.")
+        }, "Visual da variação salvo")
         self.panel.screen = "variant_detail"
         self.panel._rebuild(member=interaction.user if isinstance(interaction.user, discord.Member) else None)
         await interaction.response.edit_message(view=self.panel)

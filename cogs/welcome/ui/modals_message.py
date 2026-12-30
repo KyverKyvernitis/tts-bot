@@ -63,7 +63,7 @@ class WelcomeModeModal(discord.ui.Modal):
         if mode not in RENDER_MODE_LABELS:
             mode = str(self.panel.config.get("render_mode") or "components_v2")
         cfg = self.panel.cog._switch_public_mode(self.panel.config, mode)
-        await self.panel.save_config(cfg, "Formato salvo.")
+        await self.panel.save_config(cfg, "Formato salvo")
         self.panel._rebuild(member=interaction.user if isinstance(interaction.user, discord.Member) else None)
         await interaction.response.edit_message(view=self.panel)
 
@@ -97,7 +97,7 @@ class WelcomeMessageModal(discord.ui.Modal):
         cfg["public"]["body"] = self.body_input.value.strip() or DEFAULT_PUBLIC["body"]
         if self.footer_input is not None:
             cfg["public"]["footer"] = self.footer_input.value.strip()
-        await self.panel.save_config(cfg, "Texto salvo.")
+        await self.panel.save_config(cfg, "Texto salvo")
         self.panel._rebuild()
         await interaction.response.edit_message(view=self.panel)
 
@@ -109,7 +109,7 @@ class WelcomeEmbedContentModal(discord.ui.Modal):
         embed = panel.cog._normalize_embed_config(panel.config.get("embed"))
         self.content_input = discord.ui.TextInput(
             label="Texto acima da mensagem",
-            placeholder="Ex.: {membro_mencao} chegou no servidor 👋",
+            placeholder="{membro_mencao} chegou no servidor 👋",
             style=discord.TextStyle.paragraph,
             default=str(embed.get("content") or "")[:1800],
             max_length=1800,
@@ -122,7 +122,7 @@ class WelcomeEmbedContentModal(discord.ui.Modal):
         embed = self.panel.cog._normalize_embed_config(cfg.get("embed"))
         embed["content"] = str(self.content_input.value or "").strip()
         cfg["embed"] = embed
-        await self.panel.save_config(cfg, "Mensagem acima salva.")
+        await self.panel.save_config(cfg, "Mensagem acima salva")
         self.panel._rebuild(member=interaction.user if isinstance(interaction.user, discord.Member) else None)
         await interaction.response.edit_message(view=self.panel)
 
@@ -152,10 +152,10 @@ class WelcomeEmbedTextModal(discord.ui.Modal):
         raw_title_url = str(self.title_url_input.value or "").strip()
         raw_color = str(self.color_input.value or "").strip()
         if raw_title_url and not URL_RE.fullmatch(raw_title_url):
-            await interaction.response.send_message(view=_make_notice_view("Link inválido", "Use um link começando com http:// ou https://.", ok=False), ephemeral=True)
+            await interaction.response.send_message(view=_make_notice_view("Link inválido", "Use um link que comece com http:// ou https://", ok=False), ephemeral=True)
             return
         if raw_color and not HEX_RE.fullmatch(raw_color):
-            await interaction.response.send_message(view=_make_notice_view("Cor inválida", "Use seis dígitos hexadecimais, como #5865F2.", ok=False), ephemeral=True)
+            await interaction.response.send_message(view=_make_notice_view("Cor inválida", "Use seis dígitos hexadecimais, como #5865F2", ok=False), ephemeral=True)
             return
         cfg = deepcopy(self.panel.config)
         embed = self.panel.cog._normalize_embed_config(cfg.get("embed"))
@@ -168,7 +168,7 @@ class WelcomeEmbedTextModal(discord.ui.Modal):
         embed["color_mode"] = color_mode
         embed["color"] = _parse_hex(raw_color) if raw_color else ""
         cfg["embed"] = embed
-        await self.panel.save_config(cfg, "Texto salvo.")
+        await self.panel.save_config(cfg, "Texto salvo")
         self.panel._rebuild(member=interaction.user if isinstance(interaction.user, discord.Member) else None)
         await interaction.response.edit_message(view=self.panel)
 
@@ -188,7 +188,7 @@ class WelcomeEmbedAuthorModal(discord.ui.Modal):
         else:
             self.icon_mode_input = discord.ui.TextInput(label="Ícone: none, member, inviter, server, bot ou custom", default=str(embed.get("author_icon_mode") or "none")[:20], max_length=20, required=True)
             self.add_item(self.icon_mode_input)
-        self.name_input = discord.ui.TextInput(label="Nome do autor", placeholder="Ex.: {membro}", default=str(embed.get("author_name") or "")[:256], max_length=256, required=False)
+        self.name_input = discord.ui.TextInput(label="Nome do autor", placeholder="{membro}", default=str(embed.get("author_name") or "")[:256], max_length=256, required=False)
         self.icon_url_input = discord.ui.TextInput(label="Ícone por link opcional", placeholder="https://exemplo.com/avatar.png", default=str(embed.get("author_icon_url") or "")[:1000], max_length=1000, required=False)
         self.author_url_input = discord.ui.TextInput(label="Link do autor", placeholder="https://exemplo.com", default=str(embed.get("author_url") or "")[:1000], max_length=1000, required=False)
         self.add_item(self.name_input)
@@ -199,15 +199,15 @@ class WelcomeEmbedAuthorModal(discord.ui.Modal):
         raw_icon_url = str(self.icon_url_input.value or "").strip()
         raw_author_url = str(self.author_url_input.value or "").strip()
         if raw_icon_url and not URL_RE.fullmatch(raw_icon_url):
-            await interaction.response.send_message(view=_make_notice_view("Ícone inválido", "Use um link começando com http:// ou https://.", ok=False), ephemeral=True)
+            await interaction.response.send_message(view=_make_notice_view("Ícone inválido", "Use um link que comece com http:// ou https://", ok=False), ephemeral=True)
             return
         if raw_author_url and not URL_RE.fullmatch(raw_author_url):
-            await interaction.response.send_message(view=_make_notice_view("Link inválido", "Use um link começando com http:// ou https://.", ok=False), ephemeral=True)
+            await interaction.response.send_message(view=_make_notice_view("Link inválido", "Use um link que comece com http:// ou https://", ok=False), ephemeral=True)
             return
         mode = _modal_value(self.icon_group, "none") if self.icon_group is not None else str(self.icon_mode_input.value or "none").strip().lower()
         mode = _image_mode(mode, fallback="none")
         if mode == "custom" and not raw_icon_url:
-            await interaction.response.send_message(view=_make_notice_view("Ícone incompleto", "Coloque um link quando usar ícone personalizado.", ok=False), ephemeral=True)
+            await interaction.response.send_message(view=_make_notice_view("Ícone incompleto", "Coloque um link quando usar ícone personalizado", ok=False), ephemeral=True)
             return
         cfg = deepcopy(self.panel.config)
         embed = self.panel.cog._normalize_embed_config(cfg.get("embed"))
@@ -216,7 +216,7 @@ class WelcomeEmbedAuthorModal(discord.ui.Modal):
         embed["author_icon_url"] = _clean_url(raw_icon_url)
         embed["author_url"] = _clean_url(raw_author_url)
         cfg["embed"] = embed
-        await self.panel.save_config(cfg, "Autor salvo.")
+        await self.panel.save_config(cfg, "Autor salvo")
         self.panel._rebuild(member=interaction.user if isinstance(interaction.user, discord.Member) else None)
         await interaction.response.edit_message(view=self.panel)
 
@@ -254,17 +254,17 @@ class WelcomeEmbedImagesModal(discord.ui.Modal):
         raw_image = str(self.image_url_input.value or "").strip()
         for label, raw in (("Miniatura", raw_thumb), ("Imagem", raw_image)):
             if raw and not URL_RE.fullmatch(raw):
-                await interaction.response.send_message(view=_make_notice_view(f"{label} inválida", "Use um link começando com http:// ou https://.", ok=False), ephemeral=True)
+                await interaction.response.send_message(view=_make_notice_view(f"{label} inválida", "Use um link que comece com http:// ou https://", ok=False), ephemeral=True)
                 return
         thumb_mode = _modal_value(self.thumbnail_group, "none") if self.thumbnail_group is not None else str(self.thumbnail_mode_input.value or "none").strip().lower()
         image_mode = _modal_value(self.image_group, "custom") if self.image_group is not None else str(self.image_mode_input.value or "custom").strip().lower()
         thumb_mode = _image_mode(thumb_mode, fallback="none")
         image_mode = _image_mode(image_mode, fallback="custom")
         if thumb_mode == "custom" and not raw_thumb:
-            await interaction.response.send_message(view=_make_notice_view("Falta o link da miniatura", "Coloque um link ou escolha outra origem.", ok=False), ephemeral=True)
+            await interaction.response.send_message(view=_make_notice_view("Falta o link da miniatura", "Coloque um link ou escolha outra origem", ok=False), ephemeral=True)
             return
         if image_mode == "custom" and not raw_image:
-            await interaction.response.send_message(view=_make_notice_view("Imagem incompleta", "Coloque um link ou escolha outra origem.", ok=False), ephemeral=True)
+            await interaction.response.send_message(view=_make_notice_view("Imagem incompleta", "Coloque um link ou escolha outra origem", ok=False), ephemeral=True)
             return
         cfg = deepcopy(self.panel.config)
         embed = self.panel.cog._normalize_embed_config(cfg.get("embed"))
@@ -273,7 +273,7 @@ class WelcomeEmbedImagesModal(discord.ui.Modal):
         embed["image_mode"] = image_mode
         embed["image_url"] = _clean_url(raw_image)
         cfg["embed"] = embed
-        await self.panel.save_config(cfg, "Imagens do embed salvas.")
+        await self.panel.save_config(cfg, "Imagens do embed salvas")
         self.panel._rebuild(member=interaction.user if isinstance(interaction.user, discord.Member) else None)
         await interaction.response.edit_message(view=self.panel)
 
@@ -293,7 +293,7 @@ class WelcomeEmbedFooterModal(discord.ui.Modal):
         else:
             self.icon_mode_input = discord.ui.TextInput(label="Ícone: none, member, inviter, server, bot ou custom", default=str(embed.get("footer_icon_mode") or "none")[:20], max_length=20, required=True)
             self.add_item(self.icon_mode_input)
-        self.footer_text_input = discord.ui.TextInput(label="Texto do rodapé", placeholder="Ex.: ID do usuário: {membro_id}", style=discord.TextStyle.paragraph, default=str(embed.get("footer_text") or "")[:2048], max_length=2048, required=False)
+        self.footer_text_input = discord.ui.TextInput(label="Texto do rodapé", placeholder="ID do usuário {membro_id}", style=discord.TextStyle.paragraph, default=str(embed.get("footer_text") or "")[:2048], max_length=2048, required=False)
         self.footer_icon_url_input = discord.ui.TextInput(label="Ícone por link opcional", placeholder="https://exemplo.com/icone.png", default=str(embed.get("footer_icon_url") or "")[:1000], max_length=1000, required=False)
         self.add_item(self.footer_text_input)
         self.add_item(self.footer_icon_url_input)
@@ -301,12 +301,12 @@ class WelcomeEmbedFooterModal(discord.ui.Modal):
     async def on_submit(self, interaction: discord.Interaction):
         raw_icon = str(self.footer_icon_url_input.value or "").strip()
         if raw_icon and not URL_RE.fullmatch(raw_icon):
-            await interaction.response.send_message(view=_make_notice_view("Ícone inválido", "Use um link começando com http:// ou https://.", ok=False), ephemeral=True)
+            await interaction.response.send_message(view=_make_notice_view("Ícone inválido", "Use um link que comece com http:// ou https://", ok=False), ephemeral=True)
             return
         mode = _modal_value(self.icon_group, "none") if self.icon_group is not None else str(self.icon_mode_input.value or "none").strip().lower()
         mode = _image_mode(mode, fallback="none")
         if mode == "custom" and not raw_icon:
-            await interaction.response.send_message(view=_make_notice_view("Ícone incompleto", "Coloque um link quando usar ícone personalizado.", ok=False), ephemeral=True)
+            await interaction.response.send_message(view=_make_notice_view("Ícone incompleto", "Coloque um link quando usar ícone personalizado", ok=False), ephemeral=True)
             return
         cfg = deepcopy(self.panel.config)
         embed = self.panel.cog._normalize_embed_config(cfg.get("embed"))
@@ -314,7 +314,7 @@ class WelcomeEmbedFooterModal(discord.ui.Modal):
         embed["footer_icon_mode"] = mode
         embed["footer_icon_url"] = _clean_url(raw_icon)
         cfg["embed"] = embed
-        await self.panel.save_config(cfg, "Rodapé salvo.")
+        await self.panel.save_config(cfg, "Rodapé salvo")
         self.panel._rebuild(member=interaction.user if isinstance(interaction.user, discord.Member) else None)
         await interaction.response.edit_message(view=self.panel)
 

@@ -40,7 +40,7 @@ class SpecialRuleCreateModal(discord.ui.Modal):
         self.type_select = None
         if hasattr(discord.ui, "Label"):
             options = [
-                discord.SelectOption(label="Código de convite", value="invite_code", emoji="🔗", description="Ex.: abc123 ou link do convite"),
+                discord.SelectOption(label="Código de convite", value="invite_code", emoji="🔗", description="Use o código ou o link do convite"),
                 discord.SelectOption(label="Pessoa que convidou", value="inviter", emoji="👤", description="Use ID ou menção da pessoa"),
                 discord.SelectOption(label="Canal do convite", value="invite_channel", emoji="📍", description="Use ID ou menção do canal"),
             ]
@@ -61,29 +61,29 @@ class SpecialRuleCreateModal(discord.ui.Modal):
             match_value = _clean_invite_code(raw_value)
             default_name = f"Convite {match_value}" if match_value else "Convite especial"
             if not match_value:
-                await interaction.response.send_message(view=_make_notice_view("Convite inválido", "Coloque o código ou link de um convite.", ok=False), ephemeral=True)
+                await interaction.response.send_message(view=_make_notice_view("Convite inválido", "Coloque o código ou link de um convite", ok=False), ephemeral=True)
                 return
         elif match_type == "inviter":
             user_id = _id_from_text(raw_value)
             if not user_id:
-                await interaction.response.send_message(view=_make_notice_view("Pessoa inválida", "Use uma menção ou ID da pessoa que convidou.", ok=False), ephemeral=True)
+                await interaction.response.send_message(view=_make_notice_view("Pessoa inválida", "Use uma menção ou ID da pessoa que convidou", ok=False), ephemeral=True)
                 return
             match_value = str(user_id)
             default_name = f"Convites de {raw_value[:40]}"
         elif match_type == "invite_channel":
             channel_id = _id_from_text(raw_value)
             if not channel_id:
-                await interaction.response.send_message(view=_make_notice_view("Canal inválido", "Use uma menção ou ID do canal do convite.", ok=False), ephemeral=True)
+                await interaction.response.send_message(view=_make_notice_view("Canal inválido", "Use uma menção ou ID do canal do convite", ok=False), ephemeral=True)
                 return
             match_value = str(channel_id)
             default_name = f"Convites do canal {raw_value[:40]}"
         else:
-            await interaction.response.send_message(view=_make_notice_view("Tipo inválido", "Escolha convite, convidador ou canal.", ok=False), ephemeral=True)
+            await interaction.response.send_message(view=_make_notice_view("Tipo inválido", "Escolha convite, convidador ou canal", ok=False), ephemeral=True)
             return
         cfg = deepcopy(self.panel.config)
         rules = list(cfg.get("special_rules") or [])
         if len(rules) >= MAX_SPECIAL_RULES:
-            await interaction.response.send_message(view=_make_notice_view("Limite atingido", "Remova uma regra antiga antes de criar outra.", ok=False), ephemeral=True)
+            await interaction.response.send_message(view=_make_notice_view("Limite atingido", "Remova uma regra antiga antes de criar outra", ok=False), ephemeral=True)
             return
         rule = self.panel.cog._make_rule(
             name=str(self.name_input.value or default_name).strip(),
@@ -92,7 +92,7 @@ class SpecialRuleCreateModal(discord.ui.Modal):
         )
         rules.append(rule)
         cfg["special_rules"] = rules
-        await self.panel.save_config(cfg, "Regra criada.")
+        await self.panel.save_config(cfg, "Regra criada")
         self.panel.selected_rule_id = rule["id"]
         self.panel.screen = "special_rule"
         self.panel._rebuild()
@@ -111,17 +111,17 @@ class SpecialInviteRuleModal(discord.ui.Modal):
     async def on_submit(self, interaction: discord.Interaction):
         code = _clean_invite_code(self.code_input.value)
         if not code:
-            await interaction.response.send_message(view=_make_notice_view("Convite inválido", "Coloque o código ou link de um convite.", ok=False), ephemeral=True)
+            await interaction.response.send_message(view=_make_notice_view("Convite inválido", "Coloque o código ou link de um convite", ok=False), ephemeral=True)
             return
         cfg = deepcopy(self.panel.config)
         rules = list(cfg.get("special_rules") or [])
         if len(rules) >= MAX_SPECIAL_RULES:
-            await interaction.response.send_message(view=_make_notice_view("Limite atingido", "Remova uma regra antiga antes de criar outra.", ok=False), ephemeral=True)
+            await interaction.response.send_message(view=_make_notice_view("Limite atingido", "Remova uma regra antiga antes de criar outra", ok=False), ephemeral=True)
             return
         rule = self.panel.cog._make_rule(name=str(self.name_input.value or f"Convite {code}").strip(), match_type="invite_code", match_value=code)
         rules.append(rule)
         cfg["special_rules"] = rules
-        await self.panel.save_config(cfg, "Regra criada.")
+        await self.panel.save_config(cfg, "Regra criada")
         self.panel.selected_rule_id = rule["id"]
         self.panel.screen = "special_rule"
         self.panel._rebuild()
@@ -151,7 +151,7 @@ class SpecialRuleTextModal(discord.ui.Modal):
                 "body": str(self.body_input.value or "").strip(),
                 "footer": str(self.footer_input.value or "").strip(),
             },
-        }, "Texto especial salvo.")
+        }, "Texto especial salvo")
         self.panel.screen = "special_rule"
         self.panel._rebuild()
         await interaction.response.edit_message(view=self.panel)
@@ -188,11 +188,11 @@ class SpecialRuleVisualModal(discord.ui.Modal):
     async def on_submit(self, interaction: discord.Interaction):
         raw_hex = str(self.accent_input.value or "").strip()
         if raw_hex and not HEX_RE.fullmatch(raw_hex):
-            await interaction.response.send_message(view=_make_notice_view("Cor inválida", "Use uma cor no formato #5865F2 ou deixe vazio.", ok=False), ephemeral=True)
+            await interaction.response.send_message(view=_make_notice_view("Cor inválida", "Use uma cor no formato #5865F2 ou deixe vazio", ok=False), ephemeral=True)
             return
         raw_url = str(self.image_input.value or "").strip()
         if raw_url and not URL_RE.fullmatch(raw_url):
-            await interaction.response.send_message(view=_make_notice_view("Imagem inválida", "Use um link começando com http:// ou https://.", ok=False), ephemeral=True)
+            await interaction.response.send_message(view=_make_notice_view("Imagem inválida", "Use um link que comece com http:// ou https://", ok=False), ephemeral=True)
             return
         if self.style_group is not None:
             style = _modal_value(self.style_group, "inherit")
@@ -205,7 +205,7 @@ class SpecialRuleVisualModal(discord.ui.Modal):
             "media_url": _clean_url(raw_url),
             "media_mode": _media_mode(_modal_value(self.media_mode_group, "custom") if self.media_mode_group is not None else "custom"),
             "style": style,
-        }, "Visual especial salvo.")
+        }, "Visual especial salvo")
         self.panel.screen = "special_rule"
         self.panel._rebuild()
         await interaction.response.edit_message(view=self.panel)
@@ -254,10 +254,10 @@ class SpecialRuleWebhookModal(discord.ui.Modal):
             avatar_mode = "inherit"
         raw_url = str(self.avatar_url_input.value or "").strip()
         if raw_url and not URL_RE.fullmatch(raw_url):
-            await interaction.response.send_message(view=_make_notice_view("Avatar inválido", "Use um link começando com http:// ou https://.", ok=False), ephemeral=True)
+            await interaction.response.send_message(view=_make_notice_view("Avatar inválido", "Use um link que comece com http:// ou https://", ok=False), ephemeral=True)
             return
         if avatar_mode == "custom" and not raw_url:
-            await interaction.response.send_message(view=_make_notice_view("Avatar incompleto", "Escolha um link quando usar avatar personalizado.", ok=False), ephemeral=True)
+            await interaction.response.send_message(view=_make_notice_view("Avatar incompleto", "Escolha um link quando usar avatar personalizado", ok=False), ephemeral=True)
             return
         await self.panel.update_rule(self.rule_id, {
             "webhook": {
@@ -266,7 +266,7 @@ class SpecialRuleWebhookModal(discord.ui.Modal):
                 "avatar_mode": avatar_mode,
                 "avatar_url": _clean_url(raw_url),
             }
-        }, "Webhook da regra salvo.")
+        }, "Webhook da regra salvo")
         self.panel.screen = "special_rule"
         self.panel._rebuild()
         await interaction.response.edit_message(view=self.panel)
