@@ -21,7 +21,7 @@ from .painel_perms import AbrirPermissoes, ControlePermissoes
 from .permissoes import Gestor
 
 logger = logging.getLogger(__name__)
-SUBCOMANDOS = {"link", "push", "unlink", "perms"}
+SUBCOMANDOS = {"link", "push", "unlink", "perms", "syncroles"}
 SEM_VINCULO = "Vincule os servidores com `_cmd link <convite ou ID>`."
 
 
@@ -270,8 +270,9 @@ class Sincronizacao:
             return
         autor = ctx.author
         if not autor.guild_permissions.administrator:
+            aviso = "Só administradores deste servidor podem sincronizar cargos" if comando == "syncroles" else ADMIN
             await ctx.reply(
-                view=visual.cartao("Acesso restrito", ADMIN, visual.AMBAR),
+                view=visual.cartao("Acesso restrito", aviso, visual.AMBAR),
                 mention_author=False,
                 allowed_mentions=SEM_MENCOES,
             )
@@ -283,6 +284,9 @@ class Sincronizacao:
                 mention_author=False,
                 allowed_mentions=SEM_MENCOES,
             )
+            return
+        if comando == "syncroles":
+            await self._registro(ctx)
             return
         msg = await ctx.reply(
             view=visual.cartao("Permissões", "Conferindo os acessos…")
@@ -329,4 +333,21 @@ class Sincronizacao:
             if not isinstance(erro, Aviso):
                 logger.exception("Falha ao preparar sincronização")
             vista = visual.cartao("Sincronização", motivo(erro), visual.AMBAR)
+        await msg.edit(view=vista, allowed_mentions=SEM_MENCOES)
+
+    async def _registro(self, ctx):
+        """O registro é local, independente do vínculo entre servidores."""
+        cog = self.bot.get_cog("SelfRoles")
+        msg = await ctx.reply(
+            view=visual.cartao("Cargos", "Conferindo os cargos…" if cog else "Registro indisponível"),
+            mention_author=False, allowed_mentions=SEM_MENCOES,
+        )
+        if cog is None:
+            return
+        try:
+            resumo = await cog.sync_roles(ctx.guild)
+            vista = visual.cartao("Cargos", resumo)
+        except Exception:
+            logger.exception("Falha ao sincronizar o registro da guilda %s", ctx.guild.id)
+            vista = visual.cartao("Cargos", "Não consegui concluir. Tente de novo com `_cmd syncroles`", visual.AMBAR)
         await msg.edit(view=vista, allowed_mentions=SEM_MENCOES)

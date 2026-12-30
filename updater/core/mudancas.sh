@@ -109,7 +109,7 @@ classify_changed_files() {
         FRONT_TESTS_CHANGED=1
         FRONT_TESTS_REQUIRED=1
         ;;
-      dashboard/frontend/*|activity/sinuca/*)
+      dashboard/frontend/*|activity/sinuca/*|shared/role_placeholders.json)
         FRONT_CHANGED=1
         case "$file" in
           dashboard/frontend/src/*.css|dashboard/frontend/index.html)
@@ -133,7 +133,7 @@ classify_changed_files() {
         BACK_TESTS_CHANGED=1
         BACK_TESTS_REQUIRED=1
         ;;
-      dashboard/backend/*|activity/sinuca-server/*)
+      dashboard/backend/*|activity/sinuca-server/*|shared/self_roles.json)
         BACK_CHANGED=1
         BACK_TESTS_REQUIRED=1
         ;;
@@ -145,7 +145,7 @@ classify_changed_files() {
     # Bibliotecas importadas pelo processo também exigem reinício. Atualizar
     # só seus arquivos não substitui os módulos já carregados em memória.
     case "$file" in
-      bot.py|webserver.py|config.py|db.py|start.sh|requirements.txt|requirements.lock|cogs/*|utility/*|updater/discord/*|updater/utilitarios/*|osaka_cd/*.py|updater/api_cd.py|updater/__init__.py)
+      shared/self_roles.json|shared/role_placeholders.json|bot.py|webserver.py|config.py|db.py|start.sh|requirements.txt|requirements.lock|cogs/*|utility/*|updater/discord/*|updater/utilitarios/*|osaka_cd/*.py|updater/api_cd.py|updater/__init__.py)
         BOT_CHANGED=1
         ;;
       deploy/systemd/tts-bot.service|deploy/systemd/vps/tts-bot.service)

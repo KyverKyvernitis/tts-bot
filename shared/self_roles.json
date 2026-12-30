@@ -2,26 +2,74 @@
   {
     "id": "pronouns", "title": "Pronomes", "emoji": "💬", "multiple": true,
     "message": "Quais são seus pronomes?",
-    "options": ["Ele/dele", "Ela/dela", "Qualquer pronome"]
+    "options": [
+      "˗ˏˋ💬´ˎ˗ 𝖤𝗅𝖾/𝖽𝖾𝗅𝖾",
+      "˗ˏˋ💬´ˎ˗ 𝖤𝗅𝖺/𝖽𝖾𝗅𝖺",
+      "˗ˏˋ💬´ˎ˗ 𝖰𝗎𝖺𝗅𝗊𝗎𝖾𝗋 𝗉𝗋𝗈𝗇𝗈𝗆𝖾"
+    ]
   },
   {
     "id": "games", "title": "Jogos", "emoji": "🎮", "multiple": true,
     "message": "Quais jogos você joga?",
-    "options": ["Minecraft", "Roblox", "Valorant", "League of Legends", "Fortnite", "Grand Theft Auto", "Dead by Daylight", "Wild Rift", "Overwatch", "Wuthering Waves", "Genshin Impact", "Marvel Rivals"]
+    "options": [
+      "˗ˏˋ🎮´ˎ˗ 𝖬𝗂𝗇𝖾𝖼𝗋𝖺𝖿𝗍",
+      "˗ˏˋ🎮´ˎ˗ 𝖱𝗈𝖻𝗅𝗈𝗑",
+      "˗ˏˋ🎮´ˎ˗ 𝖵𝖺𝗅𝗈𝗋𝖺𝗇𝗍",
+      "˗ˏˋ🎮´ˎ˗ 𝖫𝖾𝖺𝗀𝗎𝖾 𝗈𝖿 𝖫𝖾𝗀𝖾𝗇𝖽𝗌",
+      "˗ˏˋ🎮´ˎ˗ 𝖥𝗈𝗋𝗍𝗇𝗂𝗍𝖾",
+      "˗ˏˋ🎮´ˎ˗ 𝖦𝗋𝖺𝗇𝖽 𝖳𝗁𝖾𝖿𝗍 𝖠𝗎𝗍𝗈",
+      "˗ˏˋ🎮´ˎ˗ 𝖣𝖾𝖺𝖽 𝖻𝗒 𝖣𝖺𝗒𝗅𝗂𝗀𝗁𝗍",
+      "˗ˏˋ🎮´ˎ˗ 𝖶𝗂𝗅𝖽 𝖱𝗂𝖿𝗍",
+      "˗ˏˋ🎮´ˎ˗ 𝖮𝗏𝖾𝗋𝗐𝖺𝗍𝖼𝗁",
+      "˗ˏˋ🎮´ˎ˗ 𝖶𝗎𝗍𝗁𝖾𝗋𝗂𝗇𝗀 𝖶𝖺𝗏𝖾𝗌",
+      "˗ˏˋ🎮´ˎ˗ 𝖦𝖾𝗇𝗌𝗁𝗂𝗇 𝖨𝗆𝗉𝖺𝖼𝗍",
+      "˗ˏˋ🎮´ˎ˗ 𝖬𝖺𝗋𝗏𝖾𝗅 𝖱𝗂𝗏𝖺𝗅𝗌"
+    ]
   },
   {
     "id": "relationship", "title": "Relacionamento", "emoji": "💚", "multiple": false,
     "message": "Qual é o seu status de relacionamento?",
-    "options": ["Casado(a)", "Solteiro(a)"]
+    "options": [
+      "˗ˏˋ💍´ˎ˗ 𝖢𝖺𝗌𝖺𝖽𝗈 (𝖺)",
+      "˗ˏˋ💚´ˎ˗ 𝖲𝗈𝗅𝗍𝖾𝗂𝗋𝗈"
+    ]
   },
   {
     "id": "gender", "title": "Gênero", "emoji": "👤", "multiple": true,
     "message": "Qual é o seu gênero?",
-    "options": ["Homem", "Mulher", "Não binário", "Homem trans", "Mulher trans"]
+    "options": [
+      "˗ˏˋ♂️´ˎ˗ 𝖧𝗈𝗆𝖾𝗆",
+      "˗ˏˋ♀️´ˎ˗ 𝖬𝗎𝗅𝗁𝖾𝗋",
+      "˗ˏˋ👤´ˎ˗ 𝖭𝖺𝗈 𝖻𝗂𝗇𝖺𝗋𝗂𝗈",
+      "˗ˏˋ🏳️‍⚧️´ˎ˗ 𝖧𝗈𝗆𝖾𝗆 𝗍𝗋𝖺𝗇𝗌",
+      "˗ˏˋ🏳️‍⚧️´ˎ˗ 𝖬𝗎𝗅𝗁𝖾𝗋 𝗍𝗋𝖺𝗇𝗌"
+    ]
   },
   {
     "id": "community", "title": "Orientação e comunidade", "emoji": "🏳️‍🌈", "multiple": true,
     "message": "Como você se identifica?",
-    "options": ["Hétero", "LGBTQIA+"]
+    "options": [
+      "˗ˏˋ🏁´ˎ˗ 𝖧𝖾𝗍𝖾𝗋𝗈𝗌𝗌𝖾𝗑𝗎𝖺𝗅",
+      "˗ˏˋ🏳️‍🌈´ˎ˗ 𝖫𝖦𝖡𝖳𝖰𝖨𝖠+"
+    ]
+  },
+  {
+    "id": "age", "title": "Idade", "emoji": "🎂", "multiple": false,
+    "message": "Qual é a sua faixa etária?",
+    "options": [
+      "˗ˏˋ🍼´ˎ˗ -18",
+      "˗ˏˋ🥃´ˎ˗ +18"
+    ]
+  },
+  {
+    "id": "pings", "title": "Pings", "emoji": "🔔", "multiple": true,
+    "message": "Quais pings você quer receber?",
+    "options": [
+      "˗ˏˋ👋´ˎ˗ 𝖱𝖾𝖼𝖾𝗉𝖼𝗂𝗈𝗇𝗂𝗌𝗍𝖺",
+      "˗ˏˋ🚀´ˎ˗ 𝖡𝗎𝗆𝗉",
+      "˗ˏˋ📞´ˎ˗ 𝖢𝖺𝗅𝗅",
+      "˗ˏˋ🎉´ˎ˗ 𝖤𝗏𝖾𝗇𝗍𝗈𝗌",
+      "˗ˏˋ🤝´ˎ˗ 𝖯𝖺𝗋𝖼𝖾𝗋𝗂𝖺𝗌"
+    ]
   }
 ]

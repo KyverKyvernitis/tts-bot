@@ -5,6 +5,7 @@ import { normalizeColorPanelLayout, normalizeFieldValue, serializeFieldValue } f
 import { DASHBOARD_PREFIX_FIELD_IDS, normalizeDashboardPrefix, validateDashboardPrefixes } from "../config/dashboardValidation.js";
 import { dotSetForPath, getPath, isPlainObject, setPath } from "../config/dashboardObjectUtils.js";
 import { DashboardConfigValidationError, DashboardConfigValueError, type DashboardFieldScope, type DashboardGuildSummary } from "../config/dashboardTypes.js";
+import { registrationDrafts } from "../config/dashboardRolePanels.js";
 import { snowflakeFromRaw } from "../config/dashboardSnowflakes.js";
 
 export interface DashboardDocs {
@@ -23,6 +24,7 @@ export interface DashboardUpdatePlan {
 export function dashboardValuesFromDocs(docs: DashboardDocs): Record<string, unknown> {
   const values: Record<string, unknown> = {};
   for (const field of allDashboardFields()) values[field.id] = serializeFieldValue(field, getPath(docs[field.scope], field.path));
+  values["self_roles.panels"] = registrationDrafts(values["self_roles.panels"], docs.guild.self_roles);
   for (const [key, value] of Object.entries(resolveDashboardTtvDefaults(docs.guild))) values[`tts.${key}`] = value;
   return values;
 }
@@ -81,6 +83,10 @@ export function planDashboardUpdates(docs: DashboardDocs, updates: Record<string
     setPath(docs[field.scope], field.path, value);
     const scopePatch = patches.get(field.scope) ?? {};
     dotSetForPath(scopePatch, field.path, value);
+    if (field.id === "self_roles.panels") {
+      setPath(docs.guild, "self_roles.preset_version", 2);
+      dotSetForPath(scopePatch, "self_roles.preset_version", 2);
+    }
     patches.set(field.scope, scopePatch);
     saved.push(field.id);
     changedSections.add(field.id.split(".")[0] || field.scope);

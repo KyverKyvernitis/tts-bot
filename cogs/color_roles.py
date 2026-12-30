@@ -12,7 +12,7 @@ import discord
 from discord.ext import commands
 
 from utility.interaction_safety import safe_defer_interaction, safe_send_interaction_message
-from utility.role_menu import ROLE_SELECT_PLACEHOLDER
+from utility.role_menu import COLOR_SELECT_PLACEHOLDER
 
 try:
     from PIL import Image, ImageDraw, ImageFont
@@ -499,7 +499,7 @@ class _ColorPickerSelect(discord.ui.Select):
             options.append(discord.SelectOption(label=f"{position}. {name}"[:100], value=str(number)))
         super().__init__(
             custom_id=f"color:select:{guild_id}:{block_index}",
-            placeholder=ROLE_SELECT_PLACEHOLDER,
+            placeholder=COLOR_SELECT_PLACEHOLDER,
             options=options or [discord.SelectOption(label="Sem cores", value="0")],
             disabled=not (options and cfg.get("enabled") and cfg.get("channel_id")),
         )
@@ -1144,7 +1144,7 @@ class ColorRolesCog(commands.Cog):
                 legacy = any(
                     str(getattr(child, "custom_id", "")).startswith(f"color:pick:{guild.id}:")
                     or (getattr(child, "custom_id", None) == f"color:select:{guild.id}:{index}"
-                        and getattr(child, "placeholder", None) != ROLE_SELECT_PLACEHOLDER)
+                        and getattr(child, "placeholder", None) != COLOR_SELECT_PLACEHOLDER)
                     for row in message.components for child in getattr(row, "children", ())
                 )
                 if legacy:

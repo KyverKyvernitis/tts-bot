@@ -12,7 +12,7 @@ from cogs.color_roles import (
 )
 
 pytestmark = pytest.mark.asyncio
-PLACEHOLDER = "❀﹒﹒𝘚𝘦𝘭𝘦𝘤𝘪𝘰𝘯𝘦 𝘰 𝘴𝘦𝘶 𝘤𝘢𝘳𝘨𝘰"
+PLACEHOLDER = "❀﹒﹒𝘚𝘦𝘭𝘦𝘤𝘪𝘰𝘯𝘦 𝘴𝘶𝘢 𝘤𝘰𝘳"
 
 
 @pytest.fixture
@@ -93,7 +93,7 @@ async def test_upgrade_reuses_attachments_and_skips_other_messages(colors):
 
 async def test_old_select_changes_only_its_view_on_reload(colors):
     cog, config = colors
-    child = NS(custom_id="color:select:1:1", placeholder="Escolha uma cor")
+    child = NS(custom_id="color:select:1:1", placeholder="❀﹒﹒𝘚𝘦𝘭𝘦𝘤𝘪𝘰𝘯𝘦 𝘰 𝘴𝘦𝘶 𝘤𝘢𝘳𝘨𝘰")
     msg = NS(author=cog.bot.user, components=[NS(children=[child])], edit=AsyncMock())
     config["message_ids"] = [101]
     channel = NS(fetch_message=AsyncMock(return_value=msg))

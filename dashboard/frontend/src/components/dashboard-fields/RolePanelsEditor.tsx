@@ -3,7 +3,7 @@ import { ArrowDown, ArrowUp, Plus, Trash2 } from "lucide-react";
 import type { DashboardFieldDefinition, DashboardOptionsPayload } from "../../types/dashboard";
 import { channelOptionsWithCurrentValue, roleOptionsWithCurrentValue } from "../../app/dashboardFieldValues";
 import { SmartSelect } from "../SmartSelect";
-import { ROLE_SELECT_PLACEHOLDER } from "../color-roles/colorRolesModel";
+import { roleSelectPlaceholder } from "../roleMenu";
 
 interface Option { label: string; role_id: string }
 interface Panel { id: string; title: string; emoji: string; message: string; channel_id: string; multiple: boolean; options: Option[] }
@@ -63,7 +63,7 @@ export function RolePanelsEditor({ field, value, guild, onChange }: Props) {
     </div>
     <div className="osk-roles-preview" role="group" aria-label="Prévia no Discord">
       <strong>{[panel.emoji, panel.message?.trim() || panel.title].filter(Boolean).join(" ")}</strong>
-      <SmartSelect ariaLabel="Prévia do menu de cargos" placeholder={ROLE_SELECT_PLACEHOLDER} value=""
+      <SmartSelect ariaLabel="Prévia do menu de cargos" placeholder={roleSelectPlaceholder(panel.title)} value=""
         options={panel.options.map((option, i) => ({ value: String(i), label: option.label, disabled: true }))}
         onChange={() => undefined} />
     </div>
@@ -78,7 +78,7 @@ export function RolePanelsEditor({ field, value, guild, onChange }: Props) {
         return <div className="osk-roles-line" key={i}>
           <input type="text" maxLength={100} aria-label={`Opção ${i + 1}`} value={option.label} placeholder="Nome da opção" onChange={e => editOption(i, { label: e.target.value })} />
           <SmartSelect ariaLabel={`Cargo da opção ${i + 1}`} value={option.role_id} options={[{ value: "", label: "Usar nome da opção" }, ...roles]}
-            onChange={role_id => editOption(i, { role_id, label: option.label || guild.roles.find(role => role.id === role_id)?.name || "" })} />
+            onChange={role_id => editOption(i, { role_id, label: guild.roles.find(role => role.id === role_id)?.name ?? option.label })} />
           <Order label={`opção ${i + 1}`} index={i} total={panel.options.length}
             move={d => update({ options: moved(panel.options, i, d) })}
             remove={() => update({ options: panel.options.filter((_, at) => at !== i) })} />

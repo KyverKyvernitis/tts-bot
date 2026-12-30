@@ -7,11 +7,14 @@ import { DashboardConfigValueError } from "../src/config/dashboardTypes.js";
 
 const server = "112233445566778899";
 
-test("cinco menus independentes usam os mesmos modelos do bot", () => {
+test("sete menus independentes usam os mesmos modelos do bot", () => {
   const presets = defaultRolePanels();
-  assert.deepEqual(presets.map(p => p.options.length), [3, 12, 2, 5, 2]);
+  assert.deepEqual(presets.map(p => p.options.length), [3, 12, 2, 5, 2, 2, 5]);
   assert.ok(presets.every(p => p.message.endsWith("?")));
   assert.equal(presets.find(p => p.id === "relationship")?.multiple, false);
+  assert.deepEqual(presets.slice(-2).map(p => [p.id, p.multiple]), [["age", false], ["pings", true]]);
+  assert.deepEqual(presets[5].options.map(o => o.label), ["˗ˏˋ🍼´ˎ˗ -18", "˗ˏˋ🥃´ˎ˗ +18"]);
+  assert.equal(presets[6].options[0].label, "˗ˏˋ👋´ˎ˗ 𝖱𝖾𝖼𝖾𝗉𝖼𝗂𝗈𝗇𝗂𝗌𝗍𝖺");
   presets[0].title = "Alterado";
   assert.equal(defaultRolePanels()[0].title, "Pronomes");
 });
@@ -28,7 +31,8 @@ test("o site salva os rascunhos e preserva IDs longos, publicações e paletas",
   });
   assert.deepEqual(plan.saved, ["self_roles.panels"]);
   assert.deepEqual(plan.changedSections, ["self_roles"]);
-  assert.deepEqual(Object.keys(plan.patches.get("guild")!), ["self_roles.panels"]);
+  assert.deepEqual(Object.keys(plan.patches.get("guild")!), ["self_roles.panels", "self_roles.preset_version"]);
+  assert.equal(plan.patches.get("guild")!["self_roles.preset_version"], 2);
   assert.deepEqual(plan.values["self_roles.panels"], [{ ...panel, channel_id, message: "Seus pronomes", options: [{ label: "A", role_id }] }]);
   assert.deepEqual(plan.values["color_roles.slots"], before["color_roles.slots"]);
 });
@@ -55,4 +59,25 @@ test("rejeita opções duplicadas, IDs inseguros e menus grandes demais", () => 
     [{ ...first, channel_id: Number(server) }],
     [{ ...first, options: Array.from({ length: 26 }, (_, i) => String(i)) }],
   ]) assert.throws(() => normalizeRolePanels(bad), DashboardConfigValueError);
+});
+
+test("Idade e Pings completam os cinco rascunhos antigos uma vez e respeitam exclusões", () => {
+  const presets = defaultRolePanels();
+  const panels = presets.slice(0, 5);
+  panels[0].message = "Minha pergunta";
+  const docs = { guild: { ...defaultGuildDoc(server), self_roles: { panels } }, welcome: defaultWelcomeDoc(server), birthday: defaultBirthdayDoc(server) };
+  assert.deepEqual(dashboardValuesFromDocs(docs)["self_roles.panels"], [...panels, ...presets.slice(5)]);
+  assert.equal(panels.length, 5);
+  const withoutAge = [...panels, presets[6]];
+  const plan = planDashboardUpdates(docs, { "self_roles.panels": withoutAge });
+  assert.deepEqual(plan.values["self_roles.panels"], withoutAge);
+  assert.deepEqual(dashboardValuesFromDocs(docs)["self_roles.panels"], withoutAge);
+});
+
+test("não duplica Idade nem Pings quando já há opções equivalentes", () => {
+  const panels = defaultRolePanels().slice(0, 5);
+  panels.push({ ...panels[0], id: "custom", title: "Avisos", options: [{ label: "Bump", role_id: "" }] });
+  const posts = { years: { panel: { id: "years", title: "Faixa", options: [{ label: "−18" }] } } };
+  const docs = { guild: { ...defaultGuildDoc(server), self_roles: { panels, posts } }, welcome: defaultWelcomeDoc(server), birthday: defaultBirthdayDoc(server) };
+  assert.deepEqual(dashboardValuesFromDocs(docs)["self_roles.panels"], panels);
 });

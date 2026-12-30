@@ -150,3 +150,12 @@ def test_backend_build_uses_incremental_typescript_in_transactional_pipeline() -
     block = source[start:end]
     assert 'run_backend_incremental_build "$back_dir"' in block
     assert 'cd "$back_dir" && npm run build' not in block
+
+
+def test_registration_models_and_placeholders_rebuild_their_dashboard_consumers(tmp_path: Path) -> None:
+    presets = _classify(tmp_path, "shared/self_roles.json")
+    assert presets["BACK"] == presets["BACK_TESTS_REQUIRED"] == 1
+    assert presets["FRONT"] == 0
+    prompts = _classify(tmp_path, "shared/role_placeholders.json")
+    assert prompts["FRONT"] == prompts["FRONT_TESTS_REQUIRED"] == prompts["FRONT_TYPECHECK_REQUIRED"] == 1
+    assert prompts["BACK"] == 0
