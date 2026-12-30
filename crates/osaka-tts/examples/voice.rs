@@ -176,7 +176,12 @@ impl ReadFloor {
                 .confirmed
                 .iter()
                 .chain(&self.sections)
-                .all(|(name, &minimum)| stamps[name].as_u64().is_some_and(|r| r >= minimum))
+                .all(|(name, &minimum)| match stamps.get(name) {
+                    // On a later revision a missing section has the legacy
+                    // default zero. A present, malformed stamp is never zero.
+                    None => image.revision > self.mapped_through && minimum == 0,
+                    Some(value) => value.as_u64().is_some_and(|r| r >= minimum),
+                })
     }
 }
 

@@ -569,6 +569,94 @@ fn a_late_read_can_still_reveal_a_required_section() {
     check_partial_recovery(&initial(), &[read(12, None), late], short, full, 0);
 }
 
+fn stamped_read(revision: u64, stamps: Value) -> Value {
+    let mut event = read(revision, Some(json!(0)));
+    event["dashboard_changed_sections"] = json!(["tts"]);
+    event["dashboard_section_revisions"] = stamps;
+    event
+}
+
+// Órion, #33: "zero-ausente-na-9". A key with no recorded change may
+// disappear on a later revision without fencing an unrelated reservation.
+#[test]
+fn zero_ausente_na_9() {
+    let eight = stamped_read(8, json!({"tts":8,"birthday":0}));
+    let nine = stamped_read(9, json!({"tts":9}));
+    check(
+        &initial(),
+        &[eight.clone(), nine, prepared(), finish_a(), frame()],
+        json!({"revision":9,"suspended":false,"starts_B":1,"playing":"B",
+               "next":"C","finished_once":["A"],"discarded_once":[]}),
+    );
+    let ten = read(10, Some(json!(9)));
+    check(
+        &initial(),
+        &[eight, ten.clone(), ten, prepared(), finish_a(), frame()],
+        json!({"revision":10,"cut":9,"suspended":false,"starts_B":0,
+               "playing":null,"next":null,"discarded_once":["B","C"]}),
+    );
+}
+
+#[test]
+fn same_revision_still_needs_the_exact_zero_key() {
+    let eight = stamped_read(8, json!({"tts":8,"birthday":0}));
+    for stamps in [json!({"tts":8}), json!({"tts":8,"music":0})] {
+        let mut events = vec![
+            eight.clone(),
+            stamped_read(8, stamps),
+            prepared(),
+            finish_a(),
+            frame(),
+        ];
+        check(
+            &initial(),
+            &events,
+            json!({"revision":8,"suspended":true,"starts_B":0,"next":"B","discarded_once":[]}),
+        );
+        events.extend([eight.clone(), frame()]);
+        check(
+            &initial(),
+            &events,
+            json!({"suspended":false,"starts_B":1,"playing":"B","next":"C"}),
+        );
+    }
+}
+
+#[test]
+fn missing_positive_regressed_or_malformed_stamps_wait_for_repair() {
+    for (previous, stamps) in [
+        (8, json!({"tts":9})),
+        (8, json!({"tts":9,"birthday":7})),
+        (8, json!({"tts":9,"birthday":0})),
+        (0, json!({"tts":9,"birthday":null})),
+        (0, json!({"tts":9,"birthday":"0"})),
+    ] {
+        let mut events = vec![
+            stamped_read(8, json!({"tts":8,"birthday":previous})),
+            stamped_read(9, stamps),
+            prepared(),
+            finish_a(),
+            frame(),
+        ];
+        check(
+            &initial(),
+            &events,
+            json!({"revision":8,"suspended":true,"starts_B":0,"next":"B","discarded_once":[]}),
+        );
+        let valid = if previous == 0 {
+            json!({"tts":9})
+        } else {
+            json!({"tts":9,"birthday":previous})
+        };
+        events.extend([stamped_read(9, valid), frame()]);
+        check(
+            &initial(),
+            &events,
+            json!({"revision":9,"suspended":false,"starts_B":1,"playing":"B","next":"C"}),
+        );
+    }
+}
+
 #[test]
 fn a_new_section_cannot_be_backdated_into_a_confirmed_revision() {
     for cut in [0, 9] {
