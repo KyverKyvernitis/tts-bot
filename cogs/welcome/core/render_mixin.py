@@ -555,7 +555,7 @@ class WelcomeRenderMixin:
             return
         content, _ = self._make_embed_payload(cfg, member=member, guild_id=guild_id, dm=dm)
         children: list[discord.ui.Item[Any]] = [
-            discord.ui.TextDisplay("## Embed\nO preview real em embed é enviado como uma mensagem separada, para aparecer igual ao Discord mostra."),
+            discord.ui.TextDisplay("## Embed\nA prévia do embed aparece em uma mensagem separada"),
         ]
         if content:
             children.extend([discord.ui.Separator(), discord.ui.TextDisplay(_trim("## Mensagem acima\n" + content))])
