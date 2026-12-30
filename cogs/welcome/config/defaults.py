@@ -148,15 +148,15 @@ STYLE_LABELS = {
 }
 
 RENDER_MODE_LABELS = {
-    "components_v2": "Components V2",
+    "components_v2": "Cartão",
     "embed": "Embed",
-    "normal": "Mensagem normal",
+    "normal": "Só texto",
 }
 
 RENDER_MODE_DESCRIPTIONS = {
-    "components_v2": "Visual moderno com containers e texto V2",
-    "embed": "Visual clássico com embed",
-    "normal": "Mensagem leve em texto comum",
+    "components_v2": "Título, texto, imagem e rodapé",
+    "embed": "Caixa do Discord com autor, miniatura e links",
+    "normal": "Mensagem comum, sem imagens ou moldura",
 }
 
 COLOR_MODE_LABELS = {

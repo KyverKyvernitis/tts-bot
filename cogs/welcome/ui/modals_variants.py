@@ -1,51 +1,48 @@
 from __future__ import annotations
 
-import asyncio
-import base64
-import contextlib
-import colorsys
-import json
-import os
-from io import BytesIO
-from pathlib import Path
-import logging
-import random
-import re
-import time
-import urllib.error
-import urllib.request
-import uuid
 from copy import deepcopy
-from datetime import datetime, timezone, timedelta
-from typing import Any
+from typing import TYPE_CHECKING
 
 import discord
-from discord.ext import commands
 
-try:
-    from PIL import Image, ImageSequence
-except Exception:  # pragma: no cover - fallback if Pillow is unavailable
-    Image = None
-    ImageSequence = None
+from ..config.defaults import (
+    COLOR_MODE_LABELS,
+    DEFAULT_PUBLIC,
+    HEX_RE,
+    MAX_FOOTER_LENGTH,
+    MAX_TEMPLATE_LENGTH,
+    MAX_VARIANT_NAME,
+    MAX_WELCOME_VARIANTS,
+    MEDIA_MODE_LABELS,
+    STYLE_LABELS,
+    URL_RE,
+)
+from ..core.helpers import (
+    _advanced_modal_supported,
+    _clean_url,
+    _make_notice_view,
+    _media_mode,
+    _modal_value,
+    _parse_hex,
+)
 
-from ..config.defaults import *
-from ..core.helpers import *
+if TYPE_CHECKING:
+    from .panels import WelcomeAdminView
 
-log = logging.getLogger(__name__)
 
 class WelcomeVariantCreateModal(discord.ui.Modal):
-    def __init__(self, panel: "WelcomeAdminView"):
+    def __init__(self, panel: WelcomeAdminView):
         super().__init__(title="Nova variação")
         self.panel = panel
         self.name_input = discord.ui.TextInput(label="Nome da variação", placeholder="Ex.: Mensagem divertida", default=f"Variação {len(panel.config.get('variants') or []) + 1}", max_length=MAX_VARIANT_NAME, required=True)
-        self.weight_input = discord.ui.TextInput(label="Chance / peso", placeholder="1, 2, 3...", default="1", max_length=3, required=True)
+        self.weight_input = discord.ui.TextInput(label="Peso no sorteio (1 a 100)", placeholder="1, 2, 3...", default="1", max_length=3, required=True)
         self.add_item(self.name_input)
         self.add_item(self.weight_input)
 
     async def on_submit(self, interaction: discord.Interaction):
         try:
             weight = max(1, min(100, int(str(self.weight_input.value or "1").strip())))
-        except Exception:
+        except ValueError:
             await interaction.response.send_message(view=_make_notice_view("Chance inválida", "Use um número entre 1 e 100.", ok=False), ephemeral=True)
             return
         cfg = deepcopy(self.panel.config)
@@ -56,7 +53,6 @@ class WelcomeVariantCreateModal(discord.ui.Modal):
         base_public = self.panel.cog._normalize_public_block(cfg.get("public"), default=DEFAULT_PUBLIC, allow_empty=True)
         base_embed = self.panel.cog._normalize_embed_config(cfg.get("embed"))
         variant = self.panel.cog._normalize_variant({
-            "id": _new_variant_id(),
             "name": str(self.name_input.value or "Variação").strip() or "Variação",
             "weight": weight,
             "enabled": True,
@@ -69,15 +65,15 @@ class WelcomeVariantCreateModal(discord.ui.Modal):
         })
         variants.append(variant)
         cfg["variants"] = variants[:MAX_WELCOME_VARIANTS]
-        await self.panel.save_config(cfg, "Variação criada.")
-        self.panel.selected_variant_id = str(variant.get("id"))
-        self.panel.screen = "variant_detail"
+        if await self.panel.save_config(cfg, "Variação criada."):
+            self.panel.selected_variant_id = variant["id"]
+            self.panel.go_to("variant_detail")
         self.panel._rebuild(member=interaction.user if isinstance(interaction.user, discord.Member) else None)
         await interaction.response.edit_message(view=self.panel)
 
 
 class WelcomeVariantSettingsModal(discord.ui.Modal):
-    def __init__(self, panel: "WelcomeAdminView"):
+    def __init__(self, panel: WelcomeAdminView):
         super().__init__(title="Nome e chance")
         self.panel = panel
         variant = panel.cog._find_variant(panel.config, panel.selected_variant_id) or {}
@@ -89,14 +85,14 @@ class WelcomeVariantSettingsModal(discord.ui.Modal):
             self.enabled_group.add_option(label="Pausada", value="no", default=not enabled)
             self.add_item(discord.ui.Label(text="Status", component=self.enabled_group))
         self.name_input = discord.ui.TextInput(label="Nome da variação", default=str(variant.get("name") or "Variação")[:MAX_VARIANT_NAME], max_length=MAX_VARIANT_NAME, required=True)
-        self.weight_input = discord.ui.TextInput(label="Chance / peso", placeholder="1, 2, 3...", default=str(int(variant.get("weight") or 1)), max_length=3, required=True)
+        self.weight_input = discord.ui.TextInput(label="Peso no sorteio (1 a 100)", placeholder="1, 2, 3...", default=str(int(variant.get("weight") or 1)), max_length=3, required=True)
         self.add_item(self.name_input)
         self.add_item(self.weight_input)
 
     async def on_submit(self, interaction: discord.Interaction):
         try:
             weight = max(1, min(100, int(str(self.weight_input.value or "1").strip())))
-        except Exception:
+        except ValueError:
             await interaction.response.send_message(view=_make_notice_view("Chance inválida", "Use um número entre 1 e 100.", ok=False), ephemeral=True)
             return
         enabled = _modal_value(self.enabled_group, "yes") != "no" if self.enabled_group is not None else True
@@ -111,7 +107,7 @@ class WelcomeVariantSettingsModal(discord.ui.Modal):
 
 
 class WelcomeVariantContentModal(discord.ui.Modal):
-    def __init__(self, panel: "WelcomeAdminView"):
+    def __init__(self, panel: WelcomeAdminView):
         mode = str(panel.config.get("render_mode") or "components_v2")
         title = "Embed da variação" if mode == "embed" else "Mensagem da variação"
         super().__init__(title=title)
@@ -124,13 +120,13 @@ class WelcomeVariantContentModal(discord.ui.Modal):
             self.content_input = discord.ui.TextInput(label="Mensagem acima", default=str(embed.get("content") or "")[:1200], style=discord.TextStyle.paragraph, max_length=1200, required=False)
             self.title_input = discord.ui.TextInput(label="Título do embed", placeholder="Deixe vazio para não mostrar título", default=str(embed.get("title") or "")[:256], max_length=256, required=False)
             self.description_input = discord.ui.TextInput(label="Descrição do embed", default=str(embed.get("description") or "")[:MAX_TEMPLATE_LENGTH], style=discord.TextStyle.paragraph, max_length=MAX_TEMPLATE_LENGTH, required=False)
-            self.footer_input = discord.ui.TextInput(label="Footer do embed", default=str(embed.get("footer_text") or "")[:MAX_FOOTER_LENGTH], style=discord.TextStyle.paragraph, max_length=MAX_FOOTER_LENGTH, required=False)
+            self.footer_input = discord.ui.TextInput(label="Rodapé", default=str(embed.get("footer_text") or "")[:MAX_FOOTER_LENGTH], style=discord.TextStyle.paragraph, max_length=MAX_FOOTER_LENGTH, required=False)
             for item in (self.content_input, self.title_input, self.description_input, self.footer_input):
                 self.add_item(item)
         else:
             self.title_input = discord.ui.TextInput(label="Título", default=str(public.get("title") or "")[:256], max_length=256, required=False)
             self.body_input = discord.ui.TextInput(label="Mensagem", default=str(public.get("body") or "")[:MAX_TEMPLATE_LENGTH], style=discord.TextStyle.paragraph, max_length=MAX_TEMPLATE_LENGTH, required=True)
-            self.footer_input = discord.ui.TextInput(label="Texto final V2", default=str(public.get("footer") or "")[:MAX_FOOTER_LENGTH], style=discord.TextStyle.paragraph, max_length=MAX_FOOTER_LENGTH, required=False)
+            self.footer_input = discord.ui.TextInput(label="Rodapé", default=str(public.get("footer") or "")[:MAX_FOOTER_LENGTH], style=discord.TextStyle.paragraph, max_length=MAX_FOOTER_LENGTH, required=False)
             self.add_item(self.title_input)
             self.add_item(self.body_input)
             if mode == "components_v2":
@@ -156,7 +152,7 @@ class WelcomeVariantContentModal(discord.ui.Modal):
 
 
 class WelcomeVariantVisualModal(discord.ui.Modal):
-    def __init__(self, panel: "WelcomeAdminView"):
+    def __init__(self, panel: WelcomeAdminView):
         super().__init__(title="Visual da variação")
         self.panel = panel
         variant = panel.cog._find_variant(panel.config, panel.selected_variant_id) or {}
@@ -215,8 +211,8 @@ class WelcomeVariantVisualModal(discord.ui.Modal):
         await interaction.response.edit_message(view=self.panel)
 
 __all__ = [
+    "WelcomeVariantContentModal",
     "WelcomeVariantCreateModal",
     "WelcomeVariantSettingsModal",
-    "WelcomeVariantContentModal",
     "WelcomeVariantVisualModal",
 ]

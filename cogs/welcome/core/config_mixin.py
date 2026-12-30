@@ -112,7 +112,7 @@ class WelcomeConfigMixin:
                 raw = raw[:MAX_TEMPLATE_LENGTH]
             if allow_empty:
                 result[key] = raw
-            elif key == "footer":
+            elif key in {"title", "footer"}:
                 result[key] = raw if key in incoming else str(default.get(key) or "")
             else:
                 result[key] = raw or str(default.get(key) or "")
@@ -158,7 +158,7 @@ class WelcomeConfigMixin:
             weight = 1
         weight = max(1, min(100, weight))
         return {
-            "id": str(data.get("id") or _new_variant_id())[:40],
+            "id": str(data.get("id") or uuid.uuid4().hex[:10])[:40],
             "name": str(data.get("name") or "Variação")[:MAX_VARIANT_NAME],
             "enabled": bool(data.get("enabled", True)),
             "weight": weight,

@@ -238,7 +238,7 @@ class WelcomeCog(WelcomeRulesMixin, WelcomeDeliveryMixin, WelcomeMediaMixin, Wel
         if not perms.embed_links:
             missing.append("usar links/imagens")
         if missing:
-            return "Preciso conseguir " + ", ".join(missing) + "."
+            return "Neste canal, preciso de permissão para " + ", ".join(missing) + "."
         return ""
 
     def _safe_role_ids(self, guild: discord.Guild | None, roles: list[Any]) -> tuple[list[int], list[str]]:
@@ -385,7 +385,6 @@ class WelcomeCog(WelcomeRulesMixin, WelcomeDeliveryMixin, WelcomeMediaMixin, Wel
     async def _reply_welcome_panel_safe(self, ctx: commands.Context, *, view: discord.ui.LayoutView | None = None, content: str = "") -> discord.Message | None:
         """Envia o painel sem deixar uma falha de payload/permissão parecer comando morto."""
         kwargs: dict[str, Any] = {
-            "mention_author": False,
             "allowed_mentions": discord.AllowedMentions.none(),
         }
         if view is not None:
@@ -393,7 +392,7 @@ class WelcomeCog(WelcomeRulesMixin, WelcomeDeliveryMixin, WelcomeMediaMixin, Wel
         if content:
             kwargs["content"] = content
         try:
-            return await ctx.reply(**kwargs)
+            return await ctx.reply(mention_author=False, **kwargs)
         except discord.HTTPException as exc:
             log.warning(
                 "[welcome] não consegui responder com reply ao comando guild=%s channel=%s author=%s: %r",
@@ -403,11 +402,7 @@ class WelcomeCog(WelcomeRulesMixin, WelcomeDeliveryMixin, WelcomeMediaMixin, Wel
                 exc,
             )
             try:
-                return await ctx.send(
-                    content=content or "Abrindo painel de boas-vindas...",
-                    view=view,
-                    allowed_mentions=discord.AllowedMentions.none(),
-                )
+                return await ctx.send(**kwargs)
             except discord.HTTPException:
                 log.exception(
                     "[welcome] não consegui enviar painel de boas-vindas nem por fallback guild=%s channel=%s author=%s",
@@ -432,7 +427,7 @@ class WelcomeCog(WelcomeRulesMixin, WelcomeDeliveryMixin, WelcomeMediaMixin, Wel
             getattr(ctx.author, "id", None),
         )
         if not self._can_manage(ctx.author):
-            notice = _make_notice_view("Sem permissão", "Você precisa gerenciar o servidor para usar esse painel.", ok=False)
+            notice = _make_notice_view("Sem permissão", "Você precisa da permissão **Gerenciar servidor**.", ok=False)
             await self._reply_welcome_panel_safe(ctx, view=notice)
             return
         try:
@@ -446,7 +441,7 @@ class WelcomeCog(WelcomeRulesMixin, WelcomeDeliveryMixin, WelcomeMediaMixin, Wel
             )
             with contextlib.suppress(discord.HTTPException):
                 await ctx.reply(
-                    "Não consegui montar o painel de boas-vindas agora. Tente novamente em alguns segundos.",
+                    "Não consegui abrir as boas-vindas. Tente de novo em alguns segundos.",
                     mention_author=False,
                     allowed_mentions=discord.AllowedMentions.none(),
                 )
