@@ -8,7 +8,7 @@ from utility.interaction_safety import (
     safe_defer_interaction,
     safe_send_interaction_message,
 )
-from utility.role_menu import role_select_placeholder
+from utility.role_menu import notice, role_select_placeholder
 
 from .panels import PanelError, changes, check_role, heading
 
@@ -33,6 +33,10 @@ def reserved_roles(db, guild: discord.Guild) -> set[int]:
     return reserved
 
 
+def menu_id(guild_id: int, post: dict) -> str:
+    return f"roles:pick:{guild_id}:{post['panel']['id']}:{post['version']}"
+
+
 class RoleMenu(discord.ui.Select):
     def __init__(self, cog, guild_id: int, post: dict):
         panel = post["panel"]
@@ -43,7 +47,7 @@ class RoleMenu(discord.ui.Select):
         options = [discord.SelectOption(label=o["label"], value=o["role_id"]) for o in panel["options"]]
         super().__init__(
             placeholder=role_select_placeholder(panel["title"]),
-            custom_id=f"roles:pick:{guild_id}:{self.key}:{self.version}",
+            custom_id=menu_id(guild_id, post),
             options=options,
             max_values=len(options) if panel["multiple"] else 1,
         )
@@ -113,23 +117,23 @@ class RoleMenu(discord.ui.Select):
             result = str(exc)
         except discord.HTTPException:
             result = "Não consegui atualizar seus cargos agora"
-        await safe_send_interaction_message(
-            interaction, result, ephemeral=True, allowed_mentions=discord.AllowedMentions.none(), log=log,
-        )
+        await safe_send_interaction_message(interaction, ephemeral=True, log=log, **notice(result))
 
 
-def public_view(cog, gid: int, post: dict) -> discord.ui.View:
-    view = discord.ui.View(timeout=None)
-    view.add_item(RoleMenu(cog, gid, post))
-    return view
+class RoleCard(discord.ui.LayoutView):
+    def __init__(self, cog, gid: int, post: dict):
+        super().__init__(timeout=None)
+        self.menu = RoleMenu(cog, gid, post)
+        title = discord.utils.escape_markdown(heading(post["panel"]))
+        self.add_item(discord.ui.Container(
+            discord.ui.TextDisplay(f"**{title}**"),
+            discord.ui.ActionRow(self.menu),
+        ))
 
 
-def public_message(cog, guild, channel, post: dict) -> dict:
-    title = heading(post["panel"])
-    can_embed = channel.permissions_for(guild.me).embed_links
-    return {
-        "content": None if can_embed else f"**{discord.utils.escape_markdown(title)}**",
-        "embed": discord.Embed(title=title, colour=discord.Colour.blurple()) if can_embed else None,
-        "view": public_view(cog, guild.id, post),
-        "allowed_mentions": discord.AllowedMentions.none(),
-    }
+def public_message(cog, gid: int, post: dict, *, editing=False) -> dict:
+    payload = {"view": RoleCard(cog, gid, post), "allowed_mentions": discord.AllowedMentions.none()}
+    if editing:
+        # Limpa o texto ou o embed anterior ao converter uma publicação para V2.
+        payload.update(content=None, embeds=[])
+    return payload

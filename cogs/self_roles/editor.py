@@ -7,6 +7,8 @@ from uuid import uuid4
 
 import discord
 
+from utility.role_menu import ControlCard, notice
+
 from .names import name_key
 from .panels import (
     MAX_MESSAGE,
@@ -27,7 +29,7 @@ NO_MENTIONS = discord.AllowedMentions.none()
 
 async def notify(interaction, text):
     send = interaction.followup.send if interaction.response.is_done() else interaction.response.send_message
-    await send(text, ephemeral=True, allowed_mentions=NO_MENTIONS)
+    await send(ephemeral=True, **notice(text))
 
 
 class PanelModal(discord.ui.Modal):
@@ -37,19 +39,20 @@ class PanelModal(discord.ui.Modal):
         self.panel = {"id": uuid4().hex[:16], "options": [], "multiple": True} if new else deepcopy(editor.panel)
         self.previous = deepcopy(editor.state)
         self.new = new
-        self.title_input = discord.ui.TextInput(label="Nome da categoria", default=self.panel.get("title"), max_length=75)
+        self.title_input = discord.ui.TextInput(default=self.panel.get("title"), max_length=75)
         self.message_input = discord.ui.TextInput(
-            label="Mensagem acima do menu", default=self.panel.get("message"),
+            default=self.panel.get("message"),
             placeholder="Em branco, usa o nome da categoria", required=False, max_length=MAX_MESSAGE,
         )
-        self.emoji = discord.ui.TextInput(label="Emoji", default=self.panel.get("emoji"), required=False, max_length=24)
+        self.emoji = discord.ui.TextInput(default=self.panel.get("emoji"), required=False, max_length=24)
         lines = [o["label"] + (" | " + o["role_id"] if o["role_id"] else "") for o in self.panel["options"]]
         self.options = discord.ui.TextInput(
-            label="Opções · uma por linha · nome ou nome | ID",
             style=discord.TextStyle.paragraph, default="\n".join(lines), max_length=4000,
         )
-        for item in (self.title_input, self.emoji, self.message_input, self.options):
-            self.add_item(item)
+        self.add_item(discord.ui.Label(text="Nome da categoria", component=self.title_input))
+        self.add_item(discord.ui.Label(text="Emoji", component=self.emoji))
+        self.add_item(discord.ui.Label(text="Mensagem acima do menu", component=self.message_input))
+        self.add_item(discord.ui.Label(text="Opções · uma por linha · nome ou nome | ID", component=self.options))
 
     async def on_submit(self, interaction):
         if not await self.editor.interaction_check(interaction):
@@ -71,9 +74,10 @@ class PanelModal(discord.ui.Modal):
             await notify(interaction, str(exc))
 
 
-class Confirm(discord.ui.View):
+class Confirm(ControlCard):
+    controls = discord.ui.ActionRow()
+
     def __init__(self, editor, action, state, chosen, text):
-        super().__init__(timeout=120)
         self.editor = editor
         self.before = deepcopy(editor.state)
         self.state = state
@@ -82,9 +86,10 @@ class Confirm(discord.ui.View):
         self.chosen = chosen
         self.pages = [text] if len(text) <= 2000 else textwrap.wrap(text, width=1850, replace_whitespace=False)
         self.page = 0
+        super().__init__(self.content, timeout=120)
         if len(self.pages) == 1:
-            self.remove_item(self.previous)
-            self.remove_item(self.next_page)
+            self.controls.remove_item(self.previous)
+            self.controls.remove_item(self.next_page)
         else:
             self.confirm.disabled = True
 
@@ -99,20 +104,21 @@ class Confirm(discord.ui.View):
         self.previous.disabled = self.page == 0
         self.next_page.disabled = self.page == len(self.pages) - 1
         self.confirm.disabled = not self.next_page.disabled
-        await interaction.response.edit_message(content=self.content, view=self, allowed_mentions=NO_MENTIONS)
+        self.description.content = self.content
+        await interaction.response.edit_message(view=self, allowed_mentions=NO_MENTIONS)
 
-    @discord.ui.button(label="Anterior", disabled=True)
+    @controls.button(label="Anterior", disabled=True)
     async def previous(self, interaction, button):
         await self.turn(interaction, -1)
 
-    @discord.ui.button(label="Próxima")
+    @controls.button(label="Próxima")
     async def next_page(self, interaction, button):
         await self.turn(interaction, 1)
 
     async def interaction_check(self, interaction):
         return await self.editor.interaction_check(interaction)
 
-    @discord.ui.button(label="Confirmar", style=discord.ButtonStyle.primary)
+    @controls.button(label="Confirmar")
     async def confirm(self, interaction, button):
         await interaction.response.defer()
         self.stop()
@@ -139,18 +145,24 @@ class Confirm(discord.ui.View):
                 log.exception("Erro ao publicar registro do servidor %s", guild.id)
                 result = "Não consegui concluir. Confira minhas permissões e os canais"
             editor.reload()
-        await interaction.edit_original_response(content=result, view=None, allowed_mentions=NO_MENTIONS)
+        await interaction.edit_original_response(**notice(result))
         await editor.message.edit(**editor.payload())
 
-    @discord.ui.button(label="Cancelar")
+    @controls.button(label="Cancelar")
     async def cancel(self, interaction, button):
         self.stop()
-        await interaction.response.edit_message(content="Cancelado", view=None)
+        await interaction.response.edit_message(**notice("Cancelado"))
 
 
-class Editor(discord.ui.View):
+class Editor(ControlCard):
+    category_row = discord.ui.ActionRow()
+    channel_row = discord.ui.ActionRow()
+    roles_row = discord.ui.ActionRow()
+    buttons = discord.ui.ActionRow()
+    actions_row = discord.ui.ActionRow()
+
     def __init__(self, cog, ctx):
-        super().__init__(timeout=600)
+        super().__init__("Registro", timeout=600)
         self.cog = cog
         self.ctx = ctx
         self.key = None
@@ -207,7 +219,8 @@ class Editor(discord.ui.View):
         if panel["message"]:
             content += panel["message"] + "\n"
         content += labels[:1600]
-        return {"content": content, "view": self, "allowed_mentions": NO_MENTIONS}
+        self.description.content = content
+        return {"view": self, "allowed_mentions": NO_MENTIONS}
 
     async def save(self, interaction, panels, key=None):
         panels = panels_from(panels)
@@ -226,19 +239,19 @@ class Editor(discord.ui.View):
                 self.key = key or self.key
         await self.message.edit(**self.payload())
 
-    @discord.ui.select(placeholder="Mensagem", row=0)
+    @category_row.select(placeholder="Mensagem")
     async def categories(self, interaction, select):
         self.key = select.values[0]
         await interaction.response.edit_message(**self.payload())
 
-    @discord.ui.select(cls=discord.ui.ChannelSelect, placeholder="Canal desta mensagem",
-                       channel_types=[discord.ChannelType.text, discord.ChannelType.news], row=1)
+    @channel_row.select(cls=discord.ui.ChannelSelect, placeholder="Canal desta mensagem",
+                        channel_types=[discord.ChannelType.text, discord.ChannelType.news])
     async def channel(self, interaction, select):
         panels = deepcopy(self.state["panels"])
         panels[panels.index(self.panel)]["channel_id"] = str(select.values[0].id)
         await self.save(interaction, panels)
 
-    @discord.ui.select(cls=discord.ui.RoleSelect, placeholder="Vincular cargos existentes", max_values=25, row=2)
+    @roles_row.select(cls=discord.ui.RoleSelect, placeholder="Vincular cargos existentes", max_values=25)
     async def roles(self, interaction, select):
         panels = deepcopy(self.state["panels"])
         options = panels[panels.index(self.panel)]["options"]
@@ -257,11 +270,11 @@ class Editor(discord.ui.View):
         except PanelError as exc:
             await notify(interaction, str(exc))
 
-    @discord.ui.button(label="Editar", style=discord.ButtonStyle.primary, row=3)
+    @buttons.button(label="Editar")
     async def edit(self, interaction, button):
         await interaction.response.send_modal(PanelModal(self, False))
 
-    @discord.ui.button(label="Múltipla", row=3)
+    @buttons.button(label="Múltipla")
     async def mode(self, interaction, button):
         panels = deepcopy(self.state["panels"])
         panels[panels.index(self.panel)]["multiple"] = not self.panel["multiple"]
@@ -274,19 +287,19 @@ class Editor(discord.ui.View):
         panels.insert(target, panels.pop(index))
         await self.save(interaction, panels)
 
-    @discord.ui.button(label="↑", row=3)
+    @buttons.button(label="↑")
     async def up(self, interaction, button):
         await self.move(interaction, -1)
 
-    @discord.ui.button(label="↓", row=3)
+    @buttons.button(label="↓")
     async def down(self, interaction, button):
         await self.move(interaction, 1)
 
-    @discord.ui.button(label="Nova", row=3)
+    @buttons.button(label="Nova")
     async def new(self, interaction, button):
         await interaction.response.send_modal(PanelModal(self, True))
 
-    @discord.ui.select(placeholder="Publicar e mais opções", row=4)
+    @actions_row.select(placeholder="Publicar e mais opções")
     async def actions(self, interaction, select):
         action = select.values[0]
         if action == "close":
@@ -331,5 +344,5 @@ class Editor(discord.ui.View):
             return await notify(interaction, "Ação indisponível")
         confirmation = Confirm(self, action, state, chosen, text)
         await interaction.response.send_message(
-            confirmation.content, view=confirmation, ephemeral=True, allowed_mentions=NO_MENTIONS,
+            view=confirmation, ephemeral=True, allowed_mentions=NO_MENTIONS,
         )

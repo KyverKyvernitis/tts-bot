@@ -178,11 +178,12 @@
 .osk-roles-name label { display: grid; gap: 6px; min-width: 0; color: var(--osk-muted); font-size: 13px; }
 .osk-roles-name input { width: 100%; min-width: 0; }
 .osk-roles-message { grid-column: 1 / -1; }
-.osk-roles-preview { display: grid; grid-template-columns: minmax(0, 1fr); gap: 6px; max-width: 420px; }
-.osk-roles-preview > strong {
-  padding: 14px; background: var(--osk-paper); color: var(--osk-ink); overflow-wrap: anywhere;
-  border: 1px solid var(--osk-line); border-left: 4px solid #5865f2; border-radius: 8px;
+.osk-roles-preview {
+  display: grid; grid-template-columns: minmax(0, 1fr); gap: 12px; max-width: 420px;
+  padding: 14px; background: var(--osk-paper); color: var(--osk-ink);
+  border: 1px solid var(--osk-line); border-radius: 12px;
 }
+.osk-roles-preview > strong { overflow-wrap: anywhere; }
 .osk-roles-options { border-block: 1px solid var(--osk-line); padding-block: 14px; }
 .osk-role-panels > button, .osk-roles-line > button, .osk-roles-order button {
   justify-self: start; display: inline-flex; align-items: center; justify-content: center; gap: 6px;

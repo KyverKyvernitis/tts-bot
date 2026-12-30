@@ -569,7 +569,7 @@ class TerminalCardView(discord.ui.LayoutView):
         title: str,
         body: str,
         *,
-        color: discord.Colour | int | None = None,
+        color: discord.Colour | int | None = discord.Colour.blurple(),
         thumbnail_url: str | None = None,
         thumbnail_description: str | None = None,
         footer: str | None = None,
@@ -592,7 +592,7 @@ class TerminalCardView(discord.ui.LayoutView):
         if footer:
             children.append(discord.ui.Separator(spacing=discord.SeparatorSpacing.small))
             children.append(discord.ui.TextDisplay(f"-# {str(footer).strip()[:500]}"))
-        self.add_item(discord.ui.Container(*children, accent_color=color or discord.Colour.blurple()))
+        self.add_item(discord.ui.Container(*children, accent_color=color))
 
 
 class _HelpButton(discord.ui.Button):
@@ -715,7 +715,7 @@ class TerminalFunRouter:
         title: str,
         body: str,
         *,
-        color: discord.Colour | int | None = None,
+        color: discord.Colour | int | None = discord.Colour.blurple(),
         target: Any = None,
         footer: str | None = None,
     ) -> discord.Message:
@@ -866,7 +866,7 @@ class TerminalFunRouter:
                 ctx,
                 f"📖 {spec.name}",
                 body,
-                color=discord.Colour.blurple(),
+                color=None if spec.name == "syncroles" else discord.Colour.blurple(),
                 footer=f"Categoria: {spec.category}",
             )
             return

@@ -13,8 +13,8 @@ from utility.role_menu import role_select_placeholder
 
 from .names import RoleIndex, name_key, styled_name
 from .panels import PanelError, check_role, panels_from
-from .public import public_view, reserved_roles
-from .publish import fetch_owned
+from .public import public_message, reserved_roles
+from .publish import fetch_menu
 
 log = logging.getLogger(__name__)
 REASON = "Sincronização do registro por _cmd syncroles"
@@ -73,17 +73,6 @@ async def _role(guild, index, panel, option, reserved, bindings, result):
     return {"label": role.name, "role_id": str(role.id)}
 
 
-async def _published_menu(cog, guild, post):
-    message = await fetch_owned(cog, guild, post)
-    if message:
-        expected = public_view(cog, guild.id, post).children[0].custom_id
-        for row in message.components:
-            for child in getattr(row, "children", ()):
-                if getattr(child, "custom_id", None) == expected:
-                    return message, child
-    raise PanelError("Mensagem ausente ou substituída")
-
-
 async def synchronize(cog, guild):
     if not guild.me or not guild.me.guild_permissions.manage_roles:
         return "Preciso da permissão Gerenciar cargos"
@@ -110,7 +99,7 @@ async def synchronize(cog, guild):
         panel = deepcopy(source)
         if post:
             try:
-                message, menu = await _published_menu(cog, guild, post)
+                message, menu = await fetch_menu(cog, guild, post)
             except (PanelError, discord.HTTPException) as exc:
                 log.warning("Registro %s/%s indisponível: %s", guild.id, key, exc)
                 result.issues.append(f"{panel['title']} · confira o canal e a mensagem")
@@ -129,12 +118,12 @@ async def synchronize(cog, guild):
                 result.issues.append(f"{label} · falha ao atualizar o cargo")
 
         if post:
-            updated = {**post, "panel": panel}
+            updated = {**post, "panel": panel, "layout": 2}
             expected = [(o["label"], o["role_id"]) for o in panel["options"]]
-            if (menu.placeholder != role_select_placeholder(panel["title"])
+            if (post.get("layout") != 2 or menu.placeholder != role_select_placeholder(panel["title"])
                     or [(o.label, o.value) for o in menu.options] != expected):
                 try:
-                    await message.edit(view=public_view(cog, guild.id, updated))
+                    await message.edit(**public_message(cog, guild.id, updated, editing=True))
                     result.edited += 1
                 except discord.HTTPException:
                     result.issues.append(f"{panel['title']} · não consegui editar a mensagem")
