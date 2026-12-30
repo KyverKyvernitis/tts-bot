@@ -1,6 +1,9 @@
 //! Laboratório sem rede. Só lê um fluxo explícito de eventos sintéticos.
 #![forbid(unsafe_code)]
 
+#[cfg(unix)]
+mod runtime;
+
 use bot::Replay;
 use std::io::{self, BufRead, Read, Write};
 use std::process::ExitCode;
@@ -39,15 +42,31 @@ fn run(mut input: impl BufRead, mut output: impl Write) -> io::Result<()> {
 }
 
 fn main() -> ExitCode {
-    let mut args = std::env::args_os().skip(1);
-    if args.next().as_deref() != Some(std::ffi::OsStr::new("--replay")) || args.next().is_some() {
-        eprintln!("Uso: bot --replay < eventos.ndjson");
-        return ExitCode::from(2);
-    }
-    match run(io::stdin().lock(), io::stdout().lock()) {
+    let args: Vec<_> = std::env::args_os().skip(1).collect();
+    let res = match args.as_slice() {
+        [mode] if mode == "--replay" => run(io::stdin().lock(), io::stdout().lock()),
+        #[cfg(unix)]
+        [mode, root, python, initial] if mode == "--hybrid-lab" || mode == "--hybrid-pair-lab" => {
+            runtime::run(
+                mode == "--hybrid-pair-lab",
+                root.into(),
+                python.into(),
+                initial.to_str().unwrap_or_default(),
+            )
+        }
+        _ => {
+            eprintln!("Uso: bot --replay < eventos.ndjson");
+            #[cfg(unix)]
+            eprintln!("     bot (--hybrid-lab | --hybrid-pair-lab) RAIZ PYTHON_ABSOLUTO VERSAO_INICIAL < pedidos.ndjson");
+            return ExitCode::from(2);
+        }
+    };
+    match res {
         Ok(()) => ExitCode::SUCCESS,
         Err(_) => {
-            eprintln!("Ensaio interrompido. Verifique o fluxo NDJSON e os limites de entrada.");
+            eprintln!(
+                "Ensaio interrompido. Verifique configuração, fluxo NDJSON e limites de entrada."
+            );
             ExitCode::FAILURE
         }
     }

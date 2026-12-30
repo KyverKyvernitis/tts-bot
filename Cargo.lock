@@ -123,6 +123,7 @@ name = "bot"
 version = "0.1.0"
 dependencies = [
  "osaka-discord",
+ "osaka-release",
  "osaka-store",
  "osaka-voice",
  "serde",

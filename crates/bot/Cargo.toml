@@ -7,6 +7,7 @@ description = "Ensaio local da integração de configurações, comandos e voz"
 
 [dependencies]
 osaka-discord = { path = "../osaka-discord" }
+osaka-release = { path = "../osaka-release" }
 osaka-store = { path = "../osaka-store" }
 osaka-voice = { path = "../osaka-voice" }
 serde = { version = "1", features = ["derive"] }
