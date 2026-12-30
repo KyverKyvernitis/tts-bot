@@ -75,7 +75,7 @@ fn valid_id(value: &str, limit: usize) -> bool {
 }
 
 impl Playback {
-    fn valid_ids(&self) -> bool {
+    pub(super) fn valid_ids(&self) -> bool {
         self.session.bot_id != 0
             && valid_id(&self.session.worker_id, usize::MAX)
             && valid_id(&self.play.command_id, 96)
@@ -121,13 +121,14 @@ impl VoiceConsumer {
     /// Atribui o primeiro quadro ao executor que o consumiu. Uma mudança
     /// posterior de roteamento não altera o alvo de uma limpeza.
     pub fn try_start_on(&mut self, r: &Reservation, playback: Playback) -> Result<bool, Error> {
-        self.start(r, Some(playback))
+        self.start(r, Some(playback), None)
     }
 
     pub(super) fn start(
         &mut self,
         r: &Reservation,
         supplied: Option<Playback>,
+        reader: Option<&super::pcm::Stream>,
     ) -> Result<bool, Error> {
         let state = snapshot(self.store.voice(r.guild)?);
         let Some(slot) = self
@@ -137,6 +138,13 @@ impl VoiceConsumer {
         else {
             return Ok(false);
         };
+        slot.reap_abandoned();
+        // Uma reserva entregue a PCM só pode começar no consumo daquele leitor.
+        match (slot.reserved_pcm.as_deref(), reader) {
+            (None, None) => {}
+            (Some(owner), Some(actual)) if std::ptr::eq(owner, actual) => {}
+            _ => return Ok(false),
+        }
         if supplied.as_ref().is_some_and(|p| {
             p.guild_id != r.guild || !p.valid_ids() || p.play.token == 0 || p.play.token != r.token
         }) {
@@ -169,6 +177,7 @@ impl VoiceConsumer {
             .try_start(state, r.token)
             .map_err(|_| Error::InvalidRevision)?
         {
+            slot.stop_revoked();
             return Ok(false);
         }
         history
@@ -176,6 +185,7 @@ impl VoiceConsumer {
             .insert(play.command_id.clone(), Command::Played);
         history.requests.insert(play.tts_request_id.clone());
         slot.last_playback = Some(playback);
+        slot.playing_pcm = slot.reserved_pcm.take();
         Ok(true)
     }
 
@@ -215,6 +225,9 @@ impl VoiceConsumer {
             outcome: None,
         };
         if let Some(slot) = self.active.get_mut(&id.get()) {
+            // Uma fala abandonada antes deste comando já não tem executor
+            // a quem solicitar uma confirmação nova.
+            slot.reap_abandoned();
             let queue = &mut slot.queue;
             let before = queue.discarded().len();
             if let Some(token) = queue.clear() {
@@ -230,6 +243,10 @@ impl VoiceConsumer {
             }
             receipt.generation = queue.generation();
             receipt.discarded = queue.discarded()[before..].to_vec();
+            slot.stop_revoked();
+            if let Some(reader) = &slot.playing_pcm {
+                reader.stop();
+            }
         }
         history
             .commands
@@ -244,7 +261,7 @@ impl VoiceConsumer {
         command_id: &str,
         target: &Playback,
     ) -> Result<(ClearReceipt, bool), CancelError> {
-        self.receive(id, command_id, target, None)
+        self.receive(id, command_id, target, None, None)
     }
 
     /// Uma prova terminal do executor original também confirma a aceitação.
@@ -255,15 +272,16 @@ impl VoiceConsumer {
         target: &Playback,
         outcome: Terminal,
     ) -> Result<(ClearReceipt, bool), CancelError> {
-        self.receive(id, command_id, target, Some(outcome))
+        self.receive(id, command_id, target, Some(outcome), None)
     }
 
-    fn receive(
+    pub(super) fn receive(
         &mut self,
         id: GuildId,
         command_id: &str,
         target: &Playback,
         outcome: Option<Terminal>,
+        origin: Option<&Reservation>,
     ) -> Result<(ClearReceipt, bool), CancelError> {
         if !valid_id(command_id, 96) || !target.valid_ids() {
             return Err(CancelError::InvalidId);
@@ -287,8 +305,15 @@ impl VoiceConsumer {
             } else {
                 if history.pending.as_deref() != Some(command_id)
                     || !self.active.get_mut(&id.get()).is_some_and(|slot| {
-                        slot.last_playback.as_ref() == Some(target)
-                            && slot.queue.confirm_cancel(target.play.token)
+                        if origin.is_some_and(|r| !r.belongs_to(slot))
+                            || slot.last_playback.as_ref() != Some(target)
+                            || slot.playing_pcm.as_ref().is_some_and(|s| !s.proves(result))
+                            || !slot.queue.confirm_cancel(target.play.token)
+                        {
+                            return false;
+                        }
+                        slot.playing_pcm = None;
+                        true
                     })
                 {
                     return Err(CancelError::TargetMismatch);

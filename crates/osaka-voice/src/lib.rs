@@ -3,6 +3,7 @@
 #![forbid(unsafe_code)]
 
 mod cancellation;
+pub mod pcm;
 
 pub use cancellation::{CancelError, ClearReceipt, Playback, Terminal};
 pub use osaka_tts::{Play, Session};
@@ -25,6 +26,8 @@ struct ActiveQueue {
     queue: GuildQueue,
     instance: Arc<()>,
     last_playback: Option<Playback>,
+    reserved_pcm: Option<Arc<pcm::Stream>>,
+    playing_pcm: Option<Arc<pcm::Stream>>,
 }
 
 /// Um token só identifica uma fala dentro da instância que o reservou.
@@ -223,6 +226,7 @@ impl VoiceConsumer {
                 slot.queue
                     .observe(current)
                     .map_err(|_| Error::InvalidRevision)?;
+                slot.stop_revoked();
             }
         }
         Ok(keys)
@@ -249,6 +253,7 @@ impl VoiceConsumer {
                 .queue
                 .observe(snapshot(doc))
                 .map_err(|_| Error::InvalidRevision)?;
+            slot.stop_revoked();
             Ok(receipt.discarded.len())
         })
     }
@@ -264,10 +269,13 @@ impl VoiceConsumer {
     pub fn admit(&mut self, id: GuildId, entries: Vec<Entry>) -> Result<Admission, Error> {
         let state = snapshot(self.store.voice(id)?);
         if let Some(slot) = self.active.get_mut(&id.get()) {
-            return slot
+            slot.reap_abandoned();
+            let report = slot
                 .queue
                 .admit(state, entries)
-                .map_err(|_| Error::InvalidUpdate);
+                .map_err(|_| Error::InvalidUpdate)?;
+            slot.stop_revoked();
+            return Ok(report);
         }
 
         // Após reinício, resolver a entrega anterior antes de criar a fila.
@@ -283,6 +291,8 @@ impl VoiceConsumer {
                     queue,
                     instance: Arc::new(()),
                     last_playback: None,
+                    reserved_pcm: None,
+                    playing_pcm: None,
                 },
             );
         }
@@ -292,6 +302,7 @@ impl VoiceConsumer {
     pub fn reserve(&mut self, id: GuildId) -> Option<Reservation> {
         self.store.voice(id).ok()?;
         let slot = self.active.get_mut(&id.get())?;
+        slot.reap_abandoned();
         Some(Reservation {
             guild: id,
             token: slot.queue.reserve()?,
@@ -311,25 +322,33 @@ impl VoiceConsumer {
     }
 
     pub fn abort(&mut self, r: &Reservation) -> bool {
-        self.owner(r).is_some_and(|q| q.abort_reservation(r.token))
+        let aborted = self.owner(r).is_some_and(|q| q.abort_reservation(r.token));
+        if aborted {
+            self.active.get_mut(&r.guild.get()).unwrap().stop_revoked();
+        }
+        aborted
     }
 
     /// Chamar no primeiro quadro, sob a mesma ordem exclusiva das leituras.
     /// Para ensaios antigos, a identidade local é gerada no início da fala.
     pub fn try_start(&mut self, r: &Reservation) -> Result<bool, Error> {
-        self.start(r, None)
+        self.start(r, None, None)
     }
 
     pub fn finish(&mut self, r: &Reservation) -> bool {
-        self.owner(r).is_some_and(|q| q.finish(r.token))
+        self.active.get_mut(&r.guild.get()).is_some_and(|slot| {
+            r.belongs_to(slot) && slot.playing_pcm.is_none() && slot.queue.finish(r.token)
+        })
     }
 
     /// Encerra a fila ociosa. O Store conserva suspensões e recibos. Guarde
     /// o detalhe dos descartes antes de confirmar a entrega de TTS.
     pub fn release_idle(&mut self, id: GuildId) -> bool {
-        let Some(q) = self.queue(id) else {
+        let Some(slot) = self.active.get_mut(&id.get()) else {
             return false;
         };
+        slot.reap_abandoned();
+        let q = &slot.queue;
         if q.suspended()
             || q.current().is_some()
             || q.reserved().is_some()

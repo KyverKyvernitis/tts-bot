@@ -10,6 +10,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 
 mod music;
+pub mod worker_mixer;
 pub use music::HistoryCursor;
 
 #[derive(Debug, PartialEq, Eq)]
@@ -86,6 +87,9 @@ impl Entry {
 #[derive(Default, Serialize, Deserialize)]
 struct Session {
     music: History,
+    // A restored journal keeps playback evidence, never the live reader.
+    #[serde(skip)]
+    mixer_epoch: u64,
     requests: music::Requests,
     gate: Gate,
     preferred: Option<String>,
@@ -163,7 +167,9 @@ impl Session {
     // external snapshot reader is needed by the production agent.
     fn restore(&mut self) -> serde_json::Result<()> {
         let journal = serde_json::to_vec(self)?;
+        let next_epoch = self.mixer_epoch.wrapping_add(1);
         *self = serde_json::from_slice(&journal)?;
+        self.mixer_epoch = next_epoch;
         if let Some(id) = self.active.as_ref().and_then(|r| self.latest.get(r)) {
             self.journal
                 .get_mut(id)
@@ -415,11 +421,15 @@ impl Playback {
     /// Check the generation on music callbacks, including a remote count
     /// of zero. The successor inherits the full history and playhead.
     pub fn music_mut(&mut self, scope: Scope, origin: &Origin) -> Result<&mut History, Reject> {
+        Ok(&mut self.owned_session(scope, origin)?.music)
+    }
+
+    fn owned_session(&mut self, scope: Scope, origin: &Origin) -> Result<&mut Session, Reject> {
         let s = self.sessions.get_mut(&scope).ok_or(Reject::WrongOwner)?;
         if s.uncertain || s.owner.as_ref() != Some(origin) {
             return Err(Reject::WrongOwner);
         }
-        Ok(&mut s.music)
+        Ok(s)
     }
 
     pub fn receipt(&self, cmd: &Command) -> Option<&Receipt> {

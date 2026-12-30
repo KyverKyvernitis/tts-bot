@@ -1,14 +1,15 @@
 # osaka-music
 
-Comparador offline do Music Agent para o [lote 03C](https://github.com/KyverKyvernitis/tts-bot/issues/33). O bot e o telefone continuam usando a execução atual. O comparador não abre chamadas, não emite áudio e não escreve nos dados do bot.
+Comparador offline do Music Agent para o [lote 03C](https://github.com/KyverKyvernitis/tts-bot/issues/33) e laboratório de [mistura PCM 04C](https://github.com/KyverKyvernitis/tts-bot/issues/50). O bot e o telefone continuam usando a execução atual. O comparador não abre chamadas, não emite áudio e não escreve nos dados do bot.
 
 ## Reprodução
 
-Na raiz do workspace, com o Rust fixado em `rust-toolchain.toml`, os testes do pacote são autônomos.
+Execute na raiz do workspace com o Rust fixado em `rust-toolchain.toml`. A comparação diferencial usa também `python3` local em arquitetura little-endian e os arquivos de referência do repositório.
 
 ```sh
 cargo fmt -p osaka-music --check
 cargo test --offline --locked -p osaka-music --all-targets
+cargo test --offline --locked -p osaka-music --all-targets --release
 cargo clippy --offline --locked -p osaka-music --all-targets -- -D warnings
 ```
 
@@ -22,6 +23,50 @@ git show 5e22c0ae7009d91d100db51779c62fb7b2603ac8:tests/fixtures/rust-migration/
 Cada caso recomeça do estado inicial, inclusive quando a substituição traz um valor nulo. O exemplo ordena por `(at_ms, seq)`, confere os campos de `expect` e usa os mesmos IDs em outro servidor como controle. A entrada representa escritas confirmadas e reservas sintéticas. Para testar o armazenamento e a fila, use também os comparadores de [03A](https://github.com/KyverKyvernitis/tts-bot/issues/31) e [03B](https://github.com/KyverKyvernitis/tts-bot/issues/32).
 
 O leitor separa as gravações do painel dos efeitos observados por seção. Desligar em 8 e salvar desligado em 9 conserva o corte 8. O corte descarta uma admissão anterior à marca. A geração da fila invalida reservas antigas mesmo quando a revisão não muda. A revisão zero é válida sem corte. Os testes do leitor estão no próprio exemplo e rodam com `--all-targets`.
+
+## Mixer PCM do worker em 04C
+
+`WorkerMixer::attach` exige uma sessão de `Playback` com o mesmo bot, servidor, worker e geração. O consumidor usa o histórico dessa sessão. Um quadro de música válido avança a posição em 20 ms. Pausa e callbacks de uma faixa substituída não avançam a posição. O fim da faixa usa o token da leitura. Uma fala pode continuar sozinha.
+
+### Entrega de fala pela [04B](https://github.com/KyverKyvernitis/tts-bot/issues/50#issuecomment-8202804534)
+
+1. Manter a reserva original, o motor observado e o identificador de tentativa. Executar `PcmExecutor::read` fora da seção de consumo. O leitor entrega ao callback síncrono de `consume` um `&[u8; 3840]` em s16le a 48 kHz, com 960 pares L/R por quadro. O par `j` começa no byte `4*j`. O primeiro índice é zero. Silêncio completo é válido.
+2. Dentro do callback, chamar `render` uma vez com a leitura de música e `SpeechFrame`. No índice zero o próprio consumidor registra o primeiro quadro por `Playback::consume_reserved`. Chamar esse método antecipadamente impediria o início. Os quadros seguintes precisam pertencer à tentativa ativa e chegar em ordem. Uma troca de rota ou perda de resposta mantém a fonte em andamento. Reiniciar o worker invalida o leitor anterior.
+3. Em `Pending`, continuar a música sem fornecer fala. Só `Ended(Completed)` permite sinalizar fim normal com `pcm: &[]` e o próximo índice. A música ainda fica reduzida na leitura de fim e começa a voltar na seguinte. Sem música, esse evento de controle retorna `Audio::Idle`. O núcleo de DSP isolado conserva a última leitura silenciosa do Python.
+4. Em cancelamento ou falha parcial, interromper a entrega de fala e reconciliar o resultado na origem. Uma limpeza bloqueia o quadro já lido. Após `Ended(Cancelled)`, obter a prova de `confirm` do executor original antes de `confirm_cancel`. Um ACK sozinho ou um EOF após o prazo não produz sucesso. A música continua mesmo quando `Rendered::speech` recusa a fala.
+
+`MusicFrame::with_opus` recebe o pacote original e o PCM da mesma leitura de uma fonte já validada, apta à cópia e sem efeitos. Cada pacote passa por conferência de duração no TOC, tamanho e limite de bitrate. A cópia exige volume unitário e PCM inalterado byte a byte. Reserva, pausa ou processamento fixam o caminho em PCM até a troca de faixa. O laboratório não implementa codec Opus, filtros opcionais de graves ou realce vocal.
+
+### Provas e custo
+
+`mixer_differential` executa `AgentMixedAudioSource.read()` com fontes sintéticas, sem importar o bot. O modo padrão `Audioop` arredonda para baixo. O modo `Truncate` segue a conversão do Python para inteiro em direção a zero. Com Python 3.12 e `audioop` disponível, os dois modos são comparados separadamente. Sem o módulo, roda a comparação por truncamento. A tolerância é zero em cada modo, inclusive nas transições de ganho, na soma limitada e na interrupção após 480 pares. `mixer_continuity` confere cada par L/R nas cinco trilhas de 1.800 quadros com ganho unitário.
+
+```sh
+cargo test --offline --locked -p osaka-music --test mixer_differential -- --nocapture
+cargo run --offline --locked -p osaka-music --example benchmark_mixer
+cargo run --offline --locked -p osaka-music --example benchmark_mixer --release
+```
+
+Medição de `WorkerMixer::render` em x86_64 com Rust 1.99.1, 500 quadros de aquecimento e 1.800 medidos por cenário. Valores em microssegundos por quadro, com música a 80% e redução para 25% desse ganho durante a fala.
+
+| Entrada | Debug p50 | Debug p95 | Release p50 | Release p95 |
+|---|---:|---:|---:|---:|
+| Música | 24,998 | 25,578 | 3,846 | 3,866 |
+| Música e fala a 100% | 410,000 | 539,697 | 8,843 | 8,874 |
+| Música e fala a 200% com limitador | 442,861 | 573,018 | 13,941 | 13,991 |
+
+A medição inclui a checagem local da sessão e a mistura. Leitura, codec, transporte e dispositivo ficam fora do cronômetro. O tempo no telefone ainda precisa ser medido.
+
+### Cruzamento opcional com o executor
+
+Use uma cópia descartável com 04C e os arquivos de `crates/osaka-voice/` da [04B em `55485094`](https://github.com/KyverKyvernitis/tts-bot/commit/5548509448b07491e30f4807feb9a5e908ff9500), com `ffmpeg` local no PATH. O script compila o teste separado contra as bibliotecas dos dois pacotes. Mantém os manifestos e o lock intactos. A suíte normal de 04C roda de forma independente.
+
+```sh
+sh crates/osaka-music/tests/mixer/paired.sh debug
+sh crates/osaka-music/tests/mixer/paired.sh release
+```
+
+O teste usa o replay nativo da 04B e compara as amostras entregues pelo mixer. Cobre corte antes da partida com dados já lidos, limpezas aos 12 e 34 s, limpeza aos 30 s com perda da confirmação terminal e fim normal aos 36 s. A prova isolada também cobre perda de resposta aos 30 s sem limpeza. Para reverter o laboratório, descarte a cópia e use a base `35c7ca29`. Não há estado de produção a migrar.
 
 ## Contrato com a fila na rodada 3
 

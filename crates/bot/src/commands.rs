@@ -1,5 +1,6 @@
 //! Despacho de utilidades no ensaio. O receptor fornece identidade,
 //! permissão e prazo separadamente do conteúdo da mensagem.
+use crate::ping;
 use osaka_discord::{
     Authorization, Destination, Dispatcher, Evidence, Identity, Input, Permissions, Refusal,
 };
@@ -16,7 +17,7 @@ fn snowflake<'de, D: Deserializer<'de>>(source: D) -> Result<u64, D::Error> {
 }
 
 #[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
+#[serde(remote = "Self", deny_unknown_fields)]
 pub(crate) struct Command {
     #[serde(deserialize_with = "snowflake")]
     bot_id: u64,
@@ -33,6 +34,25 @@ pub(crate) struct Command {
     now_ms: u64,
     deadline_ms: u64,
     input: Body,
+    // O receptor opta pela resposta completa. O texto nunca fornece métricas.
+    #[serde(skip)]
+    ping: Option<Box<ping::Request>>,
+}
+
+impl<'de> Deserialize<'de> for Command {
+    fn deserialize<D: Deserializer<'de>>(source: D) -> Result<Self, D::Error> {
+        // Só a chave explícita habilita o ping completo. A representação
+        // compacta anterior não ganha um novo argumento posicional.
+        let mut fields = Value::deserialize(source)?;
+        let request = fields.as_object_mut().and_then(|m| m.remove("ping"));
+        let ping = request
+            .map(|raw| ping::parse(&fields["input"], raw))
+            .transpose()
+            .map_err(serde::de::Error::custom)?;
+        let mut command = Self::deserialize(fields).map_err(serde::de::Error::custom)?;
+        command.ping = ping;
+        Ok(command)
+    }
 }
 
 impl Command {
@@ -92,7 +112,11 @@ impl Commands {
             }
             // Uma resposta perdida recupera o recibo da limpeza original,
             // inclusive se o prefixo já mudou. Recusas continuam consumidas.
-            return prior.clear_revision.map(clear_route).ok_or("duplicate");
+            return prior
+                .clear_revision
+                .filter(|_| event.ping.is_none())
+                .map(clear_route)
+                .ok_or("duplicate");
         }
         if self.seen.len() >= EVENT_LIMIT {
             return Err("command_limit");
@@ -107,6 +131,9 @@ impl Commands {
         if let Body::Message { content } = &event.input {
             if content.trim().to_lowercase() == format!("{}clear", doc.bot_prefix().to_lowercase())
             {
+                if event.ping.is_some() {
+                    return Err("unsupported");
+                }
                 if event.now_ms >= event.deadline_ms {
                     return Err("expired");
                 }
@@ -117,11 +144,23 @@ impl Commands {
                 return Ok(clear_route(doc.dashboard_revision));
             }
         }
+        let mut prefix = doc.bot_prefix();
+        let alias;
         let input = match &event.input {
-            Body::Message { content } => Input::Message {
-                content,
-                reply_to: None,
-            },
+            Body::Message { content } => {
+                let mut text = content.as_str();
+                if event.ping.is_some() {
+                    // Python converte o alias inteiro. O sigma de ΟΣping,
+                    // por exemplo, muda se o prefixo for convertido isolado.
+                    alias = format!("{prefix}ping").to_lowercase();
+                    prefix = alias.strip_suffix("ping").unwrap_or(prefix);
+                    text = ping::trim_message(text);
+                }
+                Input::Message {
+                    content: text,
+                    reply_to: None,
+                }
+            }
             Body::Slash { name, subject } => Input::Slash {
                 name,
                 subject: subject.as_deref(),
@@ -131,7 +170,7 @@ impl Commands {
             identity: id,
             dashboard_revision: doc.dashboard_revision,
             deadline_ms: event.deadline_ms,
-            prefix: doc.bot_prefix(),
+            prefix,
             permissions: Permissions {
                 utility: event.utility,
                 ..Permissions::default()
@@ -148,14 +187,19 @@ impl Commands {
             })?;
         let (route, ephemeral) = match dispatch.destination {
             Destination::Ping { ephemeral } => ("ping", ephemeral),
-            Destination::Help { ephemeral, .. } => ("help", ephemeral),
+            Destination::Help { ephemeral, .. } if event.ping.is_none() => ("help", ephemeral),
             _ => return Err("unsupported"),
         };
-        Ok(json!({
+        let mut reply = json!({
             "route": route,
             "ephemeral": ephemeral,
             "revision": dispatch.dashboard_revision,
-        }))
+        });
+        if let Some(ping) = &event.ping {
+            reply["actions"] =
+                ping.actions(ephemeral, id.bot_id, event.now_ms, dispatch.deadline_ms)?;
+        }
+        Ok(reply)
     }
 }
 
