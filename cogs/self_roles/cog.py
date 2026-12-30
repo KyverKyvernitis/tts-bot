@@ -11,6 +11,7 @@ from .editor import Editor
 from .panels import PRESETS, panel_message, panels_from
 from .public import public_message, public_view
 from .publish import fetch_owned
+from .sync import synchronize
 
 log = logging.getLogger(__name__)
 
@@ -78,6 +79,13 @@ class SelfRoles(commands.Cog):
                 log.warning("Não consegui atualizar o registro em %s: %s", guild.id, exc)
         if changed:
             await self.save(guild.id, stored, field="posts")
+
+    async def sync_roles(self, guild: discord.Guild) -> str:
+        lock = self.member_lock(guild.id, 0)
+        if lock.locked():
+            return "Aguarde a atualização dos cargos em andamento"
+        async with lock:
+            return await synchronize(self, guild)
 
     @commands.command(name="cargos")
     @commands.guild_only()

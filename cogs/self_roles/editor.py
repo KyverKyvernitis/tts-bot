@@ -7,6 +7,7 @@ from uuid import uuid4
 
 import discord
 
+from .names import name_key
 from .panels import (
     MAX_MESSAGE,
     MAX_PANELS,
@@ -247,9 +248,9 @@ class Editor(discord.ui.View):
                 check_role(interaction.guild, role, reserved)
                 if any(item["role_id"] == str(role.id) for item in options):
                     continue
-                match = next((o for o in options if o["label"].casefold() == role.name.casefold()), None)
+                match = next((o for o in options if name_key(o["label"]) == name_key(role.name)), None)
                 if match:
-                    match["role_id"] = str(role.id)
+                    match.update(role_id=str(role.id), label=role.name)
                 else:
                     options.append({"label": role.name, "role_id": str(role.id)})
             await self.save(interaction, panels)

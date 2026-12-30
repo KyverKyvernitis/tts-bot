@@ -163,7 +163,11 @@ SYNC_SPECS = (
     SubcommandSpec("unlink", "Apaga o vínculo, o histórico e os backups de permissões. Mantém os itens dos servidores.",
                    "_cmd unlink", "_cmd unlink", "Sincronização"),
 )
-ALL_SPECS: tuple[SubcommandSpec, ...] = TOOL_SPECS + FUN_SPECS + SYNC_SPECS
+ROLE_SYNC = SubcommandSpec(
+    "syncroles", "Reaproveita os cargos do registro, ajusta os nomes e cria os que faltam neste servidor.",
+    "_cmd syncroles", "_cmd syncroles", "Registro · Administrador deste servidor",
+)
+ALL_SPECS: tuple[SubcommandSpec, ...] = TOOL_SPECS + FUN_SPECS + SYNC_SPECS + (ROLE_SYNC,)
 SPEC_BY_NAME: dict[str, SubcommandSpec] = {}
 for _spec in ALL_SPECS:
     SPEC_BY_NAME[_spec.name] = _spec
@@ -796,6 +800,7 @@ class TerminalFunRouter:
             for spec in TOOL_SPECS:
                 alias = f" · aliases: `{', '.join(spec.aliases)}`" if spec.aliases else ""
                 lines.append(f"**`{spec.name}`**{alias}\n{spec.summary}\n`{spec.usage}`")
+            lines.append(f"**{ROLE_SYNC.category}**\n`{ROLE_SYNC.usage}`\n{ROLE_SYNC.summary}")
             lines.append("**Sincronização · Administrador nos dois servidores**")
             lines.extend(f"`{spec.usage}`\n{spec.summary}" for spec in SYNC_SPECS)
             return "\n\n".join(lines)[:3900]
@@ -827,6 +832,7 @@ class TerminalFunRouter:
             )
         return (
             "## 🧰 Central de comandos\n"
+            "**Registro · Administrador deste servidor**\n`syncroles`\n\n"
             "**Sincronização · Administrador em ambos**\n"
             "`link` · `push` · `perms` · `unlink`\n\n"
             "**Ferramentas do proprietário**\n"

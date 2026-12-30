@@ -35,8 +35,7 @@ class Settings:
         self.guild_cache[gid].setdefault("self_roles", {})[field] = deepcopy(value)
 
 
-@pytest.fixture
-def server():
+def make_server():
     db = Settings()
     bot = NS(user=NS(id=4), settings_db=db, add_view=Mock(), is_ready=lambda: False)
     channels, roles, messages = {}, {}, {}
@@ -46,26 +45,42 @@ def server():
     )
 
     async def create_role(name, permissions, **kwargs):
-        role = Mock(id=len(roles) + 70, managed=False, permissions=permissions, guild=guild, is_default=lambda: False)
+        role = Mock(id=max(roles, default=69) + 1, managed=False, permissions=permissions, guild=guild, is_default=lambda: False)
         role.name = name
         role.__ge__ = Mock(return_value=False)
+
+        async def rename(*, name, reason):
+            role.name = name
+            return role
+
+        role.edit = AsyncMock(side_effect=rename)
         roles[role.id] = role
         guild.roles.append(role)
         return role
 
     guild.create_role = AsyncMock(side_effect=create_role)
+    guild.fetch_roles = AsyncMock(side_effect=lambda: list(roles.values()))
     bot.get_guild = lambda gid: guild
 
     def make_channel(channel_id):
         channel = Mock(spec=discord.TextChannel, id=channel_id, guild=guild)
         channel.permissions_for.return_value = discord.Permissions.all()
+        channel.overwrites = {}
         channel.fetch_message = AsyncMock(side_effect=messages.get)
 
         async def send(**kwargs):
             assert set(kwargs) == {"view", "content", "embed", "allowed_mentions"}
             mid = 500 + len(messages)
-            msg = NS(id=mid, channel=channel, author=bot.user, edit=AsyncMock(), delete=AsyncMock(), **kwargs)
+            msg = NS(id=mid, channel=channel, author=bot.user, delete=AsyncMock(), **kwargs)
             msg.components = [discord.components._component_factory(row) for row in msg.view.to_components()]
+
+            async def edit(*, view, **changes):
+                msg.view = view
+                msg.components = [discord.components._component_factory(row) for row in view.to_components()]
+                for key, value in changes.items():
+                    setattr(msg, key, value)
+
+            msg.edit = AsyncMock(side_effect=edit)
             messages[mid] = msg
             return msg
 
@@ -74,8 +89,14 @@ def server():
 
     for cid in [10, 11]:
         channels[cid] = make_channel(cid)
+    guild.channels = list(channels.values())
     cog = SelfRoles(bot)
     return NS(bot=bot, cog=cog, guild=guild, channels=channels, db=db, roles=roles, messages=messages)
+
+
+@pytest.fixture
+def server():
+    return make_server()
 
 
 def test_defaults_and_multiple_toggle_do_not_clear_other_games():
@@ -190,7 +211,7 @@ async def test_only_published_safe_roles_can_be_assigned(server):
     del s.db.guild_cache[1]["forms"]
     member.add_roles.assert_not_awaited()
     member.remove_roles.assert_not_awaited()
-    assert "Solteiro" in await menu.apply(interaction, bad)
+    assert "˗ˏˋ💚´ˎ˗ 𝖲𝗈𝗅𝗍𝖾𝗂𝗋𝗈" in await menu.apply(interaction, bad)
     assert member.add_roles.await_args.args == (second,)
     assert member.remove_roles.await_args.args == (first,)
     state["posts"]["relationship"]["version"] = "new"

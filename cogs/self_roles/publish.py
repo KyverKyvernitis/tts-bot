@@ -5,6 +5,7 @@ from uuid import uuid4
 
 import discord
 
+from .names import RoleIndex, name_key
 from .panels import PanelError, check_role, panels_from
 from .public import public_message, reserved_roles
 
@@ -30,6 +31,7 @@ def prepare(cog, guild, config, selected, fallback):
             reserved.update(int(o["role_id"]) for o in post["panel"]["options"])
     if not guild.me or not guild.me.guild_permissions.manage_roles:
         raise PanelError("Preciso da permissão Gerenciar cargos")
+    index = RoleIndex(guild.roles)
     pending = set()
     for panel in chosen:
         if not panel["channel_id"]:
@@ -39,18 +41,16 @@ def prepare(cog, guild, config, selected, fallback):
             if option["role_id"]:
                 role = guild.get_role(int(option["role_id"]))
             else:
-                matches = [r for r in guild.roles if r.name.casefold() == option["label"].casefold()]
-                if len(matches) > 1:
-                    raise PanelError(f"Há cargos com o mesmo nome. Vincule {option['label']} pelo ID")
-                if not matches:
-                    name = option["label"].casefold()
+                role = index.match(option["label"])
+                if role is None:
+                    name = name_key(option["label"])
                     if name in pending:
                         raise PanelError(f"Vincule os cargos com nomes iguais pelo ID: {option['label']}")
                     pending.add(name)
                     continue
-                role = matches[0]
                 option["role_id"] = str(role.id)
             check_role(guild, role, reserved)
+            option["label"] = role.name
     panels_from(config["panels"])
     return chosen
 
@@ -84,7 +84,10 @@ async def publish(cog, guild, config, chosen, publish_all):
         target_channel(guild, panel["channel_id"])
         for option in panel["options"]:
             if option["role_id"]:
-                check_role(guild, guild.get_role(int(option["role_id"])), reserved)
+                role = guild.get_role(int(option["role_id"]))
+                check_role(guild, role, reserved)
+                option["label"] = role.name
+    panels_from(config["panels"])
 
     # O rascunho pode mudar no site durante a criação de vários cargos.
     before = cog.config(guild.id)
@@ -95,7 +98,7 @@ async def publish(cog, guild, config, chosen, publish_all):
             role = await guild.create_role(
                 name=option["label"], permissions=discord.Permissions.none(), reason="Registro de cargos",
             )
-            option["role_id"] = str(role.id)
+            option.update(role_id=str(role.id), label=role.name)
 
     if config["panels"] != before["panels"]:
         await cog.db.reload_guild_cache(guild.id)
