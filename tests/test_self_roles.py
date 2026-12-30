@@ -4,6 +4,7 @@ from unittest.mock import AsyncMock, Mock
 
 import discord
 import pytest
+from discord.http import handle_message_parameters
 
 from cogs.self_roles.cog import SelfRoles
 from cogs.self_roles.editor import Confirm, Editor, PanelModal
@@ -16,6 +17,8 @@ from cogs.self_roles.panels import (
 )
 from cogs.self_roles.public import public_view
 from cogs.self_roles.publish import prepare, publish, withdraw
+
+PLACEHOLDER = "❀﹒﹒𝘚𝘦𝘭𝘦𝘤𝘪𝘰𝘯𝘦 𝘰 𝘴𝘦𝘶 𝘤𝘢𝘳𝘨𝘰"
 
 
 class Settings:
@@ -35,7 +38,7 @@ class Settings:
 @pytest.fixture
 def server():
     db = Settings()
-    bot = NS(user=NS(id=4), settings_db=db, add_view=Mock())
+    bot = NS(user=NS(id=4), settings_db=db, add_view=Mock(), is_ready=lambda: False)
     channels, roles, messages = {}, {}, {}
     guild = NS(
         id=1, me=NS(guild_permissions=NS(manage_roles=True), top_role=object()),
@@ -59,9 +62,10 @@ def server():
         channel.fetch_message = AsyncMock(side_effect=messages.get)
 
         async def send(**kwargs):
-            assert set(kwargs) == {"view"}
+            assert set(kwargs) == {"view", "content", "embed", "allowed_mentions"}
             mid = 500 + len(messages)
-            msg = NS(id=mid, channel=channel, author=bot.user, edit=AsyncMock(), delete=AsyncMock(), view=kwargs["view"])
+            msg = NS(id=mid, channel=channel, author=bot.user, edit=AsyncMock(), delete=AsyncMock(), **kwargs)
+            msg.components = [discord.components._component_factory(row) for row in msg.view.to_components()]
             messages[mid] = msg
             return msg
 
@@ -111,25 +115,31 @@ async def test_publish_independent_channels_and_restore_with_draft(server):
     await publish(s.cog, s.guild, state, chosen, True)
     assert len(s.roles) == 24
     assert [m.channel.id for m in s.messages.values()] == [10, 11, 10, 10, 10]
-    for msg in s.messages.values():
+    for msg, panel in zip(s.messages.values(), PRESETS, strict=True):
         menu, = msg.view.children
         assert isinstance(menu, discord.ui.Select)
+        assert msg.content is None and msg.embed.title == f"{panel['emoji']} {panel['message']}"
+        assert not msg.embed.description and not msg.embed.footer.text
+        assert menu.placeholder == PLACEHOLDER
         assert msg.view.is_persistent()
         assert all(not o.description and not o.default for o in menu.options)
     games = s.messages[501].view.children[0]
     assert games.max_values == 12
     assert s.messages[502].view.children[0].max_values == 1
-    state["panels"][1]["title"] = "Novo rascunho"
+    state["panels"][1]["message"] = "Quem joga com você?"
     await s.cog.save(1, state)
     await SelfRoles(s.bot).cog_load()
     assert s.bot.add_view.call_count == 5
     restored = {call.kwargs["message_id"]: call.args[0].children[0] for call in s.bot.add_view.call_args_list}
     assert restored[501].custom_id == games.custom_id
-    assert restored[501].placeholder == "🎮 Jogos"
+    assert restored[501].placeholder == PLACEHOLDER
+    assert s.messages[501].embed.title == "🎮 Quais jogos você joga?"
     chosen = prepare(s.cog, s.guild, state, "games", 10)
     await publish(s.cog, s.guild, state, chosen, False)
     s.messages[501].edit.assert_awaited_once()
-    assert s.messages[501].edit.await_args.kwargs["view"].children[0].placeholder == "🎮 Novo rascunho"
+    updated = s.messages[501].edit.await_args.kwargs
+    assert updated["view"].children[0].placeholder == PLACEHOLDER
+    assert updated["embed"].title == "🎮 Quem joga com você?"
     assert len(s.roles) == 24 and len(s.messages) == 5
     await withdraw(s.cog, s.guild, state, "games")
     assert "games" not in s.cog.config(1)["posts"]
@@ -198,6 +208,7 @@ async def test_editor_permissions_and_confirmation(server):
     editor.payload()
     assert len(editor.to_components()) == 5
     assert PanelModal(editor, False).options.default.splitlines() == PRESETS[0]["options"]
+    assert PanelModal(editor, False).message_input.default == "Quais são seus pronomes?"
     other = NS(user=NS(id=88), guild_id=1, response=NS(is_done=lambda: False, send_message=AsyncMock()))
     assert not await editor.interaction_check(other)
     request = NS(user=admin, guild=s.guild, guild_id=1, response=NS(send_message=AsyncMock()))
@@ -298,3 +309,105 @@ async def test_partial_switch_rolls_back_and_double_click_uses_updated_roles(ser
     await menu.apply(interaction, [str(second.id)], refresh_member=True)
     updated.remove_roles.assert_awaited_once()
     updated.add_roles.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_upgrade_original_message_uses_published_options_and_preserves_drafts(server):
+    s = server
+    state = s.cog.config(1)
+    chosen = prepare(s.cog, s.guild, state, "games", 10)
+    await publish(s.cog, s.guild, state, chosen, False)
+    raw = s.db.guild_cache[1]["self_roles"]
+    old = raw["posts"]["games"]
+    old["panel"].pop("message")
+    raw["panels"][1]["message"] = "Rascunho privado"
+    raw["panels"][1]["options"] = [{"label": "Jogo novo", "role_id": ""}]
+    draft = deepcopy(raw["panels"])
+    msg = s.messages[500]
+    msg.components[0].children[0].placeholder = "🎮 Jogos"
+    msg.embed = None
+    s.bot.is_ready = lambda: True
+    new_cog = SelfRoles(s.bot)
+    await new_cog.cog_load()
+    await new_cog.on_ready()
+    msg.edit.assert_awaited_once()
+    s.channels[10].send.assert_awaited_once()
+    msg.delete.assert_not_awaited()
+    assert s.guild.create_role.await_count == 12
+    with handle_message_parameters(**msg.edit.await_args.kwargs) as data:
+        assert data.payload["embeds"][0]["title"] == "🎮 Quais jogos você joga?"
+        menu, = data.payload["components"][0]["components"]
+        assert menu["placeholder"] == PLACEHOLDER
+        assert menu["custom_id"] == msg.components[0].children[0].custom_id
+        assert [item["value"] for item in menu["options"]] == [o["role_id"] for o in old["panel"]["options"]]
+        assert "attachments" not in data.payload
+    assert raw["panels"] == draft
+    assert raw["posts"]["games"]["panel"]["message"] == "Quais jogos você joga?"
+    assert raw["posts"]["games"]["message_id"] == 500
+
+
+@pytest.mark.asyncio
+async def test_upgrade_skips_foreign_or_replaced_menus_and_keeps_custom_categories(server):
+    s = server
+    state = s.cog.config(1)
+    await publish(s.cog, s.guild, state, prepare(s.cog, s.guild, state, None, 10), True)
+    raw = s.db.guild_cache[1]["self_roles"]
+    for post in raw["posts"].values():
+        post["panel"].pop("message")
+    raw["posts"]["pronouns"]["panel"]["title"] = "Meus pronomes"
+    s.messages[501].author = NS(id=2299)
+    s.messages[502].components[0].children[0].custom_id = "outro:menu"
+    await s.cog.on_ready()
+    assert s.messages[500].edit.await_args.kwargs["embed"].title == "💬 Meus pronomes"
+    s.messages[501].edit.assert_not_awaited()
+    s.messages[502].edit.assert_not_awaited()
+    assert s.messages[503].edit.await_args.kwargs["embed"].title == "👤 Qual é o seu gênero?"
+    assert "message" not in raw["posts"]["games"]["panel"]
+
+
+@pytest.mark.asyncio
+async def test_plain_message_when_embeds_are_disabled_and_safe_mentions(server):
+    s = server
+    state = s.cog.config(1)
+    s.channels[10].permissions_for.return_value.embed_links = False
+    state["panels"][1].update(message="", title="Jogos @everyone")
+    chosen = prepare(s.cog, s.guild, state, "games", 10)
+    await publish(s.cog, s.guild, state, chosen, False)
+    with handle_message_parameters(**s.channels[10].send.await_args.kwargs) as data:
+        assert data.payload["content"] == "**🎮 Jogos @everyone**"
+        assert not data.payload.get("embeds")
+        assert data.payload["allowed_mentions"]["parse"] == []
+        assert data.payload["components"][0]["components"][0]["placeholder"] == PLACEHOLDER
+    s.channels[10].permissions_for.return_value.embed_links = True
+    await publish(s.cog, s.guild, state, chosen, False)
+    assert s.messages[500].edit.await_args.kwargs["content"] is None
+    assert s.messages[500].edit.await_args.kwargs["embed"].title == "🎮 Jogos @everyone"
+
+
+def test_editable_message_limits_and_legacy_defaults():
+    old = [{k: v for k, v in p.items() if k != "message"} for p in PRESETS]
+    assert panels_from(old) == panels_from(PRESETS)
+    old[0]["title"] = "Outros"
+    assert panels_from(old)[0]["message"] == ""
+    for text in ("x" * 181, "a\nb", "a\rb"):
+        with pytest.raises(PanelError):
+            panels_from([{**old[0], "message": text}])
+
+
+@pytest.mark.asyncio
+async def test_admin_edits_the_message_separately_from_the_category_name(server):
+    s = server
+    admin = NS(id=99, guild_permissions=NS(administrator=True))
+    editor = Editor(s.cog, NS(guild=s.guild, channel=s.channels[10], author=admin))
+    editor.message = NS(edit=AsyncMock())
+    modal = PanelModal(editor, False)
+    interaction = NS(user=admin, guild=s.guild, guild_id=1, response=NS(defer=AsyncMock()))
+    for item in (modal.title_input, modal.emoji, modal.options):
+        item._refresh_state(interaction, {"value": item.default})
+    modal.message_input._refresh_state(interaction, {"value": "Como posso te chamar?"})
+    await modal.on_submit(interaction)
+    panel = s.cog.config(1)["panels"][0]
+    assert panel["title"] == "Pronomes"
+    assert panel["message"] == "Como posso te chamar?"
+    assert editor.categories.options[0].label == "💬 Pronomes"
+    assert not s.messages and not s.roles

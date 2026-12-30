@@ -44,7 +44,7 @@ export function normalizeRolePanels(raw: unknown) {
       return { label, role_id };
     });
     return {
-      id, title: name(panel.title, 75), emoji: name(panel.emoji, 24, true),
+      id, title: name(panel.title, 75), emoji: name(panel.emoji, 24, true), message: name(panel.message, 180, true),
       channel_id: identifier(panel.channel_id), multiple: panel.multiple === true, options,
     };
   });
@@ -60,4 +60,14 @@ export function defaultRolePanels() {
     presets = normalizeRolePanels(JSON.parse(readFileSync(path, "utf8")));
   }
   return structuredClone(presets);
+}
+
+// Só preencha a pergunta nos modelos antigos. Uma mensagem vazia é uma escolha do editor.
+export function withRoleMessages(raw: unknown) {
+  if (!Array.isArray(raw)) return raw;
+  return raw.map(panel => {
+    if (!isPlainObject(panel) || "message" in panel) return panel;
+    const preset = defaultRolePanels().find(p => p.id === panel.id && p.title === panel.title);
+    return { ...panel, message: preset?.message ?? "" };
+  });
 }

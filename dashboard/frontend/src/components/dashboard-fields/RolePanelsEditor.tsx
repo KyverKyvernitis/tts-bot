@@ -3,9 +3,10 @@ import { ArrowDown, ArrowUp, Plus, Trash2 } from "lucide-react";
 import type { DashboardFieldDefinition, DashboardOptionsPayload } from "../../types/dashboard";
 import { channelOptionsWithCurrentValue, roleOptionsWithCurrentValue } from "../../app/dashboardFieldValues";
 import { SmartSelect } from "../SmartSelect";
+import { ROLE_SELECT_PLACEHOLDER } from "../color-roles/colorRolesModel";
 
 interface Option { label: string; role_id: string }
-interface Panel { id: string; title: string; emoji: string; channel_id: string; multiple: boolean; options: Option[] }
+interface Panel { id: string; title: string; emoji: string; message: string; channel_id: string; multiple: boolean; options: Option[] }
 interface Props {
   field: DashboardFieldDefinition;
   value: unknown;
@@ -36,7 +37,7 @@ export function RolePanelsEditor({ field, value, guild, onChange }: Props) {
   const save = (items: Panel[]) => onChange(field, items);
   const add = () => {
     const id = crypto.randomUUID();
-    save([...panels, { id, title: "Nova categoria", emoji: "", channel_id: "", multiple: true, options: [{ label: "", role_id: "" }] }]);
+    save([...panels, { id, title: "Nova categoria", emoji: "", message: "", channel_id: "", multiple: true, options: [{ label: "", role_id: "" }] }]);
     setSelected(id);
   };
   if (!panel) return <button type="button" onClick={add}>Nova categoria</button>;
@@ -56,7 +57,15 @@ export function RolePanelsEditor({ field, value, guild, onChange }: Props) {
     </div>
     <div className="osk-roles-name">
       <label>Emoji<input type="text" maxLength={24} value={panel.emoji} onChange={e => update({ emoji: e.target.value })} /></label>
-      <label>Título do menu<input type="text" maxLength={75} value={panel.title} onChange={e => update({ title: e.target.value })} /></label>
+      <label>Nome da categoria<input type="text" maxLength={75} value={panel.title} onChange={e => update({ title: e.target.value })} /></label>
+      <label className="osk-roles-message">Mensagem acima do menu<input type="text" maxLength={180}
+        placeholder={panel.title} value={panel.message ?? ""} onChange={e => update({ message: e.target.value })} /></label>
+    </div>
+    <div className="osk-roles-preview" role="group" aria-label="Prévia no Discord">
+      <strong>{[panel.emoji, panel.message?.trim() || panel.title].filter(Boolean).join(" ")}</strong>
+      <SmartSelect ariaLabel="Prévia do menu de cargos" placeholder={ROLE_SELECT_PLACEHOLDER} value=""
+        options={panel.options.map((option, i) => ({ value: String(i), label: option.label, disabled: true }))}
+        onChange={() => undefined} />
     </div>
     <div className="osk-roles-line">
       <SmartSelect ariaLabel="Canal da mensagem" value={panel.channel_id} options={[{ value: "", label: "Canal do comando" }, ...channels]} onChange={channel_id => update({ channel_id })} />

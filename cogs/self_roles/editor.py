@@ -8,11 +8,13 @@ from uuid import uuid4
 import discord
 
 from .panels import (
+    MAX_MESSAGE,
     MAX_PANELS,
     PanelError,
     caption,
     check_role,
     editable_options,
+    heading,
     panels_from,
 )
 from .public import reserved_roles
@@ -34,14 +36,18 @@ class PanelModal(discord.ui.Modal):
         self.panel = {"id": uuid4().hex[:16], "options": [], "multiple": True} if new else deepcopy(editor.panel)
         self.previous = deepcopy(editor.state)
         self.new = new
-        self.title_input = discord.ui.TextInput(label="Título do menu", default=self.panel.get("title"), max_length=75)
+        self.title_input = discord.ui.TextInput(label="Nome da categoria", default=self.panel.get("title"), max_length=75)
+        self.message_input = discord.ui.TextInput(
+            label="Mensagem acima do menu", default=self.panel.get("message"),
+            placeholder="Em branco, usa o nome da categoria", required=False, max_length=MAX_MESSAGE,
+        )
         self.emoji = discord.ui.TextInput(label="Emoji", default=self.panel.get("emoji"), required=False, max_length=24)
         lines = [o["label"] + (" | " + o["role_id"] if o["role_id"] else "") for o in self.panel["options"]]
         self.options = discord.ui.TextInput(
             label="Opções · uma por linha · nome ou nome | ID",
             style=discord.TextStyle.paragraph, default="\n".join(lines), max_length=4000,
         )
-        for item in (self.title_input, self.emoji, self.options):
+        for item in (self.title_input, self.emoji, self.message_input, self.options):
             self.add_item(item)
 
     async def on_submit(self, interaction):
@@ -51,7 +57,7 @@ class PanelModal(discord.ui.Modal):
             return await notify(interaction, "A configuração mudou. Abra a edição novamente")
         try:
             self.panel.update(
-                title=self.title_input.value, emoji=self.emoji.value,
+                title=self.title_input.value, emoji=self.emoji.value, message=self.message_input.value,
                 options=editable_options(self.options.value, self.panel["options"]),
             )
             panels = deepcopy(self.previous["panels"])
@@ -196,7 +202,10 @@ class Editor(discord.ui.View):
         channel = panel["channel_id"] or str(self.ctx.channel.id)
         labels = " · ".join(o["label"] for o in panel["options"])
         status = "Publicada" if self.state["posts"].get(self.key, {}).get("panel") == panel else "Rascunho"
-        content = f"**{caption(panel)}** · <#{channel}> · {status}\n{labels[:1600]}"
+        content = f"**{caption(panel)}** · <#{channel}> · {status}\n"
+        if panel["message"]:
+            content += panel["message"] + "\n"
+        content += labels[:1600]
         return {"content": content, "view": self, "allowed_mentions": NO_MENTIONS}
 
     async def save(self, interaction, panels, key=None):
@@ -305,7 +314,7 @@ class Editor(discord.ui.View):
                     f"{o['label']} → <@&{o['role_id']}>" if o["role_id"] else f"+ {o['label']}"
                     for o in panel["options"]
                 ]
-                lines.append(f"**{caption(panel)}** · <#{panel['channel_id']}>\n" + ", ".join(items))
+                lines.append(f"**{heading(panel)}** · <#{panel['channel_id']}>\n" + ", ".join(items))
             if action == "all":
                 obsolete = set(state["posts"]) - {p["id"] for p in chosen}
                 if obsolete:

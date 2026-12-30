@@ -9,6 +9,8 @@ import discord
 PRESETS = json.loads((Path(__file__).resolve().parents[2] / "shared/self_roles.json").read_text(encoding="utf-8"))
 MAX_PANELS = 25
 MAX_OPTIONS = 25
+MAX_MESSAGE = 180
+_QUESTIONS = {(p["id"], p["title"]): p["message"] for p in PRESETS}
 
 
 class PanelError(ValueError):
@@ -27,6 +29,16 @@ def _id(raw) -> str:
     if value and not re.fullmatch(r"[1-9][0-9]{0,19}", value):
         raise PanelError("ID de cargo ou canal inválido")
     return value
+
+
+def panel_message(panel: dict) -> str:
+    # Só os modelos originais recebem perguntas automáticas na migração.
+    if "message" not in panel:
+        return _QUESTIONS.get((panel["id"], panel["title"]), "")
+    text = str(panel["message"] or "").strip()
+    if len(text) > MAX_MESSAGE or "\n" in text or "\r" in text:
+        raise PanelError(f"Use uma linha de até {MAX_MESSAGE} caracteres na mensagem")
+    return text
 
 
 def panels_from(raw: list[dict]) -> list[dict]:
@@ -58,7 +70,7 @@ def panels_from(raw: list[dict]) -> list[dict]:
         if not 1 <= len(options) <= MAX_OPTIONS:
             raise PanelError("Use de 1 a 25 opções por mensagem")
         result.append({
-            "id": key, "title": _text(entry["title"], 75), "emoji": emoji,
+            "id": key, "title": _text(entry["title"], 75), "emoji": emoji, "message": panel_message(entry),
             "channel_id": _id(entry.get("channel_id")), "multiple": entry.get("multiple") is True,
             "options": options,
         })
@@ -67,6 +79,10 @@ def panels_from(raw: list[dict]) -> list[dict]:
 
 def caption(panel: dict) -> str:
     return f"{panel['emoji']} {panel['title']}".strip()
+
+
+def heading(panel: dict) -> str:
+    return f"{panel['emoji']} {panel_message(panel) or panel['title']}".strip()
 
 
 def editable_options(text: str, previous: list[dict]) -> list[dict]:

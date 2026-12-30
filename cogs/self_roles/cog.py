@@ -4,11 +4,13 @@ import asyncio
 import logging
 from weakref import WeakValueDictionary
 
+import discord
 from discord.ext import commands
 
 from .editor import Editor
-from .panels import PRESETS, panels_from
-from .public import public_view
+from .panels import PRESETS, panel_message, panels_from
+from .public import public_message, public_view
+from .publish import fetch_owned
 
 log = logging.getLogger(__name__)
 
@@ -37,6 +39,45 @@ class SelfRoles(commands.Cog):
                     self.bot.add_view(public_view(self, gid, post), message_id=post["message_id"])
                 except (KeyError, TypeError, ValueError):
                     log.exception("Falha ao restaurar menu de cargos do servidor %s", gid)
+        if self.bot.is_ready():
+            await self.on_ready()
+
+    @commands.Cog.listener()
+    async def on_ready(self):
+        for gid, doc in list(self.db.guild_cache.items()):
+            if not (doc.get("self_roles") or {}).get("posts"):
+                continue
+            guild = self.bot.get_guild(gid)
+            if guild and guild.me:
+                async with self.member_lock(gid, 0):
+                    await self._upgrade_posts(guild)
+
+    async def _upgrade_posts(self, guild):
+        # Use somente a versão já publicada. O rascunho pode ter outras opções.
+        stored = self.db.get_self_roles_config(guild.id)
+        changed = False
+        for post in stored.get("posts", {}).values():
+            try:
+                panel = post["panel"]
+                if "message" in panel:
+                    continue
+                message = await fetch_owned(self, guild, post)
+                if not message:
+                    continue
+                payload = public_message(self, guild, message.channel, post)
+                expected = payload["view"].children[0].custom_id
+                if not any(
+                    getattr(child, "custom_id", None) == expected
+                    for row in message.components for child in getattr(row, "children", ())
+                ):
+                    continue
+                await message.edit(**payload)
+                panel["message"] = panel_message(panel)
+                changed = True
+            except (discord.HTTPException, KeyError, TypeError, ValueError) as exc:
+                log.warning("Não consegui atualizar o registro em %s: %s", guild.id, exc)
+        if changed:
+            await self.save(guild.id, stored, field="posts")
 
     @commands.command(name="cargos")
     @commands.guild_only()

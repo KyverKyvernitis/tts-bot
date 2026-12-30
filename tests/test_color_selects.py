@@ -12,6 +12,7 @@ from cogs.color_roles import (
 )
 
 pytestmark = pytest.mark.asyncio
+PLACEHOLDER = "❀﹒﹒𝘚𝘦𝘭𝘦𝘤𝘪𝘰𝘯𝘦 𝘰 𝘴𝘦𝘶 𝘤𝘢𝘳𝘨𝘰"
 
 
 @pytest.fixture
@@ -19,7 +20,7 @@ def colors():
     cfg = _deepcopy_default_config()
     cfg.update(enabled=True, channel_id=11, message_ids=[101, 102, 103])
     db = NS(get_color_roles_config=lambda _: deepcopy(cfg), guild_cache={1: {}})
-    bot = NS(settings_db=db, user=NS(id=42), add_view=Mock(), get_guild=lambda _: None, guilds=[])
+    bot = NS(settings_db=db, user=NS(id=42), add_view=Mock(), get_guild=lambda _: None, guilds=[], is_ready=lambda: False)
     return ColorRolesCog(bot), cfg
 
 
@@ -35,7 +36,7 @@ async def test_each_existing_palette_has_only_one_persistent_select(colors):
         menu, = view.children
         assert isinstance(menu, discord.ui.Select)
         assert not menu.disabled and menu.max_values == menu.min_values == 1
-        assert menu.placeholder == "Escolha uma cor"
+        assert menu.placeholder == PLACEHOLDER
         assert len(menu.options) == 10
         for position, option in enumerate(menu.options, 1):
             slot = str(index * 10 + position)
@@ -68,21 +69,43 @@ async def test_selection_uses_real_slot_after_reorder(colors):
 
 async def test_upgrade_reuses_attachments_and_skips_other_messages(colors):
     cog, config = colors
-    def message(component, author=42):
-        return NS(author=NS(id=author), components=[NS(children=[NS(custom_id=component)])], edit=AsyncMock())
-    messages = {101: message("color:pick:1:4"), 102: message("color:select:1:2"), 103: message("color:pick:1:26", 88)}
+    def message(component, author=42, placeholder=None):
+        child = NS(custom_id=component, placeholder=placeholder)
+        return NS(author=NS(id=author), components=[NS(children=[child])], edit=AsyncMock())
+    messages = {
+        101: message("color:pick:1:4"), 102: message("color:select:1:2", placeholder=PLACEHOLDER),
+        103: message("color:pick:1:26", 88),
+    }
     channel = NS(fetch_message=AsyncMock(side_effect=messages.get))
     guild = NS(id=1, get_channel_or_thread=lambda _: channel)
     cog._make_block_image = Mock(side_effect=AssertionError("A migração não gera uma imagem"))
-    await cog._upgrade_color_buttons(guild)
-    await cog._upgrade_color_buttons(guild)
+    await cog._upgrade_color_selects(guild)
+    await cog._upgrade_color_selects(guild)
     messages[101].edit.assert_awaited_once()
     args = messages[101].edit.await_args.kwargs
     assert list(args) == ["view"]
     assert isinstance(args["view"].children[0], discord.ui.Select)
+    assert args["view"].children[0].placeholder == PLACEHOLDER
     messages[102].edit.assert_not_awaited()
     messages[103].edit.assert_not_awaited()
     assert config["message_ids"] == [101, 102, 103]
+
+
+async def test_old_select_changes_only_its_view_on_reload(colors):
+    cog, config = colors
+    child = NS(custom_id="color:select:1:1", placeholder="Escolha uma cor")
+    msg = NS(author=cog.bot.user, components=[NS(children=[child])], edit=AsyncMock())
+    config["message_ids"] = [101]
+    channel = NS(fetch_message=AsyncMock(return_value=msg))
+    cog.bot.guilds = [NS(id=1, get_channel_or_thread=lambda _: channel)]
+    cog.bot.is_ready = lambda: True
+    cog._make_block_image = Mock(side_effect=AssertionError("O PNG não pode ser recriado"))
+    await cog.cog_load()
+    await cog.on_ready()
+    msg.edit.assert_awaited_once()
+    assert set(msg.edit.await_args.kwargs) == {"view"}
+    menu, = msg.edit.await_args.kwargs["view"].children
+    assert menu.placeholder == PLACEHOLDER and menu.custom_id == child.custom_id
 
 
 async def test_color_switch_toggle_and_stale_panels(colors):

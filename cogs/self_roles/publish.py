@@ -6,7 +6,7 @@ from uuid import uuid4
 import discord
 
 from .panels import PanelError, check_role, panels_from
-from .public import public_view, reserved_roles
+from .public import public_message, reserved_roles
 
 
 def target_channel(guild, channel_id):
@@ -118,11 +118,11 @@ async def publish(cog, guild, config, chosen, publish_all):
         old = posts.get(key)
         message = await fetch_owned(cog, guild, old) if old else None
         post = {"panel": deepcopy(panel), "version": uuid4().hex[:12]}
-        view = public_view(cog, guild.id, post)
+        payload = public_message(cog, guild, channel, post)
         if message and message.channel.id == channel.id and message.id > last_by_channel.get(channel.id, 0):
-            await message.edit(view=view)
+            await message.edit(**payload)
         else:
-            sent = await channel.send(view=view)
+            sent = await channel.send(**payload)
             if message:
                 try:
                     await message.delete()

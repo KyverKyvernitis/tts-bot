@@ -12,6 +12,7 @@ import discord
 from discord.ext import commands
 
 from utility.interaction_safety import safe_defer_interaction, safe_send_interaction_message
+from utility.role_menu import ROLE_SELECT_PLACEHOLDER
 
 try:
     from PIL import Image, ImageDraw, ImageFont
@@ -498,7 +499,7 @@ class _ColorPickerSelect(discord.ui.Select):
             options.append(discord.SelectOption(label=f"{position}. {name}"[:100], value=str(number)))
         super().__init__(
             custom_id=f"color:select:{guild_id}:{block_index}",
-            placeholder="Escolha uma cor",
+            placeholder=ROLE_SELECT_PLACEHOLDER,
             options=options or [discord.SelectOption(label="Sem cores", value="0")],
             disabled=not (options and cfg.get("enabled") and cfg.get("channel_id")),
         )
@@ -1115,14 +1116,19 @@ class ColorRolesCog(commands.Cog):
 
     async def cog_load(self):
         await self._restore_public_panel_views()
+        if self.bot.is_ready():
+            await self._upgrade_color_menus()
 
     @commands.Cog.listener()
     async def on_ready(self):
         await self._restore_public_panel_views()
-        for guild in self.bot.guilds:
-            await self._upgrade_color_buttons(guild)
+        await self._upgrade_color_menus()
 
-    async def _upgrade_color_buttons(self, guild: discord.Guild):
+    async def _upgrade_color_menus(self):
+        for guild in self.bot.guilds:
+            await self._upgrade_color_selects(guild)
+
+    async def _upgrade_color_selects(self, guild: discord.Guild):
         """Troca só os componentes das publicações antigas, sem reenviar anexos."""
         cfg = self._get_config(guild.id)
         channel = guild.get_channel_or_thread(cfg["channel_id"])
@@ -1137,6 +1143,8 @@ class ColorRolesCog(commands.Cog):
                     continue
                 legacy = any(
                     str(getattr(child, "custom_id", "")).startswith(f"color:pick:{guild.id}:")
+                    or (getattr(child, "custom_id", None) == f"color:select:{guild.id}:{index}"
+                        and getattr(child, "placeholder", None) != ROLE_SELECT_PLACEHOLDER)
                     for row in message.components for child in getattr(row, "children", ())
                 )
                 if legacy:
