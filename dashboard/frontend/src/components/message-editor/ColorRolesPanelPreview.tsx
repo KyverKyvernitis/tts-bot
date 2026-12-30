@@ -3,6 +3,7 @@ import type { CSSProperties } from "react";
 import type { DashboardColorSlot } from "../../types/dashboard";
 import {
   COLOR_PANEL_OPTION_MAX,
+  ROLE_SELECT_PLACEHOLDER,
   colorPanelFromEditorId,
   colorRoleHex,
   nextUnusedColorSlot,
@@ -93,7 +94,7 @@ export function ColorRolesPanelPreview(props: PreviewCoreProps) {
       </div>
 
       <SmartSelect
-        ariaLabel="Escolha uma cor" placeholder="Escolha uma cor"
+        ariaLabel="Escolha uma cor" placeholder={ROLE_SELECT_PLACEHOLDER}
         value={selectedSlot ? String(selectedSlot.number) : ""}
         options={panelSlots.map((slot, index) => ({ value: String(slot.number), label: `${index + 1}. ${slot.name}`.slice(0, 100) }))}
         disabled={!interactive || !slotsField}

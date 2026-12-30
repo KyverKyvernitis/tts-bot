@@ -8,8 +8,9 @@ from utility.interaction_safety import (
     safe_defer_interaction,
     safe_send_interaction_message,
 )
+from utility.role_menu import ROLE_SELECT_PLACEHOLDER
 
-from .panels import PanelError, caption, changes, check_role
+from .panels import PanelError, changes, check_role, heading
 
 log = logging.getLogger(__name__)
 
@@ -37,7 +38,7 @@ class RoleMenu(discord.ui.Select):
         self.version = post["version"]
         options = [discord.SelectOption(label=o["label"], value=o["role_id"]) for o in panel["options"]]
         super().__init__(
-            placeholder=caption(panel),
+            placeholder=ROLE_SELECT_PLACEHOLDER,
             custom_id=f"roles:pick:{guild_id}:{self.key}:{self.version}",
             options=options,
             max_values=len(options) if panel["multiple"] else 1,
@@ -117,3 +118,14 @@ def public_view(cog, gid: int, post: dict) -> discord.ui.View:
     view = discord.ui.View(timeout=None)
     view.add_item(RoleMenu(cog, gid, post))
     return view
+
+
+def public_message(cog, guild, channel, post: dict) -> dict:
+    title = heading(post["panel"])
+    can_embed = channel.permissions_for(guild.me).embed_links
+    return {
+        "content": None if can_embed else f"**{discord.utils.escape_markdown(title)}**",
+        "embed": discord.Embed(title=title, colour=discord.Colour.blurple()) if can_embed else None,
+        "view": public_view(cog, guild.id, post),
+        "allowed_mentions": discord.AllowedMentions.none(),
+    }
