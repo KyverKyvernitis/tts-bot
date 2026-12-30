@@ -7,7 +7,6 @@ import type {
 export const COLOR_PANEL_MAX = 3;
 export const COLOR_PANEL_OPTION_MAX = 10;
 export const COLOR_SLOT_MAX = 30;
-export const ROLE_SELECT_PLACEHOLDER = "❀﹒﹒𝘚𝘦𝘭𝘦𝘤𝘪𝘰𝘯𝘦 𝘰 𝘴𝘦𝘶 𝘤𝘢𝘳𝘨𝘰";
 
 const COLOR_PRESET_ROLE_HEX: Record<number, string> = {
   1: "#8B0000", 2: "#B8860B", 3: "#006400", 4: "#00008B", 5: "#C71585",

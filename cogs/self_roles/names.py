@@ -7,7 +7,7 @@ import string
 import unicodedata
 from collections import defaultdict
 
-from .panels import PRESETS, PanelError
+from .panels import MAX_PANELS, PRESETS, PanelError, panels_from
 
 _PREFIX = re.compile(r"^˗ˏˋ(.+?)´ˎ˗\s*")
 _FONT = str.maketrans({
@@ -34,9 +34,30 @@ def name_key(name: str) -> str:
     return _ALIASES.get(text, text)
 
 
-AGE_NAMES = ("˗ˏˋ🍼´ˎ˗ -18", "˗ˏˋ🥃´ˎ˗ +18")
 _DEFAULT_NAMES = {name_key(label): label for panel in PRESETS for label in panel["options"]}
-_DEFAULT_NAMES.update({name_key(label): label for label in AGE_NAMES})
+
+
+def registration_drafts(stored: dict) -> list[dict]:
+    """Completa o registro antigo uma vez, sem alterar publicações ou recriar categorias excluídas."""
+    panels = panels_from(stored.get("panels", PRESETS))
+    if "panels" not in stored or stored.get("preset_version", 1) >= 2:
+        return panels
+    original = {"pronouns", "games", "relationship", "gender", "community"}
+    if not original.issubset(p["id"] for p in panels):
+        return panels
+    existing = [*panels, *(post["panel"] for post in stored.get("posts", {}).values())]
+    ids = {p["id"] for p in existing}
+    titles = {name_key(p["title"]) for p in existing}
+    labels = {name_key(o["label"]) for p in existing for o in p["options"]}
+    for preset in PRESETS:
+        if len(panels) >= MAX_PANELS:
+            break
+        if preset["id"] not in {"age", "pings"} or preset["id"] in ids:
+            continue
+        if name_key(preset["title"]) in titles or any(name_key(o) in labels for o in preset["options"]):
+            continue
+        panels.extend(panels_from([preset]))
+    return panels
 
 
 def styled_name(label: str, emoji: str) -> str:

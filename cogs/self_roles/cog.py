@@ -8,7 +8,8 @@ import discord
 from discord.ext import commands
 
 from .editor import Editor
-from .panels import PRESETS, panel_message, panels_from
+from .names import registration_drafts
+from .panels import panel_message
 from .public import public_message, public_view
 from .publish import fetch_owned
 from .sync import synchronize
@@ -27,7 +28,7 @@ class SelfRoles(commands.Cog):
 
     def config(self, gid):
         stored = self.db.get_self_roles_config(gid)
-        return {"panels": panels_from(stored.get("panels", PRESETS)), "posts": stored.get("posts", {})}
+        return {"panels": registration_drafts(stored), "posts": stored.get("posts", {})}
 
     async def save(self, gid, config, *, field="panels"):
         await self.db.set_self_roles_config(gid, field, config[field])

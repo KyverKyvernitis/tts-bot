@@ -8,15 +8,15 @@ from utility.interaction_safety import (
     safe_defer_interaction,
     safe_send_interaction_message,
 )
-from utility.role_menu import ROLE_SELECT_PLACEHOLDER
+from utility.role_menu import role_select_placeholder
 
 from .panels import PanelError, changes, check_role, heading
 
 log = logging.getLogger(__name__)
 
 
-def reserved_roles(db, guild_id: int) -> set[int]:
-    doc = db.guild_cache.get(guild_id, {})
+def reserved_roles(db, guild: discord.Guild) -> set[int]:
+    doc = db.guild_cache.get(guild.id, {})
     slots = (doc.get("color_roles") or {}).get("slots") or {}
     tickets = (doc.get("tickets") or {}).get("roles") or {}
     approval = (doc.get("forms") or {}).get("approval") or {}
@@ -26,7 +26,11 @@ def reserved_roles(db, guild_id: int) -> set[int]:
         *tickets.values(),
         *(slot.get("role_id") for slot in slots.values()),
     ]
-    return {int(value) for value in ids if str(value).isdigit()}
+    reserved = {int(value) for value in ids if str(value).isdigit()}
+    # Um cargo sem permissões globais ainda pode abrir canais privados.
+    for channel in guild.channels:
+        reserved.update(target.id for target in channel.overwrites)
+    return reserved
 
 
 class RoleMenu(discord.ui.Select):
@@ -38,7 +42,7 @@ class RoleMenu(discord.ui.Select):
         self.version = post["version"]
         options = [discord.SelectOption(label=o["label"], value=o["role_id"]) for o in panel["options"]]
         super().__init__(
-            placeholder=ROLE_SELECT_PLACEHOLDER,
+            placeholder=role_select_placeholder(panel["title"]),
             custom_id=f"roles:pick:{guild_id}:{self.key}:{self.version}",
             options=options,
             max_values=len(options) if panel["multiple"] else 1,
@@ -59,7 +63,7 @@ class RoleMenu(discord.ui.Select):
         panel = self.current_panel(interaction)
         guild = interaction.guild
         member = await guild.fetch_member(interaction.user.id) if refresh_member else interaction.user
-        reserved = reserved_roles(self.cog.db, guild.id)
+        reserved = reserved_roles(self.cog.db, guild)
         add, remove = changes(panel, values, {role.id for role in member.roles})
         roles = {}
         for rid in add | remove:

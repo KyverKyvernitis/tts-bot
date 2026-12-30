@@ -18,7 +18,15 @@ from cogs.self_roles.panels import (
 from cogs.self_roles.public import public_view
 from cogs.self_roles.publish import prepare, publish, withdraw
 
-PLACEHOLDER = "❀﹒﹒𝘚𝘦𝘭𝘦𝘤𝘪𝘰𝘯𝘦 𝘰 𝘴𝘦𝘶 𝘤𝘢𝘳𝘨𝘰"
+PLACEHOLDERS = {
+    "pronouns": "❀﹒﹒𝘚𝘦𝘭𝘦𝘤𝘪𝘰𝘯𝘦 𝘴𝘦𝘶𝘴 𝘱𝘳𝘰𝘯𝘰𝘮𝘦𝘴",
+    "games": "❀﹒﹒𝘚𝘦𝘭𝘦𝘤𝘪𝘰𝘯𝘦 𝘴𝘦𝘶𝘴 𝘫𝘰𝘨𝘰𝘴",
+    "relationship": "❀﹒﹒𝘚𝘦𝘭𝘦𝘤𝘪𝘰𝘯𝘦 𝘴𝘦𝘶 𝘴𝘵𝘢𝘵𝘶𝘴",
+    "gender": "❀﹒﹒𝘚𝘦𝘭𝘦𝘤𝘪𝘰𝘯𝘦 𝘴𝘦𝘶 𝘨𝘦̂𝘯𝘦𝘳𝘰",
+    "community": "❀﹒﹒𝘚𝘦𝘭𝘦𝘤𝘪𝘰𝘯𝘦 𝘴𝘶𝘢 𝘰𝘳𝘪𝘦𝘯𝘵𝘢𝘤̧𝘢̃𝘰",
+    "age": "❀﹒﹒𝘚𝘦𝘭𝘦𝘤𝘪𝘰𝘯𝘦 𝘴𝘶𝘢 𝘪𝘥𝘢𝘥𝘦",
+    "pings": "❀﹒﹒𝘚𝘦𝘭𝘦𝘤𝘪𝘰𝘯𝘦 𝘴𝘦𝘶𝘴 𝘱𝘪𝘯𝘨𝘴",
+}
 
 
 class Settings:
@@ -32,7 +40,10 @@ class Settings:
         return self.guild_cache[gid]
 
     async def set_self_roles_config(self, gid, field, value):
-        self.guild_cache[gid].setdefault("self_roles", {})[field] = deepcopy(value)
+        stored = self.guild_cache[gid].setdefault("self_roles", {})
+        stored[field] = deepcopy(value)
+        if field == "panels":
+            stored["preset_version"] = 2
 
 
 def make_server():
@@ -101,7 +112,7 @@ def server():
 
 def test_defaults_and_multiple_toggle_do_not_clear_other_games():
     panels = panels_from(PRESETS)
-    assert [len(p["options"]) for p in panels] == [3, 12, 2, 5, 2]
+    assert [len(p["options"]) for p in panels] == [3, 12, 2, 5, 2, 2, 5]
     games = panels[1]
     for rid, option in enumerate(games["options"], 20):
         option["role_id"] = str(rid)
@@ -134,14 +145,14 @@ async def test_publish_independent_channels_and_restore_with_draft(server):
     assert chosen[1]["options"][0]["role_id"] == str(role.id)
     assert len(s.roles) == 1 and not s.messages
     await publish(s.cog, s.guild, state, chosen, True)
-    assert len(s.roles) == 24
-    assert [m.channel.id for m in s.messages.values()] == [10, 11, 10, 10, 10]
+    assert len(s.roles) == 31
+    assert [m.channel.id for m in s.messages.values()] == [10, 11, 10, 10, 10, 10, 10]
     for msg, panel in zip(s.messages.values(), PRESETS, strict=True):
         menu, = msg.view.children
         assert isinstance(menu, discord.ui.Select)
         assert msg.content is None and msg.embed.title == f"{panel['emoji']} {panel['message']}"
         assert not msg.embed.description and not msg.embed.footer.text
-        assert menu.placeholder == PLACEHOLDER
+        assert menu.placeholder == PLACEHOLDERS[panel["id"]]
         assert msg.view.is_persistent()
         assert all(not o.description and not o.default for o in menu.options)
     games = s.messages[501].view.children[0]
@@ -150,18 +161,18 @@ async def test_publish_independent_channels_and_restore_with_draft(server):
     state["panels"][1]["message"] = "Quem joga com você?"
     await s.cog.save(1, state)
     await SelfRoles(s.bot).cog_load()
-    assert s.bot.add_view.call_count == 5
+    assert s.bot.add_view.call_count == 7
     restored = {call.kwargs["message_id"]: call.args[0].children[0] for call in s.bot.add_view.call_args_list}
     assert restored[501].custom_id == games.custom_id
-    assert restored[501].placeholder == PLACEHOLDER
+    assert restored[501].placeholder == PLACEHOLDERS["games"]
     assert s.messages[501].embed.title == "🎮 Quais jogos você joga?"
     chosen = prepare(s.cog, s.guild, state, "games", 10)
     await publish(s.cog, s.guild, state, chosen, False)
     s.messages[501].edit.assert_awaited_once()
     updated = s.messages[501].edit.await_args.kwargs
-    assert updated["view"].children[0].placeholder == PLACEHOLDER
+    assert updated["view"].children[0].placeholder == PLACEHOLDERS["games"]
     assert updated["embed"].title == "🎮 Quem joga com você?"
-    assert len(s.roles) == 24 and len(s.messages) == 5
+    assert len(s.roles) == 31 and len(s.messages) == 7
     await withdraw(s.cog, s.guild, state, "games")
     assert "games" not in s.cog.config(1)["posts"]
     s.messages[501].delete.assert_awaited_once()
@@ -247,7 +258,7 @@ async def test_editor_permissions_and_confirmation(server):
     request.edit_original_response = AsyncMock()
     await summary["view"].confirm.callback(request)
     assert request.edit_original_response.await_args.kwargs["content"] == "Registro atualizado"
-    assert len(editor.state["posts"]) == len(s.messages) == 5
+    assert len(editor.state["posts"]) == len(s.messages) == 7
     editor.message.edit.assert_awaited_once()
 
 
@@ -358,7 +369,7 @@ async def test_upgrade_original_message_uses_published_options_and_preserves_dra
     with handle_message_parameters(**msg.edit.await_args.kwargs) as data:
         assert data.payload["embeds"][0]["title"] == "🎮 Quais jogos você joga?"
         menu, = data.payload["components"][0]["components"]
-        assert menu["placeholder"] == PLACEHOLDER
+        assert menu["placeholder"] == PLACEHOLDERS["games"]
         assert menu["custom_id"] == msg.components[0].children[0].custom_id
         assert [item["value"] for item in menu["options"]] == [o["role_id"] for o in old["panel"]["options"]]
         assert "attachments" not in data.payload
@@ -398,7 +409,7 @@ async def test_plain_message_when_embeds_are_disabled_and_safe_mentions(server):
         assert data.payload["content"] == "**🎮 Jogos @everyone**"
         assert not data.payload.get("embeds")
         assert data.payload["allowed_mentions"]["parse"] == []
-        assert data.payload["components"][0]["components"][0]["placeholder"] == PLACEHOLDER
+        assert data.payload["components"][0]["components"][0]["placeholder"] == "❀﹒﹒𝘚𝘦𝘭𝘦𝘤𝘪𝘰𝘯𝘦 𝘶𝘮𝘢 𝘰𝘱𝘤̧𝘢̃𝘰"
     s.channels[10].permissions_for.return_value.embed_links = True
     await publish(s.cog, s.guild, state, chosen, False)
     assert s.messages[500].edit.await_args.kwargs["content"] is None
@@ -432,3 +443,61 @@ async def test_admin_edits_the_message_separately_from_the_category_name(server)
     assert panel["message"] == "Como posso te chamar?"
     assert editor.categories.options[0].label == "💬 Pronomes"
     assert not s.messages and not s.roles
+
+
+@pytest.mark.asyncio
+async def test_age_is_exclusive_and_pings_toggle_individually(server):
+    s = server
+    state = s.cog.config(1)
+    for key in ("age", "pings"):
+        chosen = prepare(s.cog, s.guild, state, key, 10)
+        await publish(s.cog, s.guild, state, chosen, False)
+    small, large, reception, bump, call, events, partnerships = s.guild.roles
+    member = Mock(spec=discord.Member, id=123, roles=[small, reception, bump])
+    interaction = NS(guild=s.guild, guild_id=1, channel_id=10, user=member, message=s.messages[500])
+    age = interaction.message.view.children[0]
+    with pytest.raises(PanelError):
+        await age.apply(interaction, [str(small.id), str(large.id)])
+    s.channels[11].overwrites = {large: discord.PermissionOverwrite(view_channel=True)}
+    with pytest.raises(PanelError):
+        await age.apply(interaction, [str(large.id)])
+    member.add_roles.assert_not_awaited()
+    s.channels[11].overwrites = {}
+    await age.apply(interaction, [str(large.id)])
+    assert member.add_roles.await_args.args == (large,)
+    assert member.remove_roles.await_args.args == (small,)
+    member.roles = [large, reception, bump]
+    member.add_roles.reset_mock()
+    member.remove_roles.reset_mock()
+    interaction.message = s.messages[501]
+    pings = interaction.message.view.children[0]
+    await pings.apply(interaction, [str(r.id) for r in (bump, call, events, partnerships)])
+    assert [c.args[0] for c in member.add_roles.await_args_list] == [call, events, partnerships]
+    member.remove_roles.assert_awaited_once()
+    assert member.remove_roles.await_args.args == (bump,)
+
+
+@pytest.mark.asyncio
+async def test_all_linked_roles_fit_in_one_confirmation_with_realistic_ids(server):
+    s = server
+    await s.cog.sync_roles(s.guild)
+    channel = s.channels.pop(10)
+    channel.id = 1234567890123456789
+    s.channels[channel.id] = channel
+    s.roles.clear()
+    for role in s.guild.roles:
+        role.id += 1234567890123456700
+        s.roles[role.id] = role
+    options = (o for p in s.db.guild_cache[1]["self_roles"]["panels"] for o in p["options"])
+    for option, role in zip(options, s.guild.roles, strict=True):
+        option["role_id"] = str(role.id)
+    admin = NS(id=99, guild_permissions=NS(administrator=True))
+    editor = Editor(s.cog, NS(guild=s.guild, channel=channel, author=admin))
+    request = NS(user=admin, guild=s.guild, guild_id=1, response=NS(send_message=AsyncMock()))
+    editor.actions._values = ["all"]
+    await editor.actions.callback(request)
+    confirmation = request.response.send_message.await_args.kwargs["view"]
+    assert len(confirmation.pages) == 1 and len(confirmation.content.encode("utf-16-le")) <= 4000
+    assert confirmation.content.count("<@&") == 31 and "criados" not in confirmation.content
+    assert "Quais pings você quer receber?" in confirmation.content
+    assert not s.messages

@@ -52,5 +52,24 @@
       "˗ˏˋ🏁´ˎ˗ 𝖧𝖾𝗍𝖾𝗋𝗈𝗌𝗌𝖾𝗑𝗎𝖺𝗅",
       "˗ˏˋ🏳️‍🌈´ˎ˗ 𝖫𝖦𝖡𝖳𝖰𝖨𝖠+"
     ]
+  },
+  {
+    "id": "age", "title": "Idade", "emoji": "🎂", "multiple": false,
+    "message": "Qual é a sua faixa etária?",
+    "options": [
+      "˗ˏˋ🍼´ˎ˗ -18",
+      "˗ˏˋ🥃´ˎ˗ +18"
+    ]
+  },
+  {
+    "id": "pings", "title": "Pings", "emoji": "🔔", "multiple": true,
+    "message": "Quais pings você quer receber?",
+    "options": [
+      "˗ˏˋ👋´ˎ˗ 𝖱𝖾𝖼𝖾𝗉𝖼𝗂𝗈𝗇𝗂𝗌𝗍𝖺",
+      "˗ˏˋ🚀´ˎ˗ 𝖡𝗎𝗆𝗉",
+      "˗ˏˋ📞´ˎ˗ 𝖢𝖺𝗅𝗅",
+      "˗ˏˋ🎉´ˎ˗ 𝖤𝗏𝖾𝗇𝗍𝗈𝗌",
+      "˗ˏˋ🤝´ˎ˗ 𝖯𝖺𝗋𝖼𝖾𝗋𝗂𝖺𝗌"
+    ]
   }
 ]

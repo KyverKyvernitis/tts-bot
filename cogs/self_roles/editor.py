@@ -243,7 +243,7 @@ class Editor(discord.ui.View):
         panels = deepcopy(self.state["panels"])
         options = panels[panels.index(self.panel)]["options"]
         try:
-            reserved = reserved_roles(self.cog.db, interaction.guild.id)
+            reserved = reserved_roles(self.cog.db, interaction.guild)
             for role in select.values:
                 check_role(interaction.guild, role, reserved)
                 if any(item["role_id"] == str(role.id) for item in options):
@@ -312,7 +312,7 @@ class Editor(discord.ui.View):
             lines = []
             for panel in chosen:
                 items = [
-                    f"{o['label']} → <@&{o['role_id']}>" if o["role_id"] else f"+ {o['label']}"
+                    f"<@&{o['role_id']}>" if o["role_id"] else f"+ {o['label']}"
                     for o in panel["options"]
                 ]
                 lines.append(f"**{heading(panel)}** · <#{panel['channel_id']}>\n" + ", ".join(items))
@@ -320,7 +320,9 @@ class Editor(discord.ui.View):
                 obsolete = set(state["posts"]) - {p["id"] for p in chosen}
                 if obsolete:
                     lines.append(f"Retirar {len(obsolete)} mensagem(ns) sem categoria")
-            text = "Publicar? Os cargos com + serão criados\n\n" + "\n\n".join(lines)
+            missing = any(not o["role_id"] for p in chosen for o in p["options"])
+            prompt = "Publicar? Os cargos com + serão criados" if missing else "Publicar?"
+            text = "\n\n".join([prompt, *lines])
         elif action == "withdraw" and self.key in state["posts"]:
             text = f"Retirar {caption(self.panel)} do canal?"
         elif action == "delete" and len(state["panels"]) > 1:

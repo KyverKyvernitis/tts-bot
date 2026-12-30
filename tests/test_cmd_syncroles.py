@@ -4,7 +4,7 @@ from unittest.mock import AsyncMock, Mock
 
 import discord
 import pytest
-from test_self_roles import make_server
+from test_self_roles import PLACEHOLDERS, make_server
 
 from cogs.self_roles.names import name_key, styled_name
 from cogs.self_roles.panels import PRESETS, PanelError, panels_from
@@ -17,6 +17,13 @@ SINGLE = "˗ˏˋ💚´ˎ˗ 𝖲𝗈𝗅𝗍𝖾𝗂𝗋𝗈"
 
 def test_exact_names_and_complete_aliases():
     for plain, expected in {
+        "Recepcionista": "˗ˏˋ👋´ˎ˗ 𝖱𝖾𝖼𝖾𝗉𝖼𝗂𝗈𝗇𝗂𝗌𝗍𝖺",
+        "Bump": "˗ˏˋ🚀´ˎ˗ 𝖡𝗎𝗆𝗉",
+        "Call": "˗ˏˋ📞´ˎ˗ 𝖢𝖺𝗅𝗅",
+        "Eventos": "˗ˏˋ🎉´ˎ˗ 𝖤𝗏𝖾𝗇𝗍𝗈𝗌",
+        "Parcerias": "˗ˏˋ🤝´ˎ˗ 𝖯𝖺𝗋𝖼𝖾𝗋𝗂𝖺𝗌",
+        "-18": "˗ˏˋ🍼´ˎ˗ -18",
+        "+18": "˗ˏˋ🥃´ˎ˗ +18",
         "Casado(a)": MARRIED,
         "Solteiro(a)": SINGLE,
         "Hétero": "˗ˏˋ🏁´ˎ˗ 𝖧𝖾𝗍𝖾𝗋𝗈𝗌𝗌𝖾𝗑𝗎𝖺𝗅",
@@ -127,13 +134,13 @@ async def test_drafts_bind_missing_roles_and_publish_without_duplicates():
     old = await s.guild.create_role("Hétero", discord.Permissions.none())
     s.guild.create_role.reset_mock()
     await s.cog.sync_roles(s.guild)
-    assert not s.messages and s.guild.create_role.await_count == 23
+    assert not s.messages and s.guild.create_role.await_count == 30
     assert all(call.kwargs["permissions"].value == 0 for call in s.guild.create_role.await_args_list)
     state = s.cog.config(1)
     assert state["panels"][4]["options"][0] == {"label": old.name, "role_id": str(old.id)}
     await publish(s.cog, s.guild, state, prepare(s.cog, s.guild, state, None, 10), True)
     await s.cog.sync_roles(s.guild)
-    assert len(s.roles) == 24
+    assert len(s.roles) == 31 and len(s.messages) == 7
     for msg in s.messages.values():
         assert all(o.label == s.guild.get_role(int(o.value)).name for o in msg.view.children[0].options)
         msg.edit.assert_not_called()
@@ -207,29 +214,84 @@ async def test_private_draft_not_overwritten_during_sync():
 
 
 @pytest.mark.asyncio
-async def test_age_requires_two_existing_roles_and_stays_in_draft():
+async def test_five_live_messages_receive_new_placeholders_and_two_separate_drafts():
     s = make_server()
-    s.db.guild_cache[1]["self_roles"] = {"panels": [PRESETS[0]]}
+    state = {"panels": panels_from(PRESETS[:5]), "posts": {}}
+    await publish(s.cog, s.guild, state, prepare(s.cog, s.guild, state, None, 10), True)
+    raw = s.db.guild_cache[1]["self_roles"]
+    raw.pop("preset_version")
+    raw["panels"][1]["message"] = "Texto ainda não publicado"
+    for msg in s.messages.values():
+        msg.components[0].children[0].placeholder = "❀﹒﹒𝘚𝘦𝘭𝘦𝘤𝘪𝘰𝘯𝘦 𝘰 𝘴𝘦𝘶 𝘤𝘢𝘳𝘨𝘰"
     younger = await s.guild.create_role("˗ˏˋ🍼´ˎ˗ -18", discord.Permissions.none())
-    await s.cog.sync_roles(s.guild)
-    assert len(s.cog.config(1)["panels"]) == 1
     older = await s.guild.create_role("˗ˏˋ🥃´ˎ˗ +18", discord.Permissions.none())
+    bump = await s.guild.create_role("Bump", discord.Permissions.none())
     s.guild.create_role.reset_mock()
-    s.channels[10].overwrites = {older: discord.PermissionOverwrite(view_channel=True)}
-    await s.cog.sync_roles(s.guild)
-    assert len(s.cog.config(1)["panels"]) == 1
-    s.channels[10].overwrites = {}
-    assert "rascunho" in await s.cog.sync_roles(s.guild)
-    await s.cog.sync_roles(s.guild)
-    assert not s.messages
-    assert len(s.cog.config(1)["panels"]) == 2
-    age = s.cog.config(1)["panels"][-1]
-    assert age["id"] == "age" and not age["multiple"]
+    assert [p["id"] for p in s.cog.config(1)["panels"]][-2:] == ["age", "pings"]
+    assert len(raw["panels"]) == 5
+    await s.cog.on_ready()
+    s.guild.create_role.assert_not_called()
+    s.guild.fetch_roles.assert_not_called()
+    summary = await s.cog.sync_roles(s.guild)
+    assert "Idade e Pings" in summary and "Pendências" not in summary
+    assert "Menus atualizados **5**" in summary
+    assert len(s.messages) == 5 and s.guild.create_role.await_count == 4
+    assert raw["preset_version"] == 2
+    assert raw["panels"][1]["message"] == "Texto ainda não publicado"
+    assert s.messages[501].embed.title == "🎮 Quais jogos você joga?"
+    age, pings = raw["panels"][-2:]
     assert age["options"] == [
         {"label": younger.name, "role_id": str(younger.id)},
         {"label": older.name, "role_id": str(older.id)},
     ]
-    s.guild.create_role.assert_not_called()
+    assert pings["options"][1] == {"label": "˗ˏˋ🚀´ˎ˗ 𝖡𝗎𝗆𝗉", "role_id": str(bump.id)}
+    assert [o["label"] for o in pings["options"]] == PRESETS[6]["options"]
+    younger.edit.assert_not_called()
+    older.edit.assert_not_called()
+    assert "Menus atualizados **0**" in await s.cog.sync_roles(s.guild)
+    for key, post in state["posts"].items():
+        msg = s.messages[post["message_id"]]
+        msg.edit.assert_awaited_once()
+        assert set(msg.edit.await_args.kwargs) == {"view"}
+        assert msg.components[0].children[0].placeholder == PLACEHOLDERS[key]
+        msg.delete.assert_not_called()
+    assert s.guild.create_role.await_count == 4
+    state = s.cog.config(1)
+    await publish(s.cog, s.guild, state, prepare(s.cog, s.guild, state, None, 10), True)
+    assert len(s.messages) == 7 and len(s.roles) == 31
+    for mid, key, limit in [(505, "age", 1), (506, "pings", 5)]:
+        menu = s.messages[mid].view.children[0]
+        assert menu.placeholder == PLACEHOLDERS[key] and menu.max_values == limit
+        assert all(o.label == s.guild.get_role(int(o.value)).name for o in menu.options)
+
+
+@pytest.mark.asyncio
+async def test_channel_access_cannot_be_granted_through_an_age_role():
+    s = make_server()
+    older = await s.guild.create_role("+18", discord.Permissions.none())
+    s.channels[10].overwrites = {older: discord.PermissionOverwrite(view_channel=True)}
+    assert "Pendências" in await s.cog.sync_roles(s.guild)
+    older.edit.assert_not_called()
+    state = s.cog.config(1)
+    assert state["panels"][5]["options"][1]["role_id"] == ""
+    with pytest.raises(PanelError):
+        prepare(s.cog, s.guild, state, "age", 10)
+    assert len([r for r in s.roles.values() if name_key(r.name) == "+18"]) == 1
+
+
+@pytest.mark.asyncio
+async def test_migration_respects_existing_drafts_and_deliberate_removals():
+    s = make_server()
+    custom = {**PRESETS[5], "id": "years", "title": "Faixa", "options": ["−18", "+18"]}
+    raw = {"panels": panels_from([*PRESETS[:5], custom])}
+    s.db.guild_cache[1]["self_roles"] = raw
+    state = s.cog.config(1)
+    assert [p["id"] for p in state["panels"]][-2:] == ["years", "pings"]
+    state["panels"].pop()
+    await s.cog.save(1, state)
+    assert s.cog.config(1)["panels"] == state["panels"]
+    await s.cog.sync_roles(s.guild)
+    assert len(s.cog.config(1)["panels"]) == 6
 
 
 @pytest.mark.asyncio

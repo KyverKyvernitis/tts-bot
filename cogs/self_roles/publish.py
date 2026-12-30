@@ -25,7 +25,7 @@ def prepare(cog, guild, config, selected, fallback):
     chosen = [p for p in config["panels"] if selected is None or p["id"] == selected]
     if not chosen:
         raise PanelError("Mensagem indisponível")
-    reserved = reserved_roles(cog.db, guild.id)
+    reserved = reserved_roles(cog.db, guild)
     for key, post in config.get("posts", {}).items():
         if selected and key != selected:
             reserved.update(int(o["role_id"]) for o in post["panel"]["options"])
@@ -79,7 +79,7 @@ async def withdraw(cog, guild, config, key):
 
 async def publish(cog, guild, config, chosen, publish_all):
     posts = config.setdefault("posts", {})
-    reserved = reserved_roles(cog.db, guild.id)
+    reserved = reserved_roles(cog.db, guild)
     for panel in chosen:
         target_channel(guild, panel["channel_id"])
         for option in panel["options"]:

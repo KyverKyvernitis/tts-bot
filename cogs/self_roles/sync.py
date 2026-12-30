@@ -9,17 +9,15 @@ from dataclasses import dataclass, field
 
 import discord
 
-from .names import AGE_NAMES, RoleIndex, name_key, styled_name
-from .panels import MAX_PANELS, PanelError, check_role, panels_from
+from utility.role_menu import role_select_placeholder
+
+from .names import RoleIndex, name_key, styled_name
+from .panels import PanelError, check_role, panels_from
 from .public import public_view, reserved_roles
 from .publish import fetch_owned
 
 log = logging.getLogger(__name__)
 REASON = "Sincronização do registro por _cmd syncroles"
-AGE = {
-    "id": "age", "title": "Idade", "message": "Qual é a sua faixa etária?",
-    "emoji": "🎂", "multiple": False, "options": AGE_NAMES,
-}
 
 
 @dataclass
@@ -28,7 +26,7 @@ class Result:
     renamed: int = 0
     created: int = 0
     edited: int = 0
-    age_draft: bool = False
+    drafts: list[str] = field(default_factory=list)
     issues: list[str] = field(default_factory=list)
 
     def summary(self):
@@ -36,32 +34,12 @@ class Result:
             f"Reutilizados **{self.reused}** · Renomeados **{self.renamed}** · Criados **{self.created}**",
             f"Menus atualizados **{self.edited}**",
         ]
-        if self.age_draft:
-            lines.append("Idade ficou em rascunho no `_cargos`")
+        if self.drafts:
+            lines.append(f"Rascunhos em `_cargos` · {' e '.join(self.drafts)}")
         if self.issues:
             lines.append(f"Confira em `_cargos` · Pendências **{len(self.issues)}**")
             lines.extend(discord.utils.escape_markdown(item)[:180] for item in self.issues[:6])
         return "\n".join(lines)
-
-
-def _add_age_draft(guild, state, index, reserved):
-    """Só sugere a categoria se o servidor já usa os dois cargos."""
-    panels = state["panels"]
-    if len(panels) >= MAX_PANELS or "age" in state["posts"]:
-        return
-    for panel in [*panels, *(p["panel"] for p in state["posts"].values())]:
-        if panel["id"] == "age" or any(name_key(o["label"]) in {"-18", "+18"} for o in panel["options"]):
-            return
-    linked = {o["role_id"] for p in panels for o in p["options"]}
-    for key in ("-18", "+18"):
-        roles = index.by_name.get(key, [])
-        if len(roles) != 1 or str(roles[0].id) in linked:
-            return
-        try:
-            check_role(guild, roles[0], reserved)
-        except PanelError:
-            return
-    panels.extend(panels_from([AGE]))
 
 
 def _mirror(draft, old, new):
@@ -113,11 +91,7 @@ async def synchronize(cog, guild):
     state = cog.config(guild.id)
     previous = deepcopy(state["panels"])
     index = RoleIndex(await guild.fetch_roles())
-    reserved = reserved_roles(cog.db, guild.id)
-    # Mesmo sem permissões globais, um cargo pode abrir acesso a canais privados.
-    for channel in guild.channels:
-        reserved.update(target.id for target in channel.overwrites)
-    _add_age_draft(guild, state, index, reserved)
+    reserved = reserved_roles(cog.db, guild)
 
     drafts = {p["id"]: p for p in state["panels"]}
     posts = state["posts"]
@@ -157,7 +131,8 @@ async def synchronize(cog, guild):
         if post:
             updated = {**post, "panel": panel}
             expected = [(o["label"], o["role_id"]) for o in panel["options"]]
-            if [(o.label, o.value) for o in menu.options] != expected:
+            if (menu.placeholder != role_select_placeholder(panel["title"])
+                    or [(o.label, o.value) for o in menu.options] != expected):
                 try:
                     await message.edit(view=public_view(cog, guild.id, updated))
                     result.edited += 1
@@ -184,5 +159,5 @@ async def synchronize(cog, guild):
                 result.issues.append(str(exc))
             else:
                 await cog.save(guild.id, state)
-                result.age_draft = len(state["panels"]) > len(previous)
+                result.drafts = [drafts[key]["title"] for key in ("age", "pings") if key in drafts and key not in posts]
     return result.summary()

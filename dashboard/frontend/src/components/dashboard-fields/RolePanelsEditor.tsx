@@ -3,7 +3,7 @@ import { ArrowDown, ArrowUp, Plus, Trash2 } from "lucide-react";
 import type { DashboardFieldDefinition, DashboardOptionsPayload } from "../../types/dashboard";
 import { channelOptionsWithCurrentValue, roleOptionsWithCurrentValue } from "../../app/dashboardFieldValues";
 import { SmartSelect } from "../SmartSelect";
-import { ROLE_SELECT_PLACEHOLDER } from "../color-roles/colorRolesModel";
+import { roleSelectPlaceholder } from "../roleMenu";
 
 interface Option { label: string; role_id: string }
 interface Panel { id: string; title: string; emoji: string; message: string; channel_id: string; multiple: boolean; options: Option[] }
@@ -63,7 +63,7 @@ export function RolePanelsEditor({ field, value, guild, onChange }: Props) {
     </div>
     <div className="osk-roles-preview" role="group" aria-label="Prévia no Discord">
       <strong>{[panel.emoji, panel.message?.trim() || panel.title].filter(Boolean).join(" ")}</strong>
-      <SmartSelect ariaLabel="Prévia do menu de cargos" placeholder={ROLE_SELECT_PLACEHOLDER} value=""
+      <SmartSelect ariaLabel="Prévia do menu de cargos" placeholder={roleSelectPlaceholder(panel.title)} value=""
         options={panel.options.map((option, i) => ({ value: String(i), label: option.label, disabled: true }))}
         onChange={() => undefined} />
     </div>

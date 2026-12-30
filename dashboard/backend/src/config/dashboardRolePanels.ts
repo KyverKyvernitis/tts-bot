@@ -71,3 +71,30 @@ export function withRoleMessages(raw: unknown) {
     return { ...panel, message: preset?.message ?? "" };
   });
 }
+
+function roleKey(value: unknown): string {
+  return String(value ?? "").trim().replace(/^˗ˏˋ.+?´ˎ˗\s*/, "").normalize("NFKD")
+    .replace(/\p{M}/gu, "").toLowerCase().replace(/−/g, "-").replace(/\s+/g, " ");
+}
+
+// A mesma atualização do bot para quem abrir um registro antigo pelo site primeiro.
+export function registrationDrafts(panels: unknown, stored: unknown) {
+  if (!Array.isArray(panels) || !isPlainObject(stored) || Number(stored.preset_version) >= 2) return panels;
+  const original = ["pronouns", "games", "relationship", "gender", "community"];
+  const ids = new Set(panels.filter(isPlainObject).map(p => p.id));
+  if (!original.every(id => ids.has(id))) return panels;
+  const posts = isPlainObject(stored.posts) ? Object.values(stored.posts).filter(isPlainObject) : [];
+  const existing = [...panels, ...posts.map(post => post.panel)].filter(isPlainObject);
+  const labels = new Set(existing.flatMap(p => Array.isArray(p.options) ? p.options.map(
+    (o: unknown) => roleKey(isPlainObject(o) ? o.label : o),
+  ) : []));
+  const drafts = [...panels];
+  for (const preset of defaultRolePanels()) {
+    if (drafts.length >= 25) break;
+    if (preset.id !== "age" && preset.id !== "pings") continue;
+    if (existing.some(p => p.id === preset.id || roleKey(p.title) === roleKey(preset.title))) continue;
+    if (preset.options.some(o => labels.has(roleKey(o.label)))) continue;
+    drafts.push(preset);
+  }
+  return drafts;
+}

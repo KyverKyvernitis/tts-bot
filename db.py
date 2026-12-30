@@ -286,12 +286,15 @@ class SettingsDB:
         # Uma publicação não pode sobrescrever um rascunho salvo pelo site.
         if field not in {"panels", "posts"}:
             raise ValueError("Campo de registro inválido")
-        data = deepcopy(value)
+        data = {field: deepcopy(value)}
+        if field == "panels":
+            data["preset_version"] = 2
         await self.coll.update_one(
-            {"type": "guild", "guild_id": guild_id}, {"$set": {f"self_roles.{field}": data}}, upsert=True,
+            {"type": "guild", "guild_id": guild_id},
+            {"$set": {f"self_roles.{key}": item for key, item in data.items()}}, upsert=True,
         )
         doc = self.guild_cache.setdefault(guild_id, {"type": "guild", "guild_id": guild_id})
-        doc.setdefault("self_roles", {})[field] = data
+        doc.setdefault("self_roles", {}).update(data)
 
     def get_tts_voice_channel_id(self, guild_id: int) -> int:
         g = self.guild_cache.get(guild_id, {})
