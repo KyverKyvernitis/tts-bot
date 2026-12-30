@@ -11,6 +11,7 @@ export type DashboardFieldType =
   | "url"
   | "string_list"
   | "form_fields"
+  | "role_panels"
   | "color_slots"
   | "color_panel_layout";
 

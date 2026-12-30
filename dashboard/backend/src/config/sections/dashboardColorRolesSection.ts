@@ -24,8 +24,8 @@ import {
 } from "../dashboardCatalogShared.js";
 
 export const colorRolesSection: DashboardSectionDefinition = {
-  id: "color_roles", label: "Cargos de cor", emoji: "🎨", description: "Até três painéis com opções vinculadas aos cargos do servidor.",
-  groups: ["Ativação", "Painel", "Mensagens"],
+  id: "color_roles", label: "Cargos e cores", emoji: "🎨", description: "Menus de registro e paletas de cores do servidor.",
+  groups: ["Ativação", "Painel", "Registro", "Mensagens"],
   groupMetadata: {
     Painel: {
       kind: "message",
@@ -46,6 +46,7 @@ export const colorRolesSection: DashboardSectionDefinition = {
     },
   },
   fields: [
+    { id: "self_roles.panels", label: "Mensagens de registro", type: "role_panels", scope: "guild", path: "self_roles.panels", group: "Registro" },
     { id: "color_roles.enabled", label: "Cargos de cor", description: "Ative para permitir novas escolhas. Os cargos já aplicados não serão removidos ao desativar.", type: "boolean", scope: "guild", path: "color_roles.enabled", group: "Ativação" },
     { id: "color_roles.channel_id", label: "Canal do painel", type: "channel", scope: "guild", path: "color_roles.channel_id", group: "Painel" },
     { id: "color_roles.panel_layout", label: "Painéis", description: "Adicione, remova e reorganize até três painéis.", type: "color_panel_layout", scope: "guild", path: "color_roles.panel_layout", group: "Painel" },

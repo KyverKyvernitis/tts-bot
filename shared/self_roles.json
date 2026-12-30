@@ -1,0 +1,22 @@
+[
+  {
+    "id": "pronouns", "title": "Pronomes", "emoji": "💬", "multiple": true,
+    "options": ["Ele/dele", "Ela/dela", "Qualquer pronome"]
+  },
+  {
+    "id": "games", "title": "Jogos", "emoji": "🎮", "multiple": true,
+    "options": ["Minecraft", "Roblox", "Valorant", "League of Legends", "Fortnite", "Grand Theft Auto", "Dead by Daylight", "Wild Rift", "Overwatch", "Wuthering Waves", "Genshin Impact", "Marvel Rivals"]
+  },
+  {
+    "id": "relationship", "title": "Relacionamento", "emoji": "💚", "multiple": false,
+    "options": ["Casado(a)", "Solteiro(a)"]
+  },
+  {
+    "id": "gender", "title": "Gênero", "emoji": "👤", "multiple": true,
+    "options": ["Homem", "Mulher", "Não binário", "Homem trans", "Mulher trans"]
+  },
+  {
+    "id": "community", "title": "Orientação e comunidade", "emoji": "🏳️‍🌈", "multiple": true,
+    "options": ["Hétero", "LGBTQIA+"]
+  }
+]

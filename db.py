@@ -275,10 +275,23 @@ class SettingsDB:
         doc["guild_id"] = guild_id
         self.guild_cache[guild_id] = doc
         self._invalidate_resolved_tts_cache(guild_id=guild_id)
-        # Regras de fala têm uma gravação própria e não devem ser sobrescritas
-        # por um salvamento de outra configuração do servidor.
-        updates = {key: value for key, value in doc.items() if key != "tts_access"}
+        # As regras de fala e os menus de cargos têm gravação própria.
+        updates = {key: value for key, value in doc.items() if key not in {"tts_access", "self_roles"}}
         await self.coll.update_one({"type": "guild", "guild_id": guild_id}, {"$set": updates}, upsert=True)
+
+    def get_self_roles_config(self, guild_id: int) -> dict:
+        return deepcopy(self._get_guild_doc(guild_id).get("self_roles") or {})
+
+    async def set_self_roles_config(self, guild_id: int, field: str, value: list | dict):
+        # Uma publicação não pode sobrescrever um rascunho salvo pelo site.
+        if field not in {"panels", "posts"}:
+            raise ValueError("Campo de registro inválido")
+        data = deepcopy(value)
+        await self.coll.update_one(
+            {"type": "guild", "guild_id": guild_id}, {"$set": {f"self_roles.{field}": data}}, upsert=True,
+        )
+        doc = self.guild_cache.setdefault(guild_id, {"type": "guild", "guild_id": guild_id})
+        doc.setdefault("self_roles", {})[field] = data
 
     def get_tts_voice_channel_id(self, guild_id: int) -> int:
         g = self.guild_cache.get(guild_id, {})

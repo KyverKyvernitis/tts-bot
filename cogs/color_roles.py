@@ -488,28 +488,35 @@ class _ColorRoleLinkModal(discord.ui.Modal):
         await self.view_ref.refresh_editor_message(interaction)
 
 
-class _ColorPickerButton(discord.ui.Button):
-    def __init__(self, cog: "ColorRolesCog", guild_id: int, slot_number: int, position: int, *, disabled: bool = False):
-        super().__init__(label=_math_sans_bold(str(position)), style=discord.ButtonStyle.secondary, custom_id=f"color:pick:{guild_id}:{slot_number}", disabled=disabled)
+class _ColorPickerSelect(discord.ui.Select):
+    def __init__(self, cog: "ColorRolesCog", guild_id: int, block_index: int):
+        cfg = cog._get_config(guild_id)
+        options = []
+        # O número impresso recomeça em cada imagem. O valor é o slot da paleta inteira.
+        for position, number in enumerate(_panel_slots(cfg, block_index), start=1):
+            name = str(cfg["slots"][str(number)]["name"]).strip() or f"Cor {position}"
+            options.append(discord.SelectOption(label=f"{position}. {name}"[:100], value=str(number)))
+        super().__init__(
+            custom_id=f"color:select:{guild_id}:{block_index}",
+            placeholder="Escolha uma cor",
+            options=options or [discord.SelectOption(label="Sem cores", value="0")],
+            disabled=not (options and cfg.get("enabled") and cfg.get("channel_id")),
+        )
         self.cog = cog
-        self.guild_id = int(guild_id)
-        self.slot_number = int(slot_number)
+        self.guild_id = guild_id
 
     async def callback(self, interaction: discord.Interaction):
-        await self.cog._handle_public_pick(interaction, self.slot_number)
+        if (interaction.guild_id != self.guild_id or len(self.values) != 1
+                or self.values[0] not in {opt.value for opt in self.options}):
+            await safe_send_interaction_message(interaction, "Cor indisponível", ephemeral=True)
+            return
+        await self.cog._handle_public_pick(interaction, int(self.values[0]))
 
 
 class _ColorPublicPanelView(discord.ui.View):
     def __init__(self, cog: "ColorRolesCog", guild_id: int, block_index: int):
         super().__init__(timeout=None)
-        self.cog = cog
-        self.guild_id = int(guild_id)
-        self.block_index = int(block_index)
-        cfg = self.cog._get_config(self.guild_id)
-        feature_enabled = bool(cfg.get("enabled", False) and int(cfg.get("channel_id") or 0))
-        if _message_supports_slots(block_index):
-            for position, slot_number in enumerate(self.cog._get_panel_slot_numbers(self.guild_id, block_index), start=1):
-                self.add_item(_ColorPickerButton(self.cog, self.guild_id, slot_number, position, disabled=not feature_enabled))
+        self.add_item(_ColorPickerSelect(cog, guild_id, block_index))
 
 
 class _ConfirmActionView(discord.ui.View):
@@ -1100,6 +1107,7 @@ class ColorRolesCog(commands.Cog):
         self._active_edit_messages: dict[tuple[int, int], int] = {}
         self._public_views_registered: set[tuple[int, int, int]] = set()
         self._color_panel_cd: dict[int, float] = {}
+        self._checked_color_messages: set[int] = set()
 
     @property
     def db(self):
@@ -1111,6 +1119,31 @@ class ColorRolesCog(commands.Cog):
     @commands.Cog.listener()
     async def on_ready(self):
         await self._restore_public_panel_views()
+        for guild in self.bot.guilds:
+            await self._upgrade_color_buttons(guild)
+
+    async def _upgrade_color_buttons(self, guild: discord.Guild):
+        """Troca só os componentes das publicações antigas, sem reenviar anexos."""
+        cfg = self._get_config(guild.id)
+        channel = guild.get_channel_or_thread(cfg["channel_id"])
+        if not channel or not self.bot.user:
+            return
+        for index, mid in enumerate(cfg["message_ids"][:len(cfg["panel_layout"])], start=1):
+            if mid in self._checked_color_messages:
+                continue
+            try:
+                message = await channel.fetch_message(mid)
+                if message.author.id != self.bot.user.id:
+                    continue
+                legacy = any(
+                    str(getattr(child, "custom_id", "")).startswith(f"color:pick:{guild.id}:")
+                    for row in message.components for child in getattr(row, "children", ())
+                )
+                if legacy:
+                    await message.edit(view=_ColorPublicPanelView(self, guild.id, index))
+                self._checked_color_messages.add(mid)
+            except discord.HTTPException as exc:
+                logger.warning("Não consegui atualizar o painel de cores %s: %s", mid, exc)
 
     @commands.Cog.listener()
     async def on_guild_join(self, guild: discord.Guild):
@@ -1583,13 +1616,16 @@ class ColorRolesCog(commands.Cog):
     def _member_color_roles(self, guild: discord.Guild, member: discord.Member) -> list[discord.Role]:
         known_ids = set(self._all_color_role_ids(guild.id))
         known_names = self._all_color_role_names(guild.id)
+        # Um cargo do registro pode ter o mesmo nome de uma cor da paleta.
+        posts = getattr(self.db, "guild_cache", {}).get(guild.id, {}).get("self_roles", {}).get("posts", {})
+        profile_ids = {int(item["role_id"]) for post in posts.values() for item in post["panel"]["options"]}
         matches: list[discord.Role] = []
         seen_ids: set[int] = set()
         for role in member.roles:
             if role.is_default():
                 continue
             role_name = str(role.name or "").strip().casefold()
-            if role.id in known_ids or (role_name and role_name in known_names):
+            if role.id in known_ids or (role.id not in profile_ids and role_name and role_name in known_names):
                 if role.id not in seen_ids:
                     matches.append(role)
                     seen_ids.add(role.id)
@@ -1823,7 +1859,9 @@ class ColorRolesCog(commands.Cog):
         cfg["message_ids"] = message_ids
         await self._save_config(guild_id, cfg)
 
-    async def _refresh_public_panel_messages(self, guild_id: int, *, block_indices: list[int] | None = None):
+    async def _refresh_public_panel_messages(
+        self, guild_id: int, *, block_indices: list[int] | None = None, components_only: bool = False,
+    ):
         cfg = self._get_config(guild_id)
         channel_id = int(cfg.get("channel_id") or 0)
         message_ids = [int(mid) for mid in (cfg.get("message_ids") or []) if mid]
@@ -1846,18 +1884,20 @@ class ColorRolesCog(commands.Cog):
             except Exception:
                 continue
             try:
-                filename = f"colors-{block_index}.png"
-                file = self._make_block_image(guild_id, block_index, filename=filename)
                 view = _ColorPublicPanelView(self, guild_id, block_index)
-                await message.edit(content=None, embed=None, embeds=[], attachments=[file], view=view)
+                if components_only:
+                    await message.edit(view=view)
+                else:
+                    file = self._make_block_image(guild_id, block_index, filename=f"colors-{block_index}.png")
+                    await message.edit(attachments=[file], view=view)
                 key = (guild_id, block_index, message_id)
                 try:
                     self.bot.add_view(view, message_id=message_id)
                 except Exception:
                     pass
                 self._public_views_registered.add(key)
-            except Exception:
-                pass
+            except discord.HTTPException as exc:
+                logger.warning("Falha ao atualizar painel de cores %s: %s", message_id, exc)
 
     def _is_admin(self, member: discord.Member | None) -> bool:
         return bool(member and member.guild_permissions.administrator)
@@ -1896,7 +1936,7 @@ class ColorRolesCog(commands.Cog):
         cfg["channel_id"] = int(ctx.channel.id)
         cfg["message_ids"] = message_ids
         await self._save_config(ctx.guild.id, cfg)
-        await self._refresh_public_panel_messages(ctx.guild.id)
+        await self._refresh_public_panel_messages(ctx.guild.id, components_only=True)
         confirmation = await ctx.send(f"Painel de cores publicado com {self._get_panel_count(ctx.guild.id)} mensagem(ns).")
         asyncio.create_task(self._delete_message_after(confirmation))
         asyncio.create_task(self._delete_message_after(getattr(ctx, "message", None)))

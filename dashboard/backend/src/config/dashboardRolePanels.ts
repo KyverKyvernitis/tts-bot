@@ -1,0 +1,63 @@
+import { existsSync, readFileSync } from "node:fs";
+import { fileURLToPath } from "node:url";
+import { isPlainObject } from "./dashboardObjectUtils.js";
+import { DashboardConfigValueError } from "./dashboardTypes.js";
+
+function invalid(reason: string): never {
+  throw new DashboardConfigValueError("self_roles.panels", reason);
+}
+
+function identifier(value: unknown): string {
+  if (value == null || value === "") return "";
+  if (typeof value !== "string" || !/^[1-9][0-9]{14,19}$/.test(value)) invalid("Canal ou cargo inválido.");
+  return value;
+}
+
+function name(value: unknown, max: number, optional = false): string {
+  const text = typeof value === "string" ? value.trim() : "";
+  if ((!optional && !text) || text.length > max || /[\r\n]/.test(text)) invalid("Revise os nomes e emojis do registro.");
+  return text;
+}
+
+// Os IDs das publicações e a lista de cargos já aprovados pertencem apenas ao bot.
+export function normalizeRolePanels(raw: unknown) {
+  if (!Array.isArray(raw) || !raw.length || raw.length > 25) invalid("Use de 1 a 25 mensagens.");
+  const keys = new Set<string>();
+  const roles = new Set<string>();
+  return raw.map((panel: unknown) => {
+    if (!isPlainObject(panel)) invalid("Mensagem inválida.");
+    const id = name(panel.id, 40);
+    if (!/^[a-zA-Z0-9_-]+$/.test(id) || keys.has(id)) invalid("Identificador inválido ou repetido.");
+    keys.add(id);
+    if (!Array.isArray(panel.options) || !panel.options.length || panel.options.length > 25) {
+      invalid("Use de 1 a 25 opções por mensagem.");
+    }
+    const labels = new Set<string>();
+    const options = panel.options.map((item: unknown) => {
+      const option = typeof item === "string" ? { label: item, role_id: "" } : item;
+      if (!isPlainObject(option)) invalid("Opção inválida.");
+      const label = name(option.label, 100);
+      const role_id = identifier(option.role_id);
+      if (labels.has(label.toLowerCase()) || (role_id && roles.has(role_id))) invalid("Opção ou cargo repetido.");
+      labels.add(label.toLowerCase());
+      if (role_id) roles.add(role_id);
+      return { label, role_id };
+    });
+    return {
+      id, title: name(panel.title, 75), emoji: name(panel.emoji, 24, true),
+      channel_id: identifier(panel.channel_id), multiple: panel.multiple === true, options,
+    };
+  });
+}
+
+let presets: ReturnType<typeof normalizeRolePanels> | undefined;
+
+export function defaultRolePanels() {
+  if (!presets) {
+    const path = ["../data/self_roles.json", "../../../../shared/self_roles.json"]
+      .map(file => fileURLToPath(new URL(file, import.meta.url))).find(file => existsSync(file));
+    if (!path) throw new Error("self_roles_missing");
+    presets = normalizeRolePanels(JSON.parse(readFileSync(path, "utf8")));
+  }
+  return structuredClone(presets);
+}

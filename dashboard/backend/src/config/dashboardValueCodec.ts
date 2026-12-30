@@ -6,6 +6,7 @@ import {
   normalizeDashboardColor,
   serializeColorSlots,
 } from "./dashboardColorValueCodec.js";
+import { normalizeRolePanels } from "./dashboardRolePanels.js";
 import { normalizeFormFields } from "./dashboardFormValueCodec.js";
 import { snowflakeFromRaw, snowflakeToLong, serializeSnowflake } from "./dashboardSnowflakes.js";
 import { type DashboardFieldDefinition } from "./dashboardTypes.js";
@@ -66,6 +67,7 @@ export function normalizeFieldValue(field: DashboardFieldDefinition, raw: unknow
     const list = Array.isArray(raw) ? raw : String(raw ?? "").split(/\r?\n/);
     return Array.from(new Set(list.map((item) => String(item).trim().slice(0, 80)).filter(Boolean))).slice(0, 40);
   }
+  if (field.type === "role_panels") return normalizeRolePanels(raw);
   if (field.type === "form_fields") return normalizeFormFields(raw);
   if (field.type === "color_slots") return normalizeColorSlots(raw);
   if (field.type === "color_panel_layout") return normalizeColorPanelLayout(raw);

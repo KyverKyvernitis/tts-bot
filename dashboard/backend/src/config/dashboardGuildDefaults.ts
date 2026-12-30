@@ -1,5 +1,6 @@
 import { resolveDashboardTtvDefaults } from "../services/dashboardTtvModel.js";
 import { defaultColorPanelLayout, defaultColorSlots } from "./dashboardColorRoleDefaults.js";
+import { defaultRolePanels } from "./dashboardRolePanels.js";
 import { defaultFormsConfig } from "./dashboardFormsDefaults.js";
 import { snowflakeToLong } from "./dashboardSnowflakes.js";
 import { defaultTicketsConfig } from "./dashboardTicketsDefaults.js";
@@ -28,6 +29,7 @@ export function defaultGuildDoc(guildId: string): Record<string, unknown> {
     tts_defaults: { engine: "edge", voice: "", language: "pt-BR", rate: "+0%", pitch: "+0Hz", ...resolveDashboardTtvDefaults(null) },
     forms: defaultFormsConfig(),
     tickets: defaultTicketsConfig(),
+    self_roles: { panels: defaultRolePanels() },
     color_roles: {
       enabled: false,
       channel_id: 0,
