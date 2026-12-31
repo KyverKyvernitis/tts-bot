@@ -286,3 +286,56 @@ fn only_the_expected_ephemeral_feedback_action_can_be_accepted_once() {
         }
     }
 }
+
+#[test]
+fn guards_precede_the_lookup_and_refusals_do_not_turn_into_speech() {
+    let mut h = receiver(|| 0);
+    for (index, reason) in ["antibot", "denied", "reserved_channel", "denied"]
+        .iter()
+        .enumerate()
+    {
+        let mut policy = access();
+        policy.antibot = index == 0;
+        policy.author_bot = index == 1;
+        policy.update_channel = index == 2;
+        policy.utility = index != 3;
+        h.cache(policy).unwrap();
+        let event = message(500 + index as u64);
+        assert_eq!(h.submit(event.clone(), 100), Err(*reason));
+        h.cache(access()).unwrap();
+        assert_eq!(h.submit(event, 100), Err("duplicate"));
+    }
+    let mut hook = message(600);
+    hook.data["webhook_id"] = json!("44");
+    assert_eq!(h.submit(hook, 100), Err("denied"));
+    for (i, text) in ["_p @user", "_clear", "%fala", "!help"]
+        .into_iter()
+        .enumerate()
+    {
+        let mut event = message(700 + i as u64);
+        event.data["content"] = json!(text);
+        assert_eq!(h.submit(event, 100), Err("unsupported"));
+    }
+    assert_eq!(h.metrics().submitted, 0);
+    assert!(h.poll().is_none());
+}
+
+#[test]
+fn pending_feedback_is_bounded_and_does_not_capture_ping() {
+    let mut h = receiver(|| 0);
+    for id in 1..=16 {
+        request(&mut h, id);
+    }
+    h.submit(click(17), 1500).unwrap();
+    assert_eq!(only(&mut h), json!({"event_id":"17","error":"helper_busy"}));
+    h.submit(message(18), 1500).unwrap();
+    let output = only(&mut h);
+    assert_eq!(output["result"]["route"], "ping");
+    assert!(output.get("request").is_none());
+    let id = "1".parse().unwrap();
+    assert!(h.finish_feedback(id, &line(approval(1))).is_ok());
+    assert_eq!(h.submit(click(17), 1500), Err("duplicate"));
+    request(&mut h, 19);
+    h.invalidate_access();
+    assert_eq!(h.submit(message(20), 1500), Err("unknown_member"));
+}

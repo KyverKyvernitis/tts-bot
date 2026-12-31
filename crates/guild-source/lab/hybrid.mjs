@@ -163,7 +163,17 @@ async function trace(lab, port, { send, write, read }) {
   assertPing(stopped, true, 8);
   assert.equal(stopped.state.voice_ready, false);
   assert.equal((await send(event(click, 101))).error, "duplicate");
-  return { request, resumed: true, restarted: true, metrics: await send({ metrics: true }) };
+  // Invalidação sem retomada exige autorização nova e preserva os recibos.
+  const invalid = await send({ frame: { op: 9, d: false } });
+  assert.deepEqual(invalid, { ready: false, sequence: null });
+  assert.equal((await send(hello)).gateway.op, 2);
+  assert((await send(ready)).ready);
+  seq = 1;
+  assert.equal((await send(event(slash, 112))).error, "unknown_member");
+  assert((await send(access)).cached);
+  assert.equal((await send(event(click, 101))).error, "duplicate");
+  assertPing(await send(event(slash, 113)), true, 8);
+  return { request, resumed: true, invalidated: true, restarted: true, metrics: await send({ metrics: true }) };
 }
 
 const baseRow = id => ({
