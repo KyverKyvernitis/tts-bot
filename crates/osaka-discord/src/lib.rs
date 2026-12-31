@@ -250,16 +250,25 @@ impl<'a> Authorization<'a> {
     }
 
     fn message(&self, content: &'a str, reply_to: Option<u64>) -> Result<Destination<'a>, Refusal> {
-        let raw = content.trim();
+        // str.strip() do Python inclui estes quatro separadores nas bordas.
+        let space = |c: char| c.is_whitespace() || ('\u{1c}'..='\u{1f}').contains(&c);
+        let raw = content.trim_matches(space);
         let (alias, argument) = raw.split_once(' ').unwrap_or((raw, ""));
         let alias = alias.to_lowercase();
-        let prefix = self.prefix.to_lowercase();
-        let name = alias.strip_prefix(&prefix).filter(|_| !prefix.is_empty());
-        let argument = argument.trim();
-        let short = name == Some("p");
+        // Como em cogs/tts/aliases.py, converter o alias inteiro. Em ΟΣping
+        // o sigma vira σ, mas no prefixo ΟΣ isolado viraria ς.
+        let name = ["ping", "help", "p"].into_iter().find(|&name| {
+            !self.prefix.is_empty()
+                && alias.ends_with(name)
+                && alias == format!("{}{name}", self.prefix).to_lowercase()
+        });
+        let argument = argument.trim_matches(space);
         if let Some(name @ ("ping" | "help")) = name {
             return self.utility(name, (!argument.is_empty()).then_some(argument), false);
         }
+        // O painel também passa pelo pré-filtro de cogs/tts/prefix.py.
+        // Os listeners de ping e ajuda consultam diretamente os aliases.
+        let short = name == Some("p") && alias.starts_with(&self.prefix.to_lowercase());
         if !argument.is_empty() {
             // Resolver antes de autorizar. Uma recusa de edição nunca
             // redireciona uma menção para o atalho global de música.

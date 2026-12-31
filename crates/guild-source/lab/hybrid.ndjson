@@ -1,0 +1,6 @@
+{"frame":{"op":10,"d":{"heartbeat_interval":1000}}}
+{"frame":{"op":0,"t":"READY","s":1,"d":{"session_id":"lab-u1"}}}
+{"cache":{"guild_id":"1","channel_id":"11","actor_id":"12","until_ms":60000,"antibot":false,"author_bot":false,"update_channel":false,"utility":true,"manage_threads":true,"card":{"message_id":"50","protocol":"42"}}}
+{"frame":{"op":0,"s":2,"t":"MESSAGE_CREATE","d":{"id":"100","guild_id":"1","channel_id":"11","author":{"id":"12"},"content":"_ping"}}}
+{"frame":{"op":0,"s":3,"t":"INTERACTION_CREATE","d":{"id":"101","application_id":"10","type":3,"guild_id":"1","channel_id":"11","member":{"user":{"id":"12"}},"message":{"id":"50","author":{"id":"10"}},"data":{"component_type":2,"custom_id":"feedback:resolve:42"}}},"ttl_ms":1500}
+{"frame":{"op":0,"s":4,"t":"INTERACTION_CREATE","d":{"id":"102","application_id":"10","type":2,"guild_id":"1","channel_id":"11","member":{"user":{"id":"12"}},"data":{"type":1,"name":"ping"}}}}

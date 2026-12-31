@@ -18,3 +18,7 @@ pub use mongo::MongoSource;
 
 mod session;
 pub use session::BotSession;
+
+pub mod gateway;
+pub mod hybrid;
+pub mod pool;

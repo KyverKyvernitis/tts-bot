@@ -13,6 +13,7 @@ use std::{net::SocketAddr, num::NonZeroU16, time::Duration};
 const TIMEOUT: Duration = Duration::from_secs(5);
 
 /// A única entrada de conexão é a porta do mongod local criado por mongoLab.
+#[derive(Clone)]
 pub struct MongoSource {
     settings: Collection<Document>,
 }
