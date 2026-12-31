@@ -13,6 +13,8 @@ mod cancel;
 mod frames;
 mod lifecycle;
 mod native;
+mod session;
+mod session_adversarial;
 
 use native::sample;
 use osaka_store::GuildId;

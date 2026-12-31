@@ -68,7 +68,7 @@ pub(super) struct History {
 }
 
 // Mesmos limites de osaka-tts. Não truncar nem normalizar uma identidade.
-fn valid_id(value: &str, limit: usize) -> bool {
+pub(super) fn valid_id(value: &str, limit: usize) -> bool {
     !value.is_empty()
         && !value.chars().any(|c| c.is_whitespace() || c.is_control())
         && value.chars().count() <= limit
@@ -84,6 +84,28 @@ impl Playback {
 }
 
 impl History {
+    pub(super) fn remember_request(&mut self, playback: &Playback) {
+        self.requests.insert(playback.play.tts_request_id.clone());
+    }
+
+    pub(super) fn accepts(&self, playback: &Playback, previous: Option<&Playback>) -> bool {
+        !self.commands.contains_key(&playback.play.command_id)
+            && match previous {
+                Some(prior) => {
+                    prior.play.tts_request_id == playback.play.tts_request_id
+                        && prior.session == playback.session
+                }
+                None => !self.requests.contains(&playback.play.tts_request_id),
+            }
+    }
+
+    pub(super) fn cancellation(&self, command_id: &str) -> Option<&ClearReceipt> {
+        match self.commands.get(command_id)? {
+            Command::Clear(receipt) => Some(receipt),
+            _ => None,
+        }
+    }
+
     fn local_playback(&self, r: &Reservation, previous: Option<&Playback>) -> Playback {
         // Um ID fornecido por um ensaio misto pode coincidir com o próximo
         // ID automático. Somente a mesma ocorrência compartilha o pedido.
@@ -114,6 +136,15 @@ impl History {
             }
             n += 1;
         }
+    }
+}
+
+impl super::ActiveQueue {
+    // A continuação de uma ocorrência pertence ao mesmo pedido e executor.
+    pub(super) fn previous_part(&self, token: u64) -> Option<&Playback> {
+        self.last_playback
+            .as_ref()
+            .filter(|p| self.queue.same_group(p.play.token, token))
     }
 }
 
@@ -151,25 +182,11 @@ impl VoiceConsumer {
             return Err(Error::InvalidUpdate);
         }
 
-        // As partes de uma ocorrência são contíguas. Sem uma transferência
-        // comprovada, a continuação pertence ao mesmo pedido e executor.
-        // A fila distingue ocorrências mesmo se o texto e o grupo coincidirem.
-        let previous = slot
-            .last_playback
-            .as_ref()
-            .filter(|p| slot.queue.same_group(p.play.token, r.token));
+        let previous = slot.previous_part(r.token);
         let history = self.history.entry(r.guild.get()).or_default();
         let playback = supplied.unwrap_or_else(|| history.local_playback(r, previous));
         let play = &playback.play;
-        if history.commands.contains_key(&play.command_id)
-            || match previous {
-                Some(prior) => {
-                    prior.play.tts_request_id != play.tts_request_id
-                        || prior.session != playback.session
-                }
-                None => history.requests.contains(&play.tts_request_id),
-            }
-        {
+        if !history.accepts(&playback, previous) {
             return Err(Error::Conflict);
         }
         if !slot
@@ -183,7 +200,7 @@ impl VoiceConsumer {
         history
             .commands
             .insert(play.command_id.clone(), Command::Played);
-        history.requests.insert(play.tts_request_id.clone());
+        history.remember_request(&playback);
         slot.last_playback = Some(playback);
         slot.playing_pcm = slot.reserved_pcm.take();
         Ok(true)
