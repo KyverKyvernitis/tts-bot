@@ -11,7 +11,7 @@ import discord
 
 from utility.role_menu import role_select_placeholder
 
-from .names import RoleIndex, name_key, styled_name
+from .names import RoleIndex, is_games_panel, name_key, styled_name
 from .panels import PanelError, check_role, panels_from
 from .public import LAYOUT_VERSION, public_message, reserved_roles
 from .publish import fetch_menu
@@ -54,14 +54,15 @@ def _mirror(draft, old, new):
 
 async def _role(guild, index, panel, option, reserved, bindings, result):
     label = option["label"]
-    role = index.match(label, option["role_id"])
+    game = is_games_panel(panel)
+    role = index.match(label, option["role_id"], game=game)
     if role is not None:
         check_role(guild, role, reserved)
         if bindings.get(role.id, name_key(label)) != name_key(label):
             raise PanelError(f"{label} · o cargo já está em outra opção")
         if name_key(role.name) != name_key(label):
             raise PanelError(f"{label} · o cargo vinculado tem outro nome")
-    name = styled_name(label, panel["emoji"])
+    name = styled_name(role.name if game and role is not None else label, panel["emoji"], game=game)
     if role is None:
         role = await guild.create_role(name=name, permissions=discord.Permissions.none(), reason=REASON)
         result.created += 1

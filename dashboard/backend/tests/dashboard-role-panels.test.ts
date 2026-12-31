@@ -11,6 +11,8 @@ test("sete menus independentes usam os mesmos modelos do bot", () => {
   const presets = defaultRolePanels();
   assert.deepEqual(presets.map(p => p.options.length), [3, 12, 2, 5, 2, 2, 5]);
   assert.ok(presets.every(p => p.message.endsWith("?")));
+  assert.equal(presets[1].options[2].label, "⊱  ۫ ׅ ✧ Valorant");
+  assert.ok(presets[1].options.every(o => o.label.startsWith("⊱  ۫ ׅ ✧ ")));
   assert.equal(presets.find(p => p.id === "relationship")?.multiple, false);
   assert.deepEqual(presets.slice(-2).map(p => [p.id, p.multiple]), [["age", false], ["pings", true]]);
   assert.deepEqual(presets[5].options.map(o => o.label), ["˗ˏˋ🍼´ˎ˗ -18", "˗ˏˋ🥃´ˎ˗ +18"]);

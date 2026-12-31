@@ -13,10 +13,13 @@ from cogs.terminal_cmd import TerminalCommandCog
 
 MARRIED = "˗ˏˋ💍´ˎ˗ 𝖢𝖺𝗌𝖺𝖽𝗈 (𝖺)"
 SINGLE = "˗ˏˋ💚´ˎ˗ 𝖲𝗈𝗅𝗍𝖾𝗂𝗋𝗈"
+VALORANT = "⊱  ۫ ׅ ✧ Valorant"
+OLD_VALORANT = "˗ˏˋ🎮´ˎ˗ 𝖵𝖺𝗅𝗈𝗋𝖺𝗇𝗍"
 
 
 def test_exact_names_and_complete_aliases():
     for plain, expected in {
+        "Valorant": VALORANT,
         "Recepcionista": "˗ˏˋ👋´ˎ˗ 𝖱𝖾𝖼𝖾𝗉𝖼𝗂𝗈𝗇𝗂𝗌𝗍𝖺",
         "Bump": "˗ˏˋ🚀´ˎ˗ 𝖡𝗎𝗆𝗉",
         "Call": "˗ˏˋ📞´ˎ˗ 𝖢𝖺𝗅𝗅",
@@ -45,6 +48,15 @@ def test_exact_names_and_complete_aliases():
     assert styled_name("Café", "☕") == "˗ˏˋ☕´ˎ˗ 𝖢𝖺𝖿𝖾́"
     with pytest.raises(PanelError):
         styled_name("a" * 100, "👀")
+
+
+def test_game_decoration_is_only_removed_for_comparison():
+    assert name_key(OLD_VALORANT) == name_key(VALORANT) == name_key("⊱ ۫ ׅ ✧  VALORANT") == "valorant"
+    assert name_key("Staff " + VALORANT) != "valorant"
+    assert name_key(VALORANT + " BR") != "valorant"
+    assert styled_name(OLD_VALORANT, "🎮", game=True) == VALORANT
+    assert styled_name("˗ˏˋ🎮´ˎ˗ 𝖢𝖲2", "🎮", game=True) == "⊱  ۫ ׅ ✧ CS2"
+    assert styled_name("CS2", "🔔") == "˗ˏˋ🔔´ˎ˗ 𝖢𝖲2"
 
 
 def terminal(s, admin=True):
@@ -89,6 +101,133 @@ async def old_relationship(s):
     chosen = prepare(s.cog, s.guild, state, None, 10)
     await publish(s.cog, s.guild, state, chosen, True)
     return s.messages[500]
+
+
+@pytest.mark.asyncio
+async def test_existing_game_roles_are_reused_for_all_twelve_options():
+    s = make_server()
+    games = [
+        "Minecraft", "Roblox", "Valorant", "League of Legends", "Fortnite", "Grand Theft Auto",
+        "Dead by Daylight", "Wild Rift", "Overwatch", "Wuthering Waves", "Genshin Impact", "Marvel Rivals",
+    ]
+    originals = [await s.guild.create_role("⊱  ۫ ׅ ✧ " + name, discord.Permissions.none()) for name in games]
+    assert PRESETS[1]["options"] == [r.name for r in originals]
+    s.guild.create_role.reset_mock()
+    state = {"panels": panels_from([{**PRESETS[1], "options": games}]), "posts": {}}
+    await publish(s.cog, s.guild, state, prepare(s.cog, s.guild, state, "games", 10), False)
+    assert [(o.label, o.value) for o in published_select(s.messages[500]).options] == [
+        (r.name, str(r.id)) for r in originals
+    ]
+    assert "Reutilizados **12**" in await s.cog.sync_roles(s.guild)
+    s.guild.create_role.assert_not_called()
+    s.messages[500].edit.assert_not_called()
+    for role in originals:
+        role.edit.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_publish_checks_discord_before_creating_a_game_missing_from_cache():
+    s = make_server()
+    original = await s.guild.create_role("⊱ ۫ ׅ ✧ Valorant", discord.Permissions.none())
+    s.guild.roles.clear()  # O cargo só está na lista retornada por fetch_roles.
+    s.guild.create_role.reset_mock()
+    state = {"panels": panels_from([{**PRESETS[1], "options": [OLD_VALORANT, "CS2"]}]), "posts": {}}
+    chosen = prepare(s.cog, s.guild, state, "games", 10)
+    assert chosen[0]["options"][0] == {"label": VALORANT, "role_id": ""}
+    s.guild.fetch_roles.assert_not_called()
+    await publish(s.cog, s.guild, state, chosen, False)
+    s.guild.fetch_roles.assert_awaited_once()
+    s.guild.create_role.assert_awaited_once()
+    assert s.guild.create_role.await_args.kwargs["name"] == "⊱  ۫ ׅ ✧ CS2"
+    first, second = published_select(s.messages[500]).options
+    assert (first.label, first.value) == (original.name, str(original.id))
+    assert second.label == "⊱  ۫ ׅ ✧ CS2"
+    assert "Reutilizados **2**" in await s.cog.sync_roles(s.guild)
+    original.edit.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_sync_relinks_a_published_game_copy_to_the_original_id_once():
+    s = make_server()
+    copy = await s.guild.create_role(OLD_VALORANT, discord.Permissions.none())
+    state = {"panels": panels_from([{**PRESETS[1], "options": [OLD_VALORANT]}]), "posts": {}}
+    await publish(s.cog, s.guild, state, prepare(s.cog, s.guild, state, "games", 10), False)
+    msg = s.messages[500]
+    assert published_select(msg).options[0].value == str(copy.id)
+    original = await s.guild.create_role(VALORANT, discord.Permissions.none())
+    s.guild.create_role.reset_mock()
+    await s.cog.on_ready()
+    msg.edit.assert_not_called()
+    preview = prepare(s.cog, s.guild, s.cog.config(1), "games", 10)
+    expected = [{"label": VALORANT, "role_id": str(original.id)}]
+    assert preview[0]["options"] == expected
+    assert "Menus atualizados **1**" in await s.cog.sync_roles(s.guild)
+    after = s.cog.config(1)
+    assert after["posts"]["games"]["message_id"] == msg.id
+    assert after["panels"][0]["options"] == after["posts"]["games"]["panel"]["options"] == expected
+    option, = published_select(msg).options
+    assert (option.label, option.value) == (original.name, str(original.id))
+    member = Mock(spec=discord.Member, id=123, roles=[original])
+    interaction = NS(guild=s.guild, guild_id=1, channel_id=10, user=member, message=msg)
+    with pytest.raises(PanelError):
+        await msg.view.menu.apply(interaction, [str(copy.id)])
+    await msg.view.menu.apply(interaction, [option.value])
+    member.remove_roles.assert_awaited_once()
+    assert member.remove_roles.await_args.args == (original,)
+    member.add_roles.assert_not_called()
+    assert "Menus atualizados **0**" in await s.cog.sync_roles(s.guild)
+    msg.edit.assert_awaited_once()
+    s.guild.create_role.assert_not_called()
+    for role in (original, copy):
+        role.edit.assert_not_called()
+        role.delete.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_sync_renames_a_lone_legacy_game_in_place():
+    s = make_server()
+    legacy = await s.guild.create_role(OLD_VALORANT, discord.Permissions.none())
+    panel = {**PRESETS[1], "id": "custom", "options": [OLD_VALORANT]}
+    s.db.guild_cache[1]["self_roles"] = {"panels": [panel]}
+    s.guild.create_role.reset_mock()
+    assert "Renomeados **1**" in await s.cog.sync_roles(s.guild)
+    assert s.cog.config(1)["panels"][0]["options"] == [{"label": VALORANT, "role_id": str(legacy.id)}]
+    assert "Reutilizados **1**" in await s.cog.sync_roles(s.guild)
+    legacy.edit.assert_awaited_once()
+    s.guild.create_role.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_game_with_channel_access_cannot_be_substituted_or_copied():
+    s = make_server()
+    original = await s.guild.create_role(VALORANT, discord.Permissions.none())
+    s.channels[11].overwrites = {original: discord.PermissionOverwrite(view_channel=True)}
+    s.db.guild_cache[1]["self_roles"] = {"panels": [{**PRESETS[1], "options": [OLD_VALORANT]}]}
+    s.guild.create_role.reset_mock()
+    with pytest.raises(PanelError):
+        prepare(s.cog, s.guild, s.cog.config(1), "games", 10)
+    assert "Pendências" in await s.cog.sync_roles(s.guild)
+    assert not s.cog.config(1)["panels"][0]["options"][0]["role_id"]
+    original.edit.assert_not_called()
+    s.guild.create_role.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_two_original_game_roles_require_an_explicit_id():
+    s = make_server()
+    originals = [await s.guild.create_role(VALORANT, discord.Permissions.none()) for _ in range(2)]
+    s.db.guild_cache[1]["self_roles"] = {"panels": [{**PRESETS[1], "options": [OLD_VALORANT]}]}
+    s.guild.create_role.reset_mock()
+    with pytest.raises(PanelError, match="repetidos"):
+        prepare(s.cog, s.guild, s.cog.config(1), "games", 10)
+    assert "Pendências" in await s.cog.sync_roles(s.guild)
+    assert not s.cog.config(1)["panels"][0]["options"][0]["role_id"]
+    state = s.cog.config(1)
+    state["panels"][0]["options"][0]["role_id"] = str(originals[1].id)
+    await s.cog.save(1, state)
+    assert "Reutilizados **1**" in await s.cog.sync_roles(s.guild)
+    assert s.cog.config(1)["panels"][0]["options"][0]["role_id"] == str(originals[1].id)
+    s.guild.create_role.assert_not_called()
 
 
 @pytest.mark.asyncio
@@ -221,6 +360,8 @@ async def test_five_live_messages_receive_new_placeholders_and_two_separate_draf
     s = make_server()
     state = {"panels": panels_from(PRESETS[:5]), "posts": {}}
     await publish(s.cog, s.guild, state, prepare(s.cog, s.guild, state, None, 10), True)
+    s.guild.fetch_roles.assert_awaited_once()
+    s.guild.fetch_roles.reset_mock()
     raw = s.db.guild_cache[1]["self_roles"]
     raw.pop("preset_version")
     raw["panels"][1]["message"] = "Texto ainda não publicado"
