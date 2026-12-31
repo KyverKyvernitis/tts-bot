@@ -1,13 +1,17 @@
 from copy import deepcopy
 from types import SimpleNamespace as NS
+from unicodedata import normalize
 from unittest.mock import AsyncMock, Mock
 
 import discord
 import pytest
 from discord.http import handle_message_parameters
+from PIL import ImageDraw
 
 from cogs.color_roles import (
     ColorRolesCog,
+    _AddOptionButton,
+    _BlockSlotSelect,
     _ColorPublicPanelView,
     _ColorRoleLinkModal,
     _ColorSlotEditModal,
@@ -15,6 +19,7 @@ from cogs.color_roles import (
     _ColorUnifiedEditView,
     _ConfirmActionView,
     _deepcopy_default_config,
+    _RemoveOptionButton,
 )
 
 pytestmark = pytest.mark.asyncio
@@ -38,6 +43,7 @@ def assert_palette(view, filename):
     assert gallery["type"] == 12 and row["type"] == 1
     image, = gallery["items"]
     assert image["media"]["url"] == f"attachment://{filename}"
+    assert "description" not in image
     select, = row["components"]
     assert select["type"] == 3 and select["placeholder"] == PLACEHOLDER
 
@@ -69,7 +75,71 @@ async def test_each_existing_palette_has_only_one_persistent_select(colors):
         for position, option in enumerate(menu.options, 1):
             slot = str(index * 10 + position)
             assert option.value == slot
-            assert option.label == f"{position}. {config['slots'][slot]['name']}"
+            assert option.label == f"{slot}. {config['slots'][slot]['name']}"
+
+
+@pytest.mark.parametrize("panels", [
+    [list(range(1, 11)), list(range(11, 21)), list(range(21, 31))],
+    [[25, 4, 16], [11, 2], [30, 5, 7]],
+])
+async def test_numbering_matches_image_select_and_editor_without_changing_slot_ids(colors, panels, monkeypatch):
+    cog, config = colors
+    config["panel_layout"] = [{"id": str(i), "slots": slots} for i, slots in enumerate(panels)]
+    editor = _ColorUnifiedEditView(cog, guild_id=1, owner_id=7)
+    drawn = []
+    original = ImageDraw.ImageDraw.text
+
+    def record(draw, xy, text, **kwargs):
+        if kwargs.get("fill") != (0, 0, 0, 190) and text.endswith("."):
+            drawn.append((xy, normalize("NFKC", text)))
+        return original(draw, xy, text, **kwargs)
+
+    monkeypatch.setattr(ImageDraw.ImageDraw, "text", record)
+    start = 1
+    for index, slots in enumerate(panels, 1):
+        drawn.clear()
+        payload = cog._public_message_kwargs(1, index)
+        assert drawn == [
+            ((18 if offset % 2 == 0 else 465, 10 + offset // 2 * 65), f"{start + offset}.")
+            for offset in range(len(slots))
+        ]
+        editor.selected_slots[index] = slots[0]
+        for menu in (payload["view"].menu, _BlockSlotSelect(editor, index)):
+            assert [(o.label, o.value) for o in menu.options] == [
+                (f"{position}. {config['slots'][str(slot)]['name']}", str(slot))
+                for position, slot in enumerate(slots, start)
+            ]
+        assert f"**Opção:** {start}" in editor._slot_editor_lines(index)
+        for modal in (_ColorRoleLinkModal, _ColorSlotEditModal):
+            assert modal(editor, index, slots[0]).title.endswith(f"opção {start}")
+        start += len(slots)
+
+
+async def test_adding_and_removing_a_color_renumbers_only_affected_messages(colors):
+    cog, cfg = colors
+    cfg["panel_layout"] = [{"slots": [30, 5]}, {"slots": [7, 2]}, {"slots": [4]}]
+    cog.db.set_color_roles_config = AsyncMock(side_effect=lambda gid, updated: cfg.update(updated))
+    messages = {mid: NS(author=cog.bot.user, edit=AsyncMock()) for mid in cfg["message_ids"]}
+    channel = NS(fetch_message=AsyncMock(side_effect=messages.get))
+    cog.bot.get_channel = Mock(return_value=channel)
+    editor = _ColorUnifiedEditView(cog, guild_id=1, owner_id=7)
+    editor.active_block = 2
+    interaction = NS(user=NS(id=7), message=None, response=NS(
+        defer=AsyncMock(), is_done=lambda: True, send_message=AsyncMock(),
+    ))
+    for action, expected in [(_AddOptionButton, "6. Azul escuro"), (_RemoveOptionButton, "5. Azul escuro")]:
+        await action(editor, 2).callback(interaction)
+        if action is _RemoveOptionButton:
+            await interaction.response.send_message.await_args.kwargs["view"].action()
+        messages[101].edit.assert_not_awaited()
+        for mid in (102, 103):
+            messages[mid].edit.assert_awaited_once()
+            args = messages[mid].edit.await_args.kwargs
+            assert_palette(args["view"], args["attachments"][0].filename)
+            if mid == 103:
+                option, = args["view"].menu.options
+                assert (option.label, option.value) == (expected, "4")
+            messages[mid].edit.reset_mock()
 
 
 async def test_selection_uses_real_slot_after_reorder(colors):
@@ -106,6 +176,7 @@ async def test_upgrade_reuses_attachments_and_skips_other_messages(colors):
         101: message("color:pick:1:4"), 102: message("color:select:1:2", placeholder=PLACEHOLDER),
         103: message("color:pick:1:26", 88),
     }
+    messages[102].components[0].children[0].options = _ColorPublicPanelView(cog, 1, 2).menu.options
     channel = NS(fetch_message=AsyncMock(side_effect=messages.get))
     guild = NS(id=1, get_channel_or_thread=lambda _: channel)
     cog._make_block_image = Mock(side_effect=AssertionError("A migração não gera uma imagem"))
@@ -124,6 +195,38 @@ async def test_upgrade_reuses_attachments_and_skips_other_messages(colors):
             assert data.payload["attachments"][0]["id"] == msg.attachments[0].id
     messages[103].edit.assert_not_awaited()
     assert config["message_ids"] == [101, 102, 103]
+
+
+async def test_old_palettes_lose_alt_and_only_renumbered_images_are_replaced_once(colors):
+    cog, cfg = colors
+    messages = {}
+    for index, mid in enumerate(cfg["message_ids"], 1):
+        card, = _ColorPublicPanelView(cog, 1, index).to_components()
+        gallery, row = card["components"]
+        gallery["items"][0]["description"] = f"Paleta de cores {index}"
+        for number, option in enumerate(row["components"][0]["options"], 1):
+            option["label"] = f"{number}. {option['label'].split('. ', 1)[1]}"
+        messages[mid] = NS(id=mid, author=cog.bot.user, edit=AsyncMock(),
+                           components=[discord.components._component_factory(card)],
+                           attachments=[attachment(f"colors-{index}.png")])
+    channel = NS(fetch_message=AsyncMock(side_effect=messages.get))
+    guild = NS(id=1, get_channel_or_thread=lambda _: channel)
+    await cog._upgrade_color_selects(guild)
+    for index, msg in enumerate(messages.values(), 1):
+        msg.edit.assert_awaited_once()
+        args = msg.edit.await_args.kwargs
+        assert_palette(args["view"], f"colors-{index}.png")
+        first = args["view"].menu.options[0]
+        assert first.label.startswith(f"{1 + 10 * (index - 1)}. ")
+        with handle_message_parameters(**args) as data:
+            if index == 1:
+                assert args["attachments"] == msg.attachments and not data.files
+            else:
+                assert len(data.files) == 1 and data.files[0].filename == f"colors-{index}.png"
+        msg.components = [discord.components._component_factory(c) for c in args["view"].to_components()]
+    await ColorRolesCog(cog.bot)._upgrade_color_selects(guild)
+    for msg in messages.values():
+        msg.edit.assert_awaited_once()
 
 
 async def test_old_select_changes_only_its_view_on_reload(colors):
@@ -146,6 +249,8 @@ async def test_old_select_changes_only_its_view_on_reload(colors):
 
 async def test_color_switch_toggle_and_stale_panels(colors):
     cog, config = colors
+    config["panel_layout"] = [{"slots": [1, 3, 4]}, {"slots": [15, 2]}, {"slots": [30]}]
+    config["templates"]["switch"] = "{numero}. {cor_adicionada}"
     roles = []
     for rid, number in [(501, 1), (502, 15)]:
         role = Mock(id=rid, is_default=lambda: False)
@@ -163,6 +268,8 @@ async def test_color_switch_toggle_and_stale_panels(colors):
     await cog._handle_public_pick(interaction, 15)
     assert member.remove_roles.await_args.args == (roles[0],)
     assert member.add_roles.await_args.args == (roles[1],)
+    confirmation = interaction.followup.send.await_args.kwargs["view"]
+    assert confirmation.children[0].children[0].content == "4. rosa"
     assert cog.bot.dispatch.call_args.args[:2] == ("member_color_changed", member)
     member.roles = [roles[1]]
     await cog._handle_public_pick(interaction, 15)
@@ -172,6 +279,7 @@ async def test_color_switch_toggle_and_stale_panels(colors):
     interaction.message.id = 999
     await cog._handle_public_pick(interaction, 15)
     assert member.remove_roles.await_count == 2
+    assert interaction.followup.send.await_count == 4
     for call in interaction.followup.send.await_args_list:
         assert call.kwargs["ephemeral"]
         assert isinstance(call.kwargs["view"], discord.ui.LayoutView)
@@ -226,6 +334,9 @@ async def test_color_editor_and_confirmation_have_no_accents(colors):
     cog, _ = colors
     view = _ColorUnifiedEditView(cog, guild_id=1, owner_id=7)
     assert len(view.children) == 3
+    header, preview, _ = view.to_components()
+    assert header["components"][0]["content"].startswith("# Editor do painel de cores")
+    assert "description" not in preview["components"][1]["items"][0]
     for modal in (_ColorRoleLinkModal(view, 1, 1), _ColorSlotEditModal(view, 1, 1), _ColorTemplatesEditModal(view)):
         for field in modal.to_dict()["components"]:
             assert field["type"] == 18 and field["component"]["type"] == 4

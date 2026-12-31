@@ -115,7 +115,7 @@ async def test_reuses_decorated_role_over_old_plain_copy_and_edits_only_select_o
     assert state["panels"][0]["message"] == "Pergunta em rascunho"
     assert state["posts"]["relationship"]["panel"]["message"] == PRESETS[2]["message"]
     assert state["posts"]["relationship"]["message_id"] == 500
-    assert card_text(message.view) == "**💚 Qual é o seu status de relacionamento?**"
+    assert card_text(message.view) == "**Qual é o seu status de relacionamento?**"
     assert [o.label for o in message.view.menu.options] == [MARRIED, SINGLE]
     for option in message.view.menu.options:
         assert option.label == s.guild.get_role(int(option.value)).name
@@ -241,7 +241,7 @@ async def test_five_live_messages_receive_new_placeholders_and_two_separate_draf
     assert len(s.messages) == 5 and s.guild.create_role.await_count == 4
     assert raw["preset_version"] == 2
     assert raw["panels"][1]["message"] == "Texto ainda não publicado"
-    assert card_text(s.messages[501].view) == "**🎮 Quais jogos você joga?**"
+    assert card_text(s.messages[501].view) == "**Quais jogos você joga?**"
     age, pings = raw["panels"][-2:]
     assert age["options"] == [
         {"label": younger.name, "role_id": str(younger.id)},

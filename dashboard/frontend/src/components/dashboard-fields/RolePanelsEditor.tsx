@@ -50,7 +50,7 @@ export function RolePanelsEditor({ field, value, guild, onChange }: Props) {
   const used = new Set(panels.flatMap(p => p.options.map(o => o.role_id)).filter(Boolean));
   return <div className="osk-role-panels">
     <div className="osk-roles-line">
-      <SmartSelect ariaLabel="Categoria" value={panel.id} options={panels.map(p => ({ value: p.id, label: `${p.emoji} ${p.title}`.trim() || "Sem título" }))} onChange={setSelected} />
+      <SmartSelect ariaLabel="Categoria" value={panel.id} options={panels.map(p => ({ value: p.id, label: p.title.trim() || "Sem título" }))} onChange={setSelected} />
       <Order label="categoria" index={index} total={panels.length} move={d => { setSelected(panel.id); save(moved(panels, index, d)); }}
         remove={() => { if (window.confirm("Remover esta categoria do rascunho?")) save(panels.filter(p => p !== panel)); }} />
       <button type="button" onClick={add} disabled={panels.length >= 25}><Plus size={16} />Categoria</button>
@@ -62,7 +62,7 @@ export function RolePanelsEditor({ field, value, guild, onChange }: Props) {
         placeholder={panel.title} value={panel.message ?? ""} onChange={e => update({ message: e.target.value })} /></label>
     </div>
     <div className="osk-roles-preview" role="group" aria-label="Prévia no Discord">
-      <strong>{[panel.emoji, panel.message?.trim() || panel.title].filter(Boolean).join(" ")}</strong>
+      <strong>{panel.message?.trim() || panel.title}</strong>
       <SmartSelect ariaLabel="Prévia do menu de cargos" placeholder={roleSelectPlaceholder(panel.title)} value=""
         options={panel.options.map((option, i) => ({ value: String(i), label: option.label, disabled: true }))}
         onChange={() => undefined} />

@@ -15,7 +15,7 @@ from cogs.self_roles.panels import (
     editable_options,
     panels_from,
 )
-from cogs.self_roles.public import RoleCard
+from cogs.self_roles.public import LAYOUT_VERSION, RoleCard
 from cogs.self_roles.publish import prepare, publish, withdraw
 
 PLACEHOLDERS = {
@@ -170,7 +170,7 @@ async def test_publish_independent_channels_and_restore_with_draft(server):
     for msg, panel in zip(s.messages.values(), PRESETS, strict=True):
         menu = msg.view.menu
         assert isinstance(menu, discord.ui.Select) and menu.view is msg.view
-        assert card_text(msg.view) == f"**{panel['emoji']} {panel['message']}**"
+        assert card_text(msg.view) == f"**{panel['message']}**"
         assert published_select(msg).custom_id == menu.custom_id
         assert menu.placeholder == PLACEHOLDERS[panel["id"]]
         assert msg.view.is_persistent()
@@ -185,13 +185,13 @@ async def test_publish_independent_channels_and_restore_with_draft(server):
     restored = {call.kwargs["message_id"]: call.args[0].menu for call in s.bot.add_view.call_args_list}
     assert restored[501].custom_id == games.custom_id
     assert restored[501].placeholder == PLACEHOLDERS["games"]
-    assert card_text(s.messages[501].view) == "**🎮 Quais jogos você joga?**"
+    assert card_text(s.messages[501].view) == "**Quais jogos você joga?**"
     chosen = prepare(s.cog, s.guild, state, "games", 10)
     await publish(s.cog, s.guild, state, chosen, False)
     s.messages[501].edit.assert_awaited_once()
     updated = s.messages[501].edit.await_args.kwargs
     assert updated["view"].menu.placeholder == PLACEHOLDERS["games"]
-    assert card_text(updated["view"]) == "**🎮 Quem joga com você?**"
+    assert card_text(updated["view"]) == "**Quem joga com você?**"
     assert len(s.roles) == 31 and len(s.messages) == 7
     await withdraw(s.cog, s.guild, state, "games")
     assert "games" not in s.cog.config(1)["posts"]
@@ -242,7 +242,8 @@ async def test_only_published_safe_roles_can_be_assigned(server):
     del s.db.guild_cache[1]["forms"]
     member.add_roles.assert_not_awaited()
     member.remove_roles.assert_not_awaited()
-    assert "˗ˏˋ💚´ˎ˗ 𝖲𝗈𝗅𝗍𝖾𝗂𝗋𝗈" in await menu.apply(interaction, bad)
+    assert menu.options[1].label == "˗ˏˋ💚´ˎ˗ 𝖲𝗈𝗅𝗍𝖾𝗂𝗋𝗈"
+    assert await menu.apply(interaction, bad) is None
     assert member.add_roles.await_args.args == (second,)
     assert member.remove_roles.await_args.args == (first,)
     state["posts"]["relationship"]["version"] = "new"
@@ -396,7 +397,7 @@ async def test_upgrade_original_message_uses_published_options_and_preserves_dra
         assert data.payload["embeds"] == [] and data.payload["content"] is None
         assert data.payload["flags"] & (1 << 15)
         title, row = data.payload["components"][0]["components"]
-        assert title["content"] == "**🎮 Quais jogos você joga?**"
+        assert title["content"] == "**Quais jogos você joga?**"
         menu, = row["components"]
         assert menu["placeholder"] == PLACEHOLDERS["games"]
         assert menu["custom_id"] == old_menu.custom_id
@@ -419,10 +420,10 @@ async def test_upgrade_skips_foreign_or_replaced_menus_and_keeps_custom_categori
     s.messages[501].author = NS(id=2299)
     published_select(s.messages[502]).custom_id = "outro:menu"
     await s.cog.on_ready()
-    assert card_text(s.messages[500].view) == "**💬 Meus pronomes**"
+    assert card_text(s.messages[500].view) == "**Meus pronomes**"
     s.messages[501].edit.assert_not_awaited()
     s.messages[502].edit.assert_not_awaited()
-    assert card_text(s.messages[503].view) == "**👤 Qual é o seu gênero?**"
+    assert card_text(s.messages[503].view) == "**Qual é o seu gênero?**"
     assert "message" not in raw["posts"]["games"]["panel"]
 
 
@@ -436,7 +437,7 @@ async def test_card_is_identical_without_embed_permission_and_never_pings(server
     await publish(s.cog, s.guild, state, chosen, False)
     with handle_message_parameters(**s.channels[10].send.await_args.kwargs) as data:
         title, row = data.payload["components"][0]["components"]
-        assert title["content"] == "**🎮 Jogos @everyone**"
+        assert title["content"] == "**Jogos @everyone**"
         assert "content" not in data.payload
         assert not data.payload.get("embeds")
         assert data.payload["allowed_mentions"]["parse"] == []
@@ -444,7 +445,7 @@ async def test_card_is_identical_without_embed_permission_and_never_pings(server
     s.channels[10].permissions_for.return_value.embed_links = True
     await publish(s.cog, s.guild, state, chosen, False)
     assert s.messages[500].edit.await_args.kwargs["content"] is None
-    assert card_text(s.messages[500].view) == "**🎮 Jogos @everyone**"
+    assert card_text(s.messages[500].view) == "**Jogos @everyone**"
 
 
 def test_editable_message_limits_and_legacy_defaults():
@@ -477,8 +478,40 @@ async def test_admin_edits_the_message_separately_from_the_category_name(server)
     panel = s.cog.config(1)["panels"][0]
     assert panel["title"] == "Pronomes"
     assert panel["message"] == "Como posso te chamar?"
-    assert editor.categories.options[0].label == "💬 Pronomes"
+    assert editor.categories.options[0].label == "Pronomes"
     assert not s.messages and not s.roles
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("key", ["age", "pings"])
+async def test_role_changes_are_silent_and_errors_are_private(server, key):
+    s = server
+    state = s.cog.config(1)
+    await publish(s.cog, s.guild, state, prepare(s.cog, s.guild, state, key, 10), False)
+    msg = s.messages[500]
+    menu = msg.view.menu
+    role = s.guild.roles[0]
+    member = Mock(spec=discord.Member, id=123, roles=[])
+    menu._values = [str(role.id)]
+    for roles in ([], [role]):
+        member.roles = roles
+        response = NS(is_done=Mock(side_effect=[False, True]), defer=AsyncMock(), send_message=AsyncMock())
+        interaction = NS(guild=s.guild, guild_id=1, channel_id=10, user=member, message=msg,
+                         response=response, followup=NS(send=AsyncMock()))
+        await menu.callback(interaction)
+        response.defer.assert_awaited_once_with(thinking=False, ephemeral=False)
+        response.send_message.assert_not_awaited()
+        interaction.followup.send.assert_not_awaited()
+    member.add_roles.assert_awaited_once()
+    member.remove_roles.assert_awaited_once()
+    msg.edit.assert_not_awaited()
+
+    interaction.channel_id = 11
+    response.is_done.side_effect = [False, True]
+    await menu.callback(interaction)
+    interaction.followup.send.assert_awaited_once()
+    kwargs = interaction.followup.send.await_args.kwargs
+    assert kwargs["ephemeral"] and card_text(kwargs["view"]) == "Este menu foi atualizado"
 
 
 @pytest.mark.asyncio
@@ -540,6 +573,29 @@ async def test_all_linked_roles_fit_in_one_confirmation_with_realistic_ids(serve
 
 
 @pytest.mark.asyncio
+async def test_v2_upgrade_removes_only_the_heading_emoji(server):
+    s = server
+    state = s.cog.config(1)
+    await publish(s.cog, s.guild, state, prepare(s.cog, s.guild, state, "age", 10), False)
+    stored = s.db.guild_cache[1]["self_roles"]
+    stored["posts"]["age"]["layout"] = 2
+    stored["panels"][5]["message"] = "Texto em revisão"
+    msg = s.messages[500]
+    msg.components[0].children[0].content = "**🎂 Qual é a sua faixa etária?**"
+    menu = published_select(msg).to_dict()
+    s.guild.create_role.reset_mock()
+    await s.cog.on_ready()
+    await s.cog.on_ready()
+    msg.edit.assert_awaited_once()
+    assert card_text(msg.view) == "**Qual é a sua faixa etária?**"
+    assert published_select(msg).to_dict() == menu
+    assert stored["posts"]["age"]["layout"] == LAYOUT_VERSION
+    assert stored["panels"][5]["message"] == "Texto em revisão"
+    s.guild.create_role.assert_not_awaited()
+    s.guild.fetch_roles.assert_not_awaited()
+
+
+@pytest.mark.asyncio
 async def test_existing_embed_upgrades_in_place_once_without_syncing_roles(server):
     s = server
     state = s.cog.config(1)
@@ -562,9 +618,9 @@ async def test_existing_embed_upgrades_in_place_once_without_syncing_roles(serve
     msg.edit.assert_awaited_once()
     payload = msg.edit.await_args.kwargs
     assert payload["embeds"] == [] and payload["content"] is None
-    assert card_text(payload["view"]) == "**🎂 Qual é a sua faixa etária?**"
+    assert card_text(payload["view"]) == "**Qual é a sua faixa etária?**"
     assert payload["view"].menu.custom_id == old_id
-    assert stored["posts"]["age"]["layout"] == 2
+    assert stored["posts"]["age"]["layout"] == LAYOUT_VERSION
     assert stored["posts"]["age"]["message_id"] == msg.id
     s.guild.create_role.assert_not_called()
     s.guild.fetch_roles.assert_not_called()

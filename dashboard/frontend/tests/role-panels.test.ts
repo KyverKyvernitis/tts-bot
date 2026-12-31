@@ -26,9 +26,10 @@ test("o editor de registro mostra o canal, os vínculos e o tipo de seleção", 
       channels: [{ id: "123456789012345678", name: "registro", type: 0 }],
     },
   }));
-  assert.match(markup, /🎮 Jogos/);
+  assert.match(markup, />Jogos</);
   assert.match(markup, /Mensagem acima do menu/);
-  assert.match(markup, /🎮 Quais jogos você joga\?/);
+  assert.match(markup, /<strong>Quais jogos você joga\?<\/strong>/);
+  assert.doesNotMatch(markup, /🎮 (Jogos|Quais jogos)/);
   assert.match(markup, /❀﹒﹒𝘚𝘦𝘭𝘦𝘤𝘪𝘰𝘯𝘦 𝘴𝘦𝘶𝘴 𝘫𝘰𝘨𝘰𝘴/);
   assert.match(markup, /registro/);
   assert.match(markup, /@Minecraft/);
@@ -40,6 +41,25 @@ test("a prévia de cores mantém a paleta e pede a escolha da cor", () => {
   const html = renderToStaticMarkup(createElement(ColorRolesPanelPreview, { fields: [], draft: {} }));
   assert.match(html, /Imagem de opções do Painel 1/);
   assert.match(html, /❀﹒﹒𝘚𝘦𝘭𝘦𝘤𝘪𝘰𝘯𝘦 𝘴𝘶𝘢 𝘤𝘰𝘳/);
+});
+
+test("a prévia, o seletor e o editor contam as cores dos painéis anteriores", () => {
+  const preview = (editorId: string, selectedColorSlot: number, draft = {}) =>
+    renderToStaticMarkup(createElement(ColorRolesPanelPreview, {
+      fields: [], draft, editorId, selectedColorSlot, interactive: true,
+    }));
+  const third = preview("color-panel:panel-3", 21);
+  assert.match(third, /<b>21\.<\/b>/);
+  assert.match(third, /<b>30\.<\/b>/);
+  assert.match(third, />21\. Cor 21</);
+  const custom = preview("color-panel:b", 2, {
+    "color_roles.panel_layout": [{ id: "a", slots: [25, 4] }, { id: "b", slots: [11, 2, 9] }],
+    "color_roles.slots": { "2": { name: "Ouro" } },
+  });
+  assert.match(custom, /<b>3\.<\/b>/);
+  assert.match(custom, /<b>4\.<\/b><span>Ouro</);
+  assert.match(custom, />4\. Ouro</);
+  assert.match(custom, />Opção 4</);
 });
 
 test("Registro aparece separado da configuração de cores", () => {

@@ -12,7 +12,7 @@ from utility.role_menu import notice
 from .editor import Editor
 from .names import registration_drafts
 from .panels import panel_message
-from .public import RoleCard, public_message
+from .public import LAYOUT_VERSION, RoleCard, public_message
 from .publish import fetch_menu
 from .sync import synchronize
 
@@ -63,12 +63,12 @@ class SelfRoles(commands.Cog):
         for post in stored.get("posts", {}).values():
             try:
                 panel = post["panel"]
-                if post.get("layout") == 2 and "message" in panel:
+                if post.get("layout") == LAYOUT_VERSION and "message" in panel:
                     continue
                 message, _ = await fetch_menu(self, guild, post)
                 await message.edit(**public_message(self, guild.id, post, editing=True))
                 panel["message"] = panel_message(panel)
-                post["layout"] = 2
+                post["layout"] = LAYOUT_VERSION
                 changed = True
             except (discord.HTTPException, KeyError, TypeError, ValueError) as exc:
                 log.warning("Não consegui atualizar o registro em %s: %s", guild.id, exc)

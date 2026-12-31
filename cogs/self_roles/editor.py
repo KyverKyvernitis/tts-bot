@@ -14,7 +14,6 @@ from .panels import (
     MAX_MESSAGE,
     MAX_PANELS,
     PanelError,
-    caption,
     check_role,
     editable_options,
     heading,
@@ -196,7 +195,7 @@ class Editor(ControlCard):
     def payload(self):
         panels, panel = self.state["panels"], self.panel
         self.categories.options = [
-            discord.SelectOption(label=caption(p), value=p["id"], default=p["id"] == self.key) for p in panels
+            discord.SelectOption(label=p["title"], value=p["id"], default=p["id"] == self.key) for p in panels
         ]
         self.up.disabled = self.key == panels[0]["id"]
         self.down.disabled = self.key == panels[-1]["id"]
@@ -215,7 +214,7 @@ class Editor(ControlCard):
         channel = panel["channel_id"] or str(self.ctx.channel.id)
         labels = " · ".join(o["label"] for o in panel["options"])
         status = "Publicada" if self.state["posts"].get(self.key, {}).get("panel") == panel else "Rascunho"
-        content = f"**{caption(panel)}** · <#{channel}> · {status}\n"
+        content = f"**{panel['title']}** · <#{channel}> · {status}\n"
         if panel["message"]:
             content += panel["message"] + "\n"
         content += labels[:1600]
@@ -337,9 +336,9 @@ class Editor(ControlCard):
             prompt = "Publicar? Os cargos com + serão criados" if missing else "Publicar?"
             text = "\n\n".join([prompt, *lines])
         elif action == "withdraw" and self.key in state["posts"]:
-            text = f"Retirar {caption(self.panel)} do canal?"
+            text = f"Retirar {self.panel['title']} do canal?"
         elif action == "delete" and len(state["panels"]) > 1:
-            text = f"Excluir {caption(self.panel)} e retirar a mensagem do canal?"
+            text = f"Excluir {self.panel['title']} e retirar a mensagem do canal?"
         else:
             return await notify(interaction, "Ação indisponível")
         confirmation = Confirm(self, action, state, chosen, text)
