@@ -49,7 +49,7 @@ def _resolve_roles(cog, guild, config, chosen, roles, *, publish_all):
         game = is_games_panel(panel)
         for option in panel["options"]:
             linked = option["role_id"]
-            if linked and not game:
+            if linked and not game and panel["id"] != "pronouns":
                 role = guild.get_role(int(linked))
             else:
                 role = index.match(option["label"], linked, game=game)
@@ -101,11 +101,11 @@ async def withdraw(cog, guild, config, key):
 async def publish(cog, guild, config, chosen, publish_all):
     posts = config.setdefault("posts", {})
     # O cache pode estar incompleto ou um cargo pode ter aparecido após a prévia.
-    missing_games = any(
-        is_games_panel(panel) and any(not o["role_id"] for o in panel["options"])
+    check_missing = any(
+        (is_games_panel(panel) or panel["id"] == "pronouns") and any(not o["role_id"] for o in panel["options"])
         for panel in chosen
     )
-    roles = await guild.fetch_roles() if missing_games else guild.roles
+    roles = await guild.fetch_roles() if check_missing else guild.roles
     _resolve_roles(cog, guild, config, chosen, roles, publish_all=publish_all)
 
     # O rascunho pode mudar no site durante a criação de vários cargos.

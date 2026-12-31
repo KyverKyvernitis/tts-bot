@@ -8,6 +8,7 @@ from test_self_roles import PLACEHOLDERS, card_text, make_server, published_sele
 
 from cogs.self_roles.names import name_key, styled_name
 from cogs.self_roles.panels import PRESETS, PanelError, panels_from
+from cogs.self_roles.public import LAYOUT_VERSION, public_message
 from cogs.self_roles.publish import prepare, publish
 from cogs.terminal_cmd import TerminalCommandCog
 
@@ -15,10 +16,14 @@ MARRIED = "˗ˏˋ💍´ˎ˗ 𝖢𝖺𝗌𝖺𝖽𝗈 (𝖺)"
 SINGLE = "˗ˏˋ💚´ˎ˗ 𝖲𝗈𝗅𝗍𝖾𝗂𝗋𝗈"
 VALORANT = "⊱  ۫ ׅ ✧ Valorant"
 OLD_VALORANT = "˗ˏˋ🎮´ˎ˗ 𝖵𝖺𝗅𝗈𝗋𝖺𝗇𝗍"
+PRONOUNS = ["˗ˏˋ🌹´ˎ˗ 𝖤𝗅𝖾/𝖽𝖾𝗅𝖾", "˗ˏˋ🌷´ˎ˗ 𝖤𝗅𝖺/𝖽𝖾𝗅𝖺"]
+ANY_PRONOUN = "˗ˏˋ💬´ˎ˗ 𝖰𝗎𝖺𝗅𝗊𝗎𝖾𝗋 𝗉𝗋𝗈𝗇𝗈𝗆𝖾"
 
 
 def test_exact_names_and_complete_aliases():
     for plain, expected in {
+        "Ele/dele": PRONOUNS[0],
+        "Ela/dela": PRONOUNS[1],
         "Valorant": VALORANT,
         "Recepcionista": "˗ˏˋ👋´ˎ˗ 𝖱𝖾𝖼𝖾𝗉𝖼𝗂𝗈𝗇𝗂𝗌𝗍𝖺",
         "Bump": "˗ˏˋ🚀´ˎ˗ 𝖡𝗎𝗆𝗉",
@@ -101,6 +106,102 @@ async def old_relationship(s):
     chosen = prepare(s.cog, s.guild, state, None, 10)
     await publish(s.cog, s.guild, state, chosen, True)
     return s.messages[500]
+
+
+async def old_pronouns(s):
+    labels = [PRONOUNS[0].replace("🌹", "💬"), PRONOUNS[1].replace("🌷", "💬"), ANY_PRONOUN]
+    roles = [await s.guild.create_role(label, discord.Permissions.none()) for label in labels]
+    options = [{"label": r.name, "role_id": str(r.id)} for r in roles]
+    panel = {**PRESETS[0], "channel_id": "10", "options": options}
+    post = {"panel": panel, "version": "old", "layout": LAYOUT_VERSION, "message_id": 500}
+    draft = deepcopy(panel)
+    draft["message"] = "Pergunta em revisão"
+    s.db.guild_cache[1]["self_roles"] = {"panels": [draft], "preset_version": 2, "posts": {"pronouns": post}}
+    await s.channels[10].send(**public_message(s.cog, 1, post))
+    s.guild.create_role.reset_mock()
+    return roles
+
+
+@pytest.mark.asyncio
+async def test_pronouns_upgrade_only_removes_the_old_option_until_manual_sync():
+    s = make_server()
+    first, second, retired = await old_pronouns(s)
+    msg = s.messages[500]
+    custom_id = published_select(msg).custom_id
+    await s.cog.on_ready()
+    await s.cog.on_ready()
+    msg.edit.assert_awaited_once()
+    menu = published_select(msg)
+    assert menu.custom_id == custom_id and menu.max_values == 2
+    assert [o.value for o in menu.options] == [str(first.id), str(second.id)]
+    s.guild.fetch_roles.assert_not_called()
+    for role in (first, second, retired):
+        role.edit.assert_not_called()
+        role.delete.assert_not_called()
+    member = Mock(spec=discord.Member, id=123, roles=[retired])
+    interaction = NS(user=member, guild=s.guild, guild_id=1, channel_id=10, message=msg)
+    with pytest.raises(PanelError):
+        await msg.view.menu.apply(interaction, [str(retired.id)])
+    member.remove_roles.assert_not_called()
+    member.add_roles.assert_not_called()
+    assert "Renomeados **2**" in await s.cog.sync_roles(s.guild)
+    assert [first.name, second.name] == PRONOUNS
+    assert [o.label for o in published_select(msg).options] == PRONOUNS
+    assert [o.value for o in published_select(msg).options] == [str(first.id), str(second.id)]
+    assert "Menus atualizados **0**" in await s.cog.sync_roles(s.guild)
+    s.guild.create_role.assert_not_called()
+    retired.edit.assert_not_called()
+    retired.delete.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_sync_prefers_the_original_flower_roles_even_before_the_menu_upgrade():
+    s = make_server()
+    copies = await old_pronouns(s)
+    originals = [await s.guild.create_role(label, discord.Permissions.none()) for label in PRONOUNS]
+    s.guild.create_role.reset_mock()
+    expected = [{"label": r.name, "role_id": str(r.id)} for r in originals]
+    assert prepare(s.cog, s.guild, s.cog.config(1), "pronouns", 10)[0]["options"] == expected
+    assert "Reutilizados **2**" in await s.cog.sync_roles(s.guild)
+    stored = s.db.guild_cache[1]["self_roles"]
+    assert stored["panels"][0]["options"] == stored["posts"]["pronouns"]["panel"]["options"] == expected
+    assert stored["panels"][0]["message"] == "Pergunta em revisão"
+    msg = s.messages[500]
+    assert card_text(msg.view) == "**Quais são seus pronomes?**"
+    assert [(o.label, o.value) for o in published_select(msg).options] == [(r.name, str(r.id)) for r in originals]
+    await s.cog.on_ready()
+    await s.cog.sync_roles(s.guild)
+    msg.edit.assert_awaited_once()
+    s.guild.create_role.assert_not_called()
+    for role in copies + originals:
+        role.edit.assert_not_called()
+        role.delete.assert_not_called()
+
+
+def test_plain_pronoun_draft_keeps_custom_options_order_and_other_panels():
+    s = make_server()
+    panel = {**PRESETS[0], "options": ["Ela/dela", "Qualquer pronome", "Ele/dele", "Elu/delu"]}
+    custom = {**panel, "id": "custom"}
+    s.db.guild_cache[1]["self_roles"] = {"panels": [panel, custom], "preset_version": 2}
+    first, second = s.cog.config(1)["panels"]
+    assert [o["label"] for o in first["options"]] == [PRONOUNS[1], PRONOUNS[0], "Elu/delu"]
+    assert [o["label"] for o in second["options"]] == custom["options"]
+
+
+@pytest.mark.asyncio
+async def test_sync_persists_removal_even_if_both_flowers_are_already_linked():
+    s = make_server()
+    labels = [*PRONOUNS, "Qualquer pronome"]
+    roles = [await s.guild.create_role(label, discord.Permissions.none()) for label in labels]
+    options = [{"label": r.name, "role_id": str(r.id)} for r in roles]
+    s.db.guild_cache[1]["self_roles"] = {"panels": [{**PRESETS[0], "options": options}], "preset_version": 2}
+    s.guild.create_role.reset_mock()
+    await s.cog.sync_roles(s.guild)
+    assert s.db.guild_cache[1]["self_roles"]["panels"][0]["options"] == options[:2]
+    s.guild.create_role.assert_not_called()
+    for role in roles:
+        role.edit.assert_not_called()
+        role.delete.assert_not_called()
 
 
 @pytest.mark.asyncio
@@ -276,13 +377,13 @@ async def test_drafts_bind_missing_roles_and_publish_without_duplicates():
     old = await s.guild.create_role("Hétero", discord.Permissions.none())
     s.guild.create_role.reset_mock()
     await s.cog.sync_roles(s.guild)
-    assert not s.messages and s.guild.create_role.await_count == 30
+    assert not s.messages and s.guild.create_role.await_count == 29
     assert all(call.kwargs["permissions"].value == 0 for call in s.guild.create_role.await_args_list)
     state = s.cog.config(1)
     assert state["panels"][4]["options"][0] == {"label": old.name, "role_id": str(old.id)}
     await publish(s.cog, s.guild, state, prepare(s.cog, s.guild, state, None, 10), True)
     await s.cog.sync_roles(s.guild)
-    assert len(s.roles) == 31 and len(s.messages) == 7
+    assert len(s.roles) == 30 and len(s.messages) == 7
     for msg in s.messages.values():
         assert all(o.label == s.guild.get_role(int(o.value)).name for o in msg.view.menu.options)
         msg.edit.assert_not_called()
@@ -402,7 +503,7 @@ async def test_five_live_messages_receive_new_placeholders_and_two_separate_draf
     assert s.guild.create_role.await_count == 4
     state = s.cog.config(1)
     await publish(s.cog, s.guild, state, prepare(s.cog, s.guild, state, None, 10), True)
-    assert len(s.messages) == 7 and len(s.roles) == 31
+    assert len(s.messages) == 7 and len(s.roles) == 30
     for mid, key, limit in [(505, "age", 1), (506, "pings", 5)]:
         menu = s.messages[mid].view.menu
         assert menu.placeholder == PLACEHOLDERS[key] and menu.max_values == limit

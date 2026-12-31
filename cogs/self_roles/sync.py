@@ -11,7 +11,7 @@ import discord
 
 from utility.role_menu import role_select_placeholder
 
-from .names import RoleIndex, is_games_panel, name_key, styled_name
+from .names import RoleIndex, is_games_panel, name_key, styled_name, update_pronouns
 from .panels import PanelError, check_role, panels_from
 from .public import LAYOUT_VERSION, public_message, reserved_roles
 from .publish import fetch_menu
@@ -79,7 +79,8 @@ async def synchronize(cog, guild):
         return "Preciso da permissão Gerenciar cargos"
     await cog.db.reload_guild_cache(guild.id)
     state = cog.config(guild.id)
-    previous = deepcopy(state["panels"])
+    # O editor já filtra a opção antiga. Compare com o rascunho salvo para persistir a remoção.
+    previous = cog.db.get_self_roles_config(guild.id).get("panels")
     index = RoleIndex(await guild.fetch_roles())
     reserved = reserved_roles(cog.db, guild)
 
@@ -87,7 +88,7 @@ async def synchronize(cog, guild):
     posts = state["posts"]
     # A publicação é a fonte das opções ativas. Um rascunho não pode alterar
     # seleções, canais ou textos que já estejam no Discord.
-    sources = {**drafts, **{key: post["panel"] for key, post in posts.items()}}
+    sources = {**drafts, **{key: update_pronouns(post["panel"]) for key, post in posts.items()}}
     counts = Counter(name_key(o["label"]) for p in sources.values() for o in p["options"])
     bindings = {
         int(o["role_id"]): name_key(o["label"])
@@ -140,7 +141,7 @@ async def synchronize(cog, guild):
 
     if previous != state["panels"]:
         await cog.db.reload_guild_cache(guild.id)
-        if cog.config(guild.id)["panels"] != previous:
+        if cog.db.get_self_roles_config(guild.id).get("panels") != previous:
             result.issues.append("O rascunho foi editado durante a sincronização e foi preservado")
         else:
             try:

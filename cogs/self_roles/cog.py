@@ -10,7 +10,7 @@ from discord.ext import commands
 from utility.role_menu import notice
 
 from .editor import Editor
-from .names import registration_drafts
+from .names import registration_drafts, update_pronouns
 from .panels import panel_message
 from .public import LAYOUT_VERSION, RoleCard, public_message
 from .publish import fetch_menu
@@ -62,13 +62,14 @@ class SelfRoles(commands.Cog):
         changed = False
         for post in stored.get("posts", {}).values():
             try:
-                panel = post["panel"]
-                if post.get("layout") == LAYOUT_VERSION and "message" in panel:
+                panel = update_pronouns(post["panel"])
+                if post.get("layout") == LAYOUT_VERSION and "message" in panel and panel == post["panel"]:
                     continue
                 message, _ = await fetch_menu(self, guild, post)
-                await message.edit(**public_message(self, guild.id, post, editing=True))
-                panel["message"] = panel_message(panel)
-                post["layout"] = LAYOUT_VERSION
+                panel = {**panel, "message": panel_message(panel)}
+                updated = {**post, "panel": panel, "layout": LAYOUT_VERSION}
+                await message.edit(**public_message(self, guild.id, updated, editing=True))
+                post.update(updated)
                 changed = True
             except (discord.HTTPException, KeyError, TypeError, ValueError) as exc:
                 log.warning("Não consegui atualizar o registro em %s: %s", guild.id, exc)
