@@ -77,12 +77,8 @@ def panels_from(raw: list[dict]) -> list[dict]:
     return result
 
 
-def caption(panel: dict) -> str:
-    return f"{panel['emoji']} {panel['title']}".strip()
-
-
 def heading(panel: dict) -> str:
-    return f"{panel['emoji']} {panel_message(panel) or panel['title']}".strip()
+    return panel_message(panel) or panel["title"]
 
 
 def editable_options(text: str, previous: list[dict]) -> list[dict]:

@@ -13,7 +13,7 @@ from utility.role_menu import role_select_placeholder
 
 from .names import RoleIndex, name_key, styled_name
 from .panels import PanelError, check_role, panels_from
-from .public import public_message, reserved_roles
+from .public import LAYOUT_VERSION, public_message, reserved_roles
 from .publish import fetch_menu
 
 log = logging.getLogger(__name__)
@@ -118,9 +118,9 @@ async def synchronize(cog, guild):
                 result.issues.append(f"{label} · falha ao atualizar o cargo")
 
         if post:
-            updated = {**post, "panel": panel, "layout": 2}
+            updated = {**post, "panel": panel, "layout": LAYOUT_VERSION}
             expected = [(o["label"], o["role_id"]) for o in panel["options"]]
-            if (post.get("layout") != 2 or menu.placeholder != role_select_placeholder(panel["title"])
+            if (post.get("layout") != LAYOUT_VERSION or menu.placeholder != role_select_placeholder(panel["title"])
                     or [(o.label, o.value) for o in menu.options] != expected):
                 try:
                     await message.edit(**public_message(cog, guild.id, updated, editing=True))

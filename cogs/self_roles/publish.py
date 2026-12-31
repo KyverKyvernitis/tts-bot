@@ -9,7 +9,7 @@ from utility.role_menu import walk_components
 
 from .names import RoleIndex, name_key
 from .panels import PanelError, check_role, panels_from
-from .public import menu_id, public_message, reserved_roles
+from .public import LAYOUT_VERSION, menu_id, public_message, reserved_roles
 
 
 def target_channel(guild, channel_id):
@@ -132,7 +132,7 @@ async def publish(cog, guild, config, chosen, publish_all):
         channel = target_channel(guild, panel["channel_id"])
         old = posts.get(key)
         message = await fetch_owned(cog, guild, old) if old else None
-        post = {"panel": deepcopy(panel), "version": uuid4().hex[:12], "layout": 2}
+        post = {"panel": deepcopy(panel), "version": uuid4().hex[:12], "layout": LAYOUT_VERSION}
         if message and message.channel.id == channel.id and message.id > last_by_channel.get(channel.id, 0):
             await message.edit(**public_message(cog, guild.id, post, editing=True))
         else:

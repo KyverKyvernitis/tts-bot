@@ -140,11 +140,21 @@ def _next_unused_slot(panel_layout: list[dict[str, Any]]) -> int | None:
     return next((number for number in range(1, 31) if number not in used), None)
 
 
-def _panel_slots(config: dict[str, Any], block_index: int) -> list[int]:
+def _panel_positions(config: dict[str, Any], block_index: int) -> dict[int, int]:
+    """A numeração segue a ordem dos painéis. Cada slot mantém seu vínculo com o cargo."""
     layout = _normalize_panel_layout(config.get("panel_layout"), fallback_count=int(config.get("panel_count") or COLOR_BLOCK_COUNT))
-    if not (1 <= int(block_index) <= len(layout)):
-        return []
-    return [int(number) for number in layout[int(block_index) - 1].get("slots") or []]
+    if not 1 <= block_index <= len(layout):
+        return {}
+    start = 1 + sum(len(panel["slots"]) for panel in layout[:block_index - 1])
+    return {slot: position for position, slot in enumerate(layout[block_index - 1]["slots"], start=start)}
+
+
+def _color_options(config: dict[str, Any], block_index: int, selected: int | None = None) -> list[discord.SelectOption]:
+    options = []
+    for number, position in _panel_positions(config, block_index).items():
+        name = str(config["slots"][str(number)]["name"]).strip() or f"Cor {position}"
+        options.append(discord.SelectOption(label=f"{position}. {name}"[:100], value=str(number), default=selected == number))
+    return options
 
 
 def _clean_hex(value: str | None, fallback: str) -> str:
@@ -409,8 +419,7 @@ class _ColorTemplatesEditModal(discord.ui.Modal):
 
 class _ColorSlotEditModal(discord.ui.Modal):
     def __init__(self, view: "_ColorUnifiedEditView", block_index: int, slot_number: int):
-        panel_slots = view.cog._get_panel_slot_numbers(view.guild_id, block_index)
-        position = panel_slots.index(int(slot_number)) + 1 if int(slot_number) in panel_slots else 1
+        position = view.option_number(block_index, slot_number)
         super().__init__(title=f"Editar nome • opção {position}")
         self.view_ref = view
         self.block_index = int(block_index)
@@ -437,7 +446,8 @@ class _ColorSlotEditModal(discord.ui.Modal):
 
 class _ColorRoleLinkModal(discord.ui.Modal):
     def __init__(self, view: "_ColorUnifiedEditView", block_index: int, slot_number: int):
-        super().__init__(title=f"Vincular cargo • slot {slot_number}")
+        position = view.option_number(block_index, slot_number)
+        super().__init__(title=f"Vincular cargo • opção {position}")
         self.view_ref = view
         self.block_index = int(block_index)
         self.slot_number = int(slot_number)
@@ -487,11 +497,7 @@ class _ColorRoleLinkModal(discord.ui.Modal):
 class _ColorPickerSelect(discord.ui.Select):
     def __init__(self, cog: "ColorRolesCog", guild_id: int, block_index: int):
         cfg = cog._get_config(guild_id)
-        options = []
-        # O número impresso recomeça em cada imagem. O valor é o slot da paleta inteira.
-        for position, number in enumerate(_panel_slots(cfg, block_index), start=1):
-            name = str(cfg["slots"][str(number)]["name"]).strip() or f"Cor {position}"
-            options.append(discord.SelectOption(label=f"{position}. {name}"[:100], value=str(number)))
+        options = _color_options(cfg, block_index)
         super().__init__(
             custom_id=f"color:select:{guild_id}:{block_index}",
             placeholder=COLOR_SELECT_PLACEHOLDER,
@@ -515,9 +521,7 @@ class _ColorPublicPanelView(discord.ui.LayoutView):
         filename = filename or f"colors-{block_index}.png"
         self.menu = _ColorPickerSelect(cog, guild_id, block_index)
         self.add_item(discord.ui.Container(
-            discord.ui.MediaGallery(discord.MediaGalleryItem(
-                f"attachment://{filename}", description=f"Paleta de cores {block_index}",
-            )),
+            discord.ui.MediaGallery(discord.MediaGalleryItem(f"attachment://{filename}")),
             discord.ui.ActionRow(self.menu),
         ))
 
@@ -702,12 +706,7 @@ class _BlockSlotSelect(discord.ui.Select):
     def __init__(self, view: "_ColorUnifiedEditView", block_index: int):
         self.view_ref = view
         self.block_index = int(block_index)
-        slot_numbers = view.cog._get_panel_slot_numbers(view.guild_id, block_index)
-        current = view.selected_slots.get(block_index, slot_numbers[0] if slot_numbers else 1)
-        options = []
-        for position, slot_number in enumerate(slot_numbers, start=1):
-            slot = view.cog._get_slot_config(view.guild_id, slot_number)
-            options.append(discord.SelectOption(label=f"{position}. {slot.get('name')}", value=str(slot_number), default=current == slot_number))
+        options = _color_options(view.cog._get_config(view.guild_id), block_index, view.selected_slot_for(block_index))
         super().__init__(placeholder="Escolha a opção deste painel", options=options or [discord.SelectOption(label="Sem opções", value="0")], min_values=1, max_values=1, disabled=not bool(options))
 
     async def callback(self, interaction: discord.Interaction):
@@ -871,10 +870,8 @@ class _AddOptionButton(discord.ui.Button):
             await interaction.response.send_message(ephemeral=True, **notice("Esse painel já tem 10 opções ou não há outro slot disponível."))
             return
         self.view_ref.selected_slots[self.block_index] = int(slot_number)
-        await self.view_ref.cog._refresh_public_panel_messages(
-            self.view_ref.guild_id,
-            block_indices=[self.block_index],
-        )
+        await interaction.response.defer()
+        await self.view_ref.cog._refresh_from_panel(self.view_ref.guild_id, self.block_index)
         await self.view_ref.refresh_editor_message(interaction)
 
 
@@ -902,10 +899,7 @@ class _RemoveOptionButton(discord.ui.Button):
             )
             if next_slot is not None:
                 self.view_ref.selected_slots[self.block_index] = int(next_slot)
-            await self.view_ref.cog._refresh_public_panel_messages(
-                self.view_ref.guild_id,
-                block_indices=[self.block_index],
-            )
+                await self.view_ref.cog._refresh_from_panel(self.view_ref.guild_id, self.block_index)
             await self.view_ref.force_refresh_from_background()
 
         await interaction.response.send_message(
@@ -996,6 +990,9 @@ class _ColorUnifiedEditView(discord.ui.LayoutView):
             self.selected_slots[block_index] = current
         return current
 
+    def option_number(self, block_index: int, slot_number: int) -> int:
+        return _panel_positions(self.cog._get_config(self.guild_id), block_index).get(slot_number, 1)
+
     def _editor_preview_files(self) -> list[discord.File]:
         active = self.active_block
         if not _message_supports_slots(active):
@@ -1025,7 +1022,7 @@ class _ColorUnifiedEditView(discord.ui.LayoutView):
 
     def _header_lines(self) -> list[str]:
         return [
-            "# 🎨 Editor do painel de cores",
+            "# Editor do painel de cores",
             f"Painel ativo: {_message_label(self.active_block)}",
         ]
 
@@ -1038,7 +1035,6 @@ class _ColorUnifiedEditView(discord.ui.LayoutView):
         ]
 
     def _slot_editor_lines(self, block_index: int) -> list[str]:
-        panel_slots = self.cog._get_panel_slot_numbers(self.guild_id, block_index)
         selected_slot = self.selected_slot_for(block_index)
         slot = self.cog._get_slot_config(self.guild_id, selected_slot)
         role_id = int(slot.get("role_id") or 0)
@@ -1047,7 +1043,7 @@ class _ColorUnifiedEditView(discord.ui.LayoutView):
         managed_text = "sim" if managed else "não"
         return [
             f"## Painel {block_index}",
-            f"**Opção:** {(panel_slots.index(selected_slot) + 1) if selected_slot in panel_slots else 1}",
+            f"**Opção:** {self.option_number(block_index, selected_slot)}",
             f"**Nome:** {slot.get('name')}",
             f"**Cargo:** {role_repr}",
             f"**Cor:** {self.cog._slot_effective_hex(self.guild_id, slot)}",
@@ -1073,12 +1069,7 @@ class _ColorUnifiedEditView(discord.ui.LayoutView):
         block_children: list[discord.ui.Item[Any]] = [discord.ui.TextDisplay("\n".join(self._block_lines(active)))]
         if _message_supports_slots(active):
             block_children.append(
-                discord.ui.MediaGallery(
-                    discord.MediaGalleryItem(
-                        f"attachment://colors-editor-{active}.png",
-                        description=f"Prévia do Painel {active}",
-                    )
-                )
+                discord.ui.MediaGallery(discord.MediaGalleryItem(f"attachment://colors-editor-{active}.png"))
             )
         self.add_item(discord.ui.Container(*block_children))
 
@@ -1131,8 +1122,7 @@ class ColorRolesCog(commands.Cog):
         for guild in self.bot.guilds:
             await self._upgrade_color_selects(guild)
 
-    async def _reuse_palette(self, message: discord.Message, guild_id: int, index: int):
-        # O anexo já pertence à mensagem. Reutilizar seu ID evita reenvio ou recriação do PNG.
+    async def _update_palette(self, message: discord.Message, guild_id: int, index: int, *, redraw: bool = False):
         images = [a for a in message.attachments if a.filename.lower().endswith(".png")]
         image = next((a for a in images if a.filename == f"colors-{index}.png"), None)
         if image is None:
@@ -1141,11 +1131,15 @@ class ColorRolesCog(commands.Cog):
                 return None
             image = images[0]
         view = _ColorPublicPanelView(self, guild_id, index, filename=image.filename)
-        await message.edit(view=view, content=None, embeds=[], attachments=message.attachments)
+        attachments = message.attachments
+        if redraw:
+            file = self._make_block_image(guild_id, index, filename=image.filename)
+            attachments = [a for a in attachments if a.id != image.id] + [file]
+        await message.edit(view=view, content=None, embeds=[], attachments=attachments)
         return view
 
     async def _upgrade_color_selects(self, guild: discord.Guild):
-        """Troca só os componentes das publicações antigas, sem reenviar anexos."""
+        """Atualiza cada publicação no lugar e preserva o PNG quando as opções já conferem."""
         cfg = self._get_config(guild.id)
         channel = guild.get_channel_or_thread(cfg["channel_id"])
         if not channel or not self.bot.user:
@@ -1163,16 +1157,21 @@ class ColorRolesCog(commands.Cog):
                 old_buttons = any(str(getattr(c, "custom_id", "")).startswith(f"color:pick:{guild.id}:") for c in children)
                 if menu is None and not old_buttons:
                     continue
+                previous = [(o.label, o.value) for o in getattr(menu, "options", ())]
+                desired = [(o.label, o.value) for o in _color_options(cfg, index)]
+                # Os painéis de botões antigos sempre começavam em 1.
+                redraw = previous != desired if previous else index > 1
+                gallery = next((c for c in children if isinstance(c, discord.MediaGalleryComponent)), None)
                 ready = (
-                    len(message.components) == 1 and isinstance(message.components[0], discord.Container)
+                    not redraw and len(message.components) == 1 and isinstance(message.components[0], discord.Container)
                     and message.components[0].accent_color is None
-                    and any(isinstance(c, discord.MediaGalleryComponent) for c in children)
+                    and gallery is not None and len(gallery.items) == 1 and not gallery.items[0].description
                     and menu is not None and menu.placeholder == COLOR_SELECT_PLACEHOLDER
                 )
-                if not ready and await self._reuse_palette(message, guild.id, index) is None:
+                if not ready and await self._update_palette(message, guild.id, index, redraw=redraw) is None:
                     continue
                 self._checked_color_messages.add(mid)
-            except discord.HTTPException as exc:
+            except (discord.HTTPException, RuntimeError, ValueError, OSError) as exc:
                 logger.warning("Não consegui atualizar o painel de cores %s: %s", mid, exc)
 
     @commands.Cog.listener()
@@ -1316,7 +1315,7 @@ class ColorRolesCog(commands.Cog):
         return len(_normalize_panel_layout(cfg.get("panel_layout"), fallback_count=int(cfg.get("panel_count") or COLOR_BLOCK_COUNT)))
 
     def _get_panel_slot_numbers(self, guild_id: int, block_index: int) -> list[int]:
-        return _panel_slots(self._get_config(guild_id), block_index)
+        return list(_panel_positions(self._get_config(guild_id), block_index))
 
     async def _add_panel_option(self, guild_id: int, block_index: int) -> int | None:
         cfg = self._get_config(guild_id)
@@ -1589,7 +1588,10 @@ class ColorRolesCog(commands.Cog):
         except Exception:
             return existing
 
-    def _render_template(self, template: str, *, member: discord.Member, slot: dict[str, Any], added_name: str = "", removed_name: str = "") -> str:
+    def _render_template(
+        self, template: str, *, member: discord.Member, slot: dict[str, Any], position: int,
+        removed_name: str = "",
+    ) -> str:
         guild = member.guild
         role_id = int(slot.get("role_id") or 0)
         role = guild.get_role(role_id) if guild and role_id else None
@@ -1597,9 +1599,9 @@ class ColorRolesCog(commands.Cog):
             "membro": member.mention,
             "membro_nome": member.display_name,
             "membro_id": str(member.id),
-            "numero": str(slot.get("number") or ""),
+            "numero": str(position),
             "cor_nome": _normalize_color_name(str(slot.get("name") or "")),
-            "cor_adicionada": _normalize_color_name(str(added_name or slot.get("name") or "")),
+            "cor_adicionada": _normalize_color_name(str(slot.get("name") or "")),
             "cor_removida": _normalize_color_name(str(removed_name or "")),
             "cargo": role.mention if role else "",
             "cargo_nome": role.name if role else str(slot.get("role_name") or slot.get("name") or ""),
@@ -1715,10 +1717,17 @@ class ColorRolesCog(commands.Cog):
             await reply(str((cfg.get("templates") or {}).get("missing_panel") or "Esse painel não é mais o oficial."))
             return
         panel_index = message_ids.index(interaction_message_id) + 1
-        if int(slot_number) not in self._get_panel_slot_numbers(guild.id, panel_index):
+        position = _panel_positions(cfg, panel_index).get(int(slot_number))
+        if position is None:
             await reply(str((cfg.get("templates") or {}).get("missing_panel") or "Essa opção não faz mais parte deste painel."))
             return
-        slot = self._get_slot_config(guild.id, slot_number)
+        slot = cfg["slots"][str(slot_number)]
+
+        def render(key: str, *, removed_name: str = "") -> str:
+            return self._render_template(
+                cfg["templates"][key], member=member, slot=slot, position=position, removed_name=removed_name,
+            )
+
         role_id = int(slot.get("role_id") or 0)
         target_role = guild.get_role(role_id) if role_id else None
         if target_role is None:
@@ -1729,23 +1738,20 @@ class ColorRolesCog(commands.Cog):
             return
         me = guild.me or (guild.get_member(self.bot.user.id) if self.bot.user else None)
         if me is None or target_role >= me.top_role:
-            text = self._render_template(str((cfg.get("templates") or {}).get("hierarchy") or ""), member=member, slot=slot)
-            await reply(text or "não consegui aplicar essa cor por causa da hierarquia de cargos.")
+            await reply(render("hierarchy") or "não consegui aplicar essa cor por causa da hierarquia de cargos.")
             return
         current_slot_number, current_slot = self._member_current_color_slot(guild, member)
         roles_to_remove = self._member_color_roles(guild, member)
         has_target_role = any(role.id == target_role.id for role in roles_to_remove)
         unmanageable_roles = [role for role in roles_to_remove if me is None or role >= me.top_role]
         if unmanageable_roles:
-            text = self._render_template(str((cfg.get("templates") or {}).get("hierarchy") or ""), member=member, slot=slot)
-            await reply(text or "não consegui aplicar essa cor por causa da hierarquia de cargos.")
+            await reply(render("hierarchy") or "não consegui aplicar essa cor por causa da hierarquia de cargos.")
             return
         try:
             if has_target_role or current_slot_number == int(slot_number):
                 if roles_to_remove:
                     await member.remove_roles(*roles_to_remove, reason="Remoção de cor pelo painel")
-                template = str((cfg.get("templates") or {}).get("remove") or "")
-                text = self._render_template(template, member=member, slot=slot, removed_name=str(slot.get("name") or ""))
+                text = render("remove", removed_name=slot["name"])
                 removed_name = _normalize_color_name(str(slot.get("name") or ""))
                 await reply(text or f"cor {removed_name} removida.")
                 self._dispatch_member_color_changed(member, None)
@@ -1754,19 +1760,16 @@ class ColorRolesCog(commands.Cog):
                 await member.remove_roles(*roles_to_remove, reason="Troca de cor pelo painel")
             await member.add_roles(target_role, reason="Cor escolhida pelo painel")
         except discord.Forbidden:
-            text = self._render_template(str((cfg.get("templates") or {}).get("hierarchy") or ""), member=member, slot=slot)
-            await reply(text or "não consegui aplicar essa cor por causa da hierarquia de cargos.")
+            await reply(render("hierarchy") or "não consegui aplicar essa cor por causa da hierarquia de cargos.")
             return
         except Exception as exc:
             logger.exception("[color_roles] falha ao aplicar cor pública")
             await reply(f"não consegui aplicar essa cor agora ({type(exc).__name__}).")
             return
         if current_slot:
-            template = str((cfg.get("templates") or {}).get("switch") or "")
-            text = self._render_template(template, member=member, slot=slot, added_name=str(slot.get("name") or ""), removed_name=str(current_slot.get("name") or ""))
+            text = render("switch", removed_name=current_slot["name"])
         else:
-            template = str((cfg.get("templates") or {}).get("apply") or "")
-            text = self._render_template(template, member=member, slot=slot, added_name=str(slot.get("name") or ""))
+            text = render("apply")
         applied_name = _normalize_color_name(str(slot.get("name") or ""))
         await reply(text or f"cor {applied_name} aplicada.")
         self._dispatch_member_color_changed(member, self._slot_effective_hex(guild.id, slot))
@@ -1805,12 +1808,12 @@ class ColorRolesCog(commands.Cog):
     def _make_block_image(self, guild_id: int, block_index: int, *, filename: str | None = None) -> discord.File:
         if Image is None or ImageDraw is None:
             raise RuntimeError("Pillow não está disponível para gerar as imagens do painel de cores.")
-        slot_numbers = self._get_panel_slot_numbers(guild_id, block_index)
-        if not slot_numbers:
-            raise ValueError("O painel precisa ter pelo menos uma opção.")
         cfg = self._get_config(guild_id)
+        numbered = _panel_positions(cfg, block_index)
+        if not numbered:
+            raise ValueError("O painel precisa ter pelo menos uma opção.")
         slots = cfg.get("slots") or {}
-        rows = max(1, (len(slot_numbers) + 1) // 2)
+        rows = max(1, (len(numbered) + 1) // 2)
         width, height = 900, max(92, rows * 65 + 18)
         image = Image.new("RGBA", (width, height), (0, 0, 0, 0))
         draw = ImageDraw.Draw(image)
@@ -1819,13 +1822,12 @@ class ColorRolesCog(commands.Cog):
         x_left, x_right = 18, 465
         shadow = (0, 0, 0, 190)
 
-        for position, slot_number in enumerate(slot_numbers, start=1):
+        for item_index, (slot_number, position) in enumerate(numbered.items()):
             slot = dict(slots.get(str(slot_number), {}) or _default_slot_payload(slot_number))
             name = str(slot.get("name") or f"Cor {position}").strip()
             number_label = _math_sans_bold(str(position))
             prefix_label = f"{number_label}."
             hex_color = self._slot_effective_hex(guild_id, slot)
-            item_index = position - 1
             x = x_left if item_index % 2 == 0 else x_right
             y = 10 + (item_index // 2) * 65
 
@@ -1885,6 +1887,11 @@ class ColorRolesCog(commands.Cog):
         cfg["message_ids"] = message_ids
         await self._save_config(guild_id, cfg)
 
+    async def _refresh_from_panel(self, guild_id: int, block_index: int):
+        # Mudar a quantidade de opções desloca a numeração dos painéis seguintes.
+        targets = list(range(block_index, self._get_panel_count(guild_id) + 1))
+        await self._refresh_public_panel_messages(guild_id, block_indices=targets)
+
     async def _refresh_public_panel_messages(
         self, guild_id: int, *, block_indices: list[int] | None = None, components_only: bool = False,
     ):
@@ -1913,7 +1920,7 @@ class ColorRolesCog(commands.Cog):
                 if message.author.id != self.bot.user.id:
                     continue
                 if components_only:
-                    view = await self._reuse_palette(message, guild_id, block_index)
+                    view = await self._update_palette(message, guild_id, block_index)
                     if view is None:
                         continue
                 else:

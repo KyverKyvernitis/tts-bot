@@ -3,6 +3,7 @@ import type { CSSProperties } from "react";
 import type { DashboardColorSlot } from "../../types/dashboard";
 import {
   COLOR_PANEL_OPTION_MAX,
+  allUsedColorSlots,
   colorPanelFromEditorId,
   colorRoleHex,
   nextUnusedColorSlot,
@@ -21,6 +22,7 @@ export function ColorRolesPanelPreview(props: PreviewCoreProps) {
   const layout = normalizeColorPanelLayout(draft["color_roles.panel_layout"]);
   const panel = colorPanelFromEditorId(layout, editorId) ?? layout[0];
   const panelIndex = Math.max(0, layout.findIndex((item) => item.id === panel?.id));
+  const firstNumber = 1 + allUsedColorSlots(layout.slice(0, panelIndex)).length;
   const rawSlots = draft["color_roles.slots"];
   const slots = rawSlots && typeof rawSlots === "object" ? rawSlots as Record<string, DashboardColorSlot> : {};
   const panelSlots = (panel?.slots ?? []).map((number) => ({
@@ -87,7 +89,7 @@ export function ColorRolesPanelPreview(props: PreviewCoreProps) {
               onClick={(event) => { event.stopPropagation(); selectSlot(slot.number); }}
               onDoubleClick={(event) => { event.stopPropagation(); selectSlot(slot.number, true); }}
             >
-              <b>{index + 1}.</b><span>{String(slot.name || `Cor ${slot.number}`)}</span>
+              <b>{firstNumber + index}.</b><span>{String(slot.name || `Cor ${slot.number}`)}</span>
             </button>
           );
         })}
@@ -96,14 +98,14 @@ export function ColorRolesPanelPreview(props: PreviewCoreProps) {
       <SmartSelect
         ariaLabel="Escolha uma cor" placeholder={COLOR_SELECT_PLACEHOLDER}
         value={selectedSlot ? String(selectedSlot.number) : ""}
-        options={panelSlots.map((slot, index) => ({ value: String(slot.number), label: `${index + 1}. ${slot.name}`.slice(0, 100) }))}
+        options={panelSlots.map((slot, index) => ({ value: String(slot.number), label: `${firstNumber + index}. ${slot.name}`.slice(0, 100) }))}
         disabled={!interactive || !slotsField}
         onChange={value => selectSlot(Number(value), true)}
       />
 
       {interactive && selectedSlot && (
         <div className="osk-color-panel-canvas__selection-tools">
-          <span><strong>Opção {selectedIndex + 1}</strong><small>{String(selectedSlot.name || `Cor ${selectedSlot.number}`)}</small></span>
+          <span><strong>Opção {firstNumber + selectedIndex}</strong><small>{String(selectedSlot.name || `Cor ${selectedSlot.number}`)}</small></span>
           <span>
             <button type="button" disabled={selectedIndex <= 0} onClick={() => moveOption(selectedIndex, -1)} aria-label="Mover opção para cima"><ArrowUp size={14} /></button>
             <button type="button" disabled={selectedIndex < 0 || selectedIndex >= panelSlots.length - 1} onClick={() => moveOption(selectedIndex, 1)} aria-label="Mover opção para baixo"><ArrowDown size={14} /></button>

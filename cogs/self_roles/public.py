@@ -13,6 +13,8 @@ from utility.role_menu import notice, role_select_placeholder
 from .panels import PanelError, changes, check_role, heading
 
 log = logging.getLogger(__name__)
+# Revisão do formato salvo. Os cards continuam usando Components V2.
+LAYOUT_VERSION = 3
 
 
 def reserved_roles(db, guild: discord.Guild) -> set[int]:
@@ -63,7 +65,7 @@ class RoleMenu(discord.ui.Select):
             raise PanelError("Este menu foi atualizado")
         return post["panel"]
 
-    async def apply(self, interaction, values: list[str], *, refresh_member=False) -> str:
+    async def apply(self, interaction, values: list[str], *, refresh_member=False) -> None:
         panel = self.current_panel(interaction)
         guild = interaction.guild
         member = await guild.fetch_member(interaction.user.id) if refresh_member else interaction.user
@@ -94,30 +96,23 @@ class RoleMenu(discord.ui.Select):
                 log.exception("Falha ao desfazer alteração de cargos no servidor %s", guild.id)
             raise
 
-        labels = {int(o["role_id"]): o["label"] for o in panel["options"]}
-        lines = []
-        for prefix, changed in (("＋", add), ("−", remove)):
-            if changed:
-                names = ", ".join(name for rid, name in labels.items() if rid in changed)
-                lines.append(f"{prefix} {discord.utils.escape_markdown(names)}")
-        result = "\n".join(lines)
-        return result if 0 < len(result) <= 1900 else "Cargos atualizados"
-
     async def callback(self, interaction: discord.Interaction):
         values = list(self.values)
-        if not await safe_defer_interaction(interaction, ephemeral=True, thinking=True, log=log):
+        # Reconhece a seleção sem abrir uma mensagem de resposta no Discord.
+        if not await safe_defer_interaction(interaction, log=log):
             return
         try:
             lock = self.cog.member_lock(self.guild_id, interaction.user.id)
             # Uma segunda escolha pode ter chegado antes de a primeira trocar os cargos.
             queued = lock.locked()
             async with lock:
-                result = await self.apply(interaction, values, refresh_member=queued)
+                await self.apply(interaction, values, refresh_member=queued)
+            return
         except PanelError as exc:
-            result = str(exc)
+            error = str(exc)
         except discord.HTTPException:
-            result = "Não consegui atualizar seus cargos agora"
-        await safe_send_interaction_message(interaction, ephemeral=True, log=log, **notice(result))
+            error = "Não consegui atualizar seus cargos agora"
+        await safe_send_interaction_message(interaction, ephemeral=True, log=log, **notice(error))
 
 
 class RoleCard(discord.ui.LayoutView):
