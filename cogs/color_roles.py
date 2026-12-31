@@ -12,7 +12,7 @@ import discord
 from discord.ext import commands
 
 from utility.interaction_safety import safe_defer_interaction, safe_send_interaction_message
-from utility.role_menu import COLOR_SELECT_PLACEHOLDER
+from utility.role_menu import COLOR_SELECT_PLACEHOLDER, ControlCard, notice, walk_components
 
 try:
     from PIL import Image, ImageDraw, ImageFont
@@ -352,29 +352,26 @@ class _ColorContentEditModal(discord.ui.Modal):
         self.message_index = int(message_index)
         cfg = self.view_ref.cog._get_message_block_config(self.view_ref.guild_id, self.message_index)
         self.title_input = discord.ui.TextInput(
-            label="Título",
             default=str(cfg.get("title") or ""),
             required=False,
             style=discord.TextStyle.short,
             max_length=250,
         )
         self.subtitle_input = discord.ui.TextInput(
-            label="Descrição",
             default=str(cfg.get("subtitle") or ""),
             required=False,
             style=discord.TextStyle.paragraph,
             max_length=600,
         )
         self.footer_input = discord.ui.TextInput(
-            label="Footer",
             default=str(cfg.get("footer") or ""),
             required=False,
             style=discord.TextStyle.paragraph,
             max_length=300,
         )
-        self.add_item(self.title_input)
-        self.add_item(self.subtitle_input)
-        self.add_item(self.footer_input)
+        self.add_item(discord.ui.Label(text="Título", component=self.title_input))
+        self.add_item(discord.ui.Label(text="Descrição", component=self.subtitle_input))
+        self.add_item(discord.ui.Label(text="Footer", component=self.footer_input))
 
     async def on_submit(self, interaction: discord.Interaction):
         await self.view_ref.cog._update_message_block_config(
@@ -393,12 +390,12 @@ class _ColorTemplatesEditModal(discord.ui.Modal):
         super().__init__(title="Editar respostas do painel")
         self.view_ref = view
         cfg = self.view_ref.cog._get_templates(self.view_ref.guild_id)
-        self.apply_input = discord.ui.TextInput(label="Quando aplica cor", default=str(cfg.get("apply") or ""), style=discord.TextStyle.paragraph, max_length=300)
-        self.remove_input = discord.ui.TextInput(label="Quando remove cor", default=str(cfg.get("remove") or ""), style=discord.TextStyle.paragraph, max_length=300)
-        self.switch_input = discord.ui.TextInput(label="Quando troca cor", default=str(cfg.get("switch") or ""), style=discord.TextStyle.paragraph, max_length=300)
-        self.add_item(self.apply_input)
-        self.add_item(self.remove_input)
-        self.add_item(self.switch_input)
+        self.apply_input = discord.ui.TextInput(default=str(cfg.get("apply") or ""), style=discord.TextStyle.paragraph, max_length=300)
+        self.remove_input = discord.ui.TextInput(default=str(cfg.get("remove") or ""), style=discord.TextStyle.paragraph, max_length=300)
+        self.switch_input = discord.ui.TextInput(default=str(cfg.get("switch") or ""), style=discord.TextStyle.paragraph, max_length=300)
+        self.add_item(discord.ui.Label(text="Quando aplica cor", component=self.apply_input))
+        self.add_item(discord.ui.Label(text="Quando remove cor", component=self.remove_input))
+        self.add_item(discord.ui.Label(text="Quando troca cor", component=self.switch_input))
 
     async def on_submit(self, interaction: discord.Interaction):
         await self.view_ref.cog._update_templates(
@@ -420,11 +417,10 @@ class _ColorSlotEditModal(discord.ui.Modal):
         self.slot_number = int(slot_number)
         slot = self.view_ref.cog._get_slot_config(self.view_ref.guild_id, self.slot_number)
         self.name_input = discord.ui.TextInput(
-            label="Nome exibido",
             default=str(slot.get("name") or ""),
             max_length=80,
         )
-        self.add_item(self.name_input)
+        self.add_item(discord.ui.Label(text="Nome exibido", component=self.name_input))
 
     async def on_submit(self, interaction: discord.Interaction):
         await self.view_ref.cog._update_slot_config(
@@ -449,30 +445,29 @@ class _ColorRoleLinkModal(discord.ui.Modal):
         current_role_id = int(slot.get("role_id") or 0)
         default_value = f"<@&{current_role_id}>" if current_role_id else ""
         self.role_input = discord.ui.TextInput(
-            label="Cargo existente (menção ou ID)",
             default=default_value,
             required=False,
             max_length=64,
             placeholder="Ex.: @Cargo ou 1234567890",
         )
-        self.add_item(self.role_input)
+        self.add_item(discord.ui.Label(text="Cargo existente (menção ou ID)", component=self.role_input))
 
     async def on_submit(self, interaction: discord.Interaction):
         guild = interaction.guild
         if guild is None:
-            await interaction.response.send_message("Isso só funciona dentro de um servidor.", ephemeral=True)
+            await interaction.response.send_message(ephemeral=True, **notice("Isso só funciona dentro de um servidor."))
             return
         raw = str(self.role_input.value or "").strip()
         if not raw:
-            await interaction.response.send_message("Informe um cargo existente para vincular ao slot.", ephemeral=True)
+            await interaction.response.send_message(ephemeral=True, **notice("Informe um cargo existente para vincular ao slot."))
             return
         match = re.search(r"(\d{6,})", raw)
         if not match:
-            await interaction.response.send_message("Não consegui identificar o cargo informado.", ephemeral=True)
+            await interaction.response.send_message(ephemeral=True, **notice("Não consegui identificar o cargo informado."))
             return
         role = guild.get_role(int(match.group(1)))
         if role is None:
-            await interaction.response.send_message("Não encontrei esse cargo neste servidor.", ephemeral=True)
+            await interaction.response.send_message(ephemeral=True, **notice("Não encontrei esse cargo neste servidor."))
             return
         slot = self.view_ref.cog._get_slot_config(self.view_ref.guild_id, self.slot_number)
         await self.view_ref.cog._update_slot_config(
@@ -509,39 +504,49 @@ class _ColorPickerSelect(discord.ui.Select):
     async def callback(self, interaction: discord.Interaction):
         if (interaction.guild_id != self.guild_id or len(self.values) != 1
                 or self.values[0] not in {opt.value for opt in self.options}):
-            await safe_send_interaction_message(interaction, "Cor indisponível", ephemeral=True)
+            await safe_send_interaction_message(interaction, ephemeral=True, **notice("Cor indisponível"))
             return
         await self.cog._handle_public_pick(interaction, int(self.values[0]))
 
 
-class _ColorPublicPanelView(discord.ui.View):
-    def __init__(self, cog: "ColorRolesCog", guild_id: int, block_index: int):
+class _ColorPublicPanelView(discord.ui.LayoutView):
+    def __init__(self, cog: "ColorRolesCog", guild_id: int, block_index: int, *, filename: str | None = None):
         super().__init__(timeout=None)
-        self.add_item(_ColorPickerSelect(cog, guild_id, block_index))
+        filename = filename or f"colors-{block_index}.png"
+        self.menu = _ColorPickerSelect(cog, guild_id, block_index)
+        self.add_item(discord.ui.Container(
+            discord.ui.MediaGallery(discord.MediaGalleryItem(
+                f"attachment://{filename}", description=f"Paleta de cores {block_index}",
+            )),
+            discord.ui.ActionRow(self.menu),
+        ))
 
 
-class _ConfirmActionView(discord.ui.View):
-    def __init__(self, owner_id: int, action: Callable[[], Awaitable[None]], success_text: str):
-        super().__init__(timeout=90)
+class _ConfirmActionView(ControlCard):
+    buttons = discord.ui.ActionRow()
+
+    def __init__(self, owner_id: int, action: Callable[[], Awaitable[None]], prompt: str, success_text: str):
+        super().__init__(prompt, timeout=90)
         self.owner_id = int(owner_id)
         self.action = action
         self.success_text = success_text
 
     async def interaction_check(self, interaction: discord.Interaction) -> bool:
         if int(getattr(interaction.user, "id", 0) or 0) != self.owner_id:
-            await interaction.response.send_message("Só quem abriu o editor pode confirmar essa ação.", ephemeral=True)
+            await interaction.response.send_message(ephemeral=True, **notice("Só quem abriu o editor pode confirmar essa ação."))
             return False
         return True
 
-    @discord.ui.button(label="Confirmar", style=discord.ButtonStyle.danger)
+    @buttons.button(label="Confirmar")
     async def confirm(self, interaction: discord.Interaction, button: discord.ui.Button):
-        await self.action()
-        await interaction.response.edit_message(content=self.success_text, view=None)
+        await interaction.response.defer()
         self.stop()
+        await self.action()
+        await interaction.edit_original_response(**notice(self.success_text))
 
-    @discord.ui.button(label="Cancelar", style=discord.ButtonStyle.secondary)
+    @buttons.button(label="Cancelar")
     async def cancel(self, interaction: discord.Interaction, button: discord.ui.Button):
-        await interaction.response.edit_message(content="Ação cancelada.", view=None)
+        await interaction.response.edit_message(**notice("Ação cancelada"))
         self.stop()
 
 
@@ -570,14 +575,14 @@ class _EditTemplatesButton(discord.ui.Button):
 
 class _AddMessageButton(discord.ui.Button):
     def __init__(self, view: "_ColorUnifiedEditView"):
-        super().__init__(label="Adicionar painel", style=discord.ButtonStyle.success)
+        super().__init__(label="Adicionar painel", style=discord.ButtonStyle.secondary)
         self.view_ref = view
 
     async def callback(self, interaction: discord.Interaction):
         if not await self.view_ref.ensure_owner(interaction):
             return
         if self.view_ref.cog._get_panel_count(self.view_ref.guild_id) >= COLOR_MAX_MESSAGES:
-            await interaction.response.send_message("O painel já está no máximo de 3 painéis.", ephemeral=True)
+            await interaction.response.send_message(ephemeral=True, **notice("O painel já está no máximo de 3 painéis."))
             return
         new_count = await self.view_ref.cog._add_extra_message_live(self.view_ref.guild_id)
         self.view_ref.active_block = int(new_count)
@@ -589,22 +594,21 @@ class _RemoveMessageModal(discord.ui.Modal):
         super().__init__(title="Remover painel")
         self.view_ref = view
         self.number_input = discord.ui.TextInput(
-            label="Número do painel",
             placeholder="Ex.: 2",
             required=True,
             max_length=2,
         )
-        self.add_item(self.number_input)
+        self.add_item(discord.ui.Label(text="Número do painel", component=self.number_input))
 
     async def on_submit(self, interaction: discord.Interaction):
         raw = str(self.number_input.value or "").strip()
         if not raw.isdigit():
-            await interaction.response.send_message("Informe um número válido de painel.", ephemeral=True)
+            await interaction.response.send_message(ephemeral=True, **notice("Informe um número válido de painel."))
             return
         message_index = int(raw)
         panel_count = self.view_ref.cog._get_panel_count(self.view_ref.guild_id)
         if panel_count <= 1 or not (1 <= message_index <= panel_count):
-            await interaction.response.send_message("Informe um painel existente. O primeiro e único painel não pode ser removido.", ephemeral=True)
+            await interaction.response.send_message(ephemeral=True, **notice("Informe um painel existente. O primeiro e único painel não pode ser removido."))
             return
         await self.view_ref.cog._remove_extra_message_live(self.view_ref.guild_id, message_index)
         self.view_ref.active_block = min(self.view_ref.active_block, self.view_ref.cog._get_panel_count(self.view_ref.guild_id))
@@ -620,7 +624,7 @@ class _RemoveMessageButton(discord.ui.Button):
         if not await self.view_ref.ensure_owner(interaction):
             return
         if self.view_ref.cog._get_panel_count(self.view_ref.guild_id) <= 1:
-            await interaction.response.send_message("O único painel não pode ser removido.", ephemeral=True)
+            await interaction.response.send_message(ephemeral=True, **notice("O único painel não pode ser removido."))
             return
         await interaction.response.send_modal(_RemoveMessageModal(self.view_ref))
 
@@ -662,7 +666,7 @@ class _MoveMessageButton(discord.ui.Button):
         if not await self.view_ref.ensure_owner(interaction):
             return
         if not self.view_ref.cog._can_move_message(self.view_ref.guild_id, self.message_index, self.direction):
-            await interaction.response.send_message("Esse painel não pode ser movido nessa direção.", ephemeral=True)
+            await interaction.response.send_message(ephemeral=True, **notice("Esse painel não pode ser movido nessa direção."))
             return
         await self.view_ref.cog._swap_messages(self.view_ref.guild_id, self.message_index, self.message_index + self.direction)
         self.view_ref.active_block = self.message_index + self.direction
@@ -672,7 +676,7 @@ class _MoveMessageButton(discord.ui.Button):
 
 class _ClearMessageButton(discord.ui.Button):
     def __init__(self, view: "_ColorUnifiedEditView", message_index: int):
-        super().__init__(label="Limpar mensagem", style=discord.ButtonStyle.danger)
+        super().__init__(label="Limpar mensagem", style=discord.ButtonStyle.secondary)
         self.view_ref = view
         self.message_index = int(message_index)
 
@@ -686,9 +690,11 @@ class _ClearMessageButton(discord.ui.Button):
             await self.view_ref.force_refresh_from_background()
 
         await interaction.response.send_message(
-            "Confirmar limpeza do conteúdo desta mensagem?",
             ephemeral=True,
-            view=_ConfirmActionView(self.view_ref.owner_id, action, "Conteúdo da mensagem limpo."),
+            view=_ConfirmActionView(
+                self.view_ref.owner_id, action,
+                "Confirmar limpeza do conteúdo desta mensagem?", "Conteúdo da mensagem limpo.",
+            ),
         )
 
 
@@ -723,7 +729,7 @@ class _BlockRoleSelect(discord.ui.RoleSelect):
         panel_slots = self.view_ref.cog._get_panel_slot_numbers(self.view_ref.guild_id, self.block_index)
         selected_slot = self.view_ref.selected_slots.get(self.block_index, panel_slots[0] if panel_slots else 1)
         if not self.values:
-            await interaction.response.send_message("Escolha um cargo para vincular ao slot.", ephemeral=True)
+            await interaction.response.send_message(ephemeral=True, **notice("Escolha um cargo para vincular ao slot."))
             return
         role = self.values[0]
         slot = self.view_ref.cog._get_slot_config(self.view_ref.guild_id, selected_slot)
@@ -752,7 +758,7 @@ class _AutoRoleButton(discord.ui.Button):
             return
         guild = interaction.guild
         if guild is None:
-            await interaction.response.send_message("Isso só funciona dentro de um servidor.", ephemeral=True)
+            await interaction.response.send_message(ephemeral=True, **notice("Isso só funciona dentro de um servidor."))
             return
         panel_slots = self.view_ref.cog._get_panel_slot_numbers(self.view_ref.guild_id, self.block_index)
         selected_slot = self.view_ref.selected_slots.get(self.block_index, panel_slots[0] if panel_slots else 1)
@@ -777,7 +783,7 @@ class _ChangeActiveMessageButton(discord.ui.Button):
         if not await self.view_ref.ensure_owner(interaction):
             return
         if self.disabled:
-            await interaction.response.send_message("Não há outra mensagem nessa direção.", ephemeral=True)
+            await interaction.response.send_message(ephemeral=True, **notice("Não há outra mensagem nessa direção."))
             return
         self.view_ref.active_block = self.target
         await self.view_ref.refresh_editor_message(interaction)
@@ -802,7 +808,7 @@ class _ChangeActiveSlotButton(discord.ui.Button):
         if not await self.view_ref.ensure_owner(interaction):
             return
         if self.disabled:
-            await interaction.response.send_message("Não há outro slot nessa direção.", ephemeral=True)
+            await interaction.response.send_message(ephemeral=True, **notice("Não há outro slot nessa direção."))
             return
         self.view_ref.selected_slots[self.block_index] = self.target
         await self.view_ref.refresh_editor_message(interaction)
@@ -837,7 +843,7 @@ class _MoveOptionButton(discord.ui.Button):
             self.direction,
         )
         if not moved:
-            await interaction.response.send_message("Essa opção não pode ser movida nessa direção.", ephemeral=True)
+            await interaction.response.send_message(ephemeral=True, **notice("Essa opção não pode ser movida nessa direção."))
             return
         await self.view_ref.cog._refresh_public_panel_messages(
             self.view_ref.guild_id,
@@ -851,7 +857,7 @@ class _AddOptionButton(discord.ui.Button):
         slot_numbers = view.cog._get_panel_slot_numbers(view.guild_id, block_index)
         super().__init__(
             label="Adicionar opção",
-            style=discord.ButtonStyle.success,
+            style=discord.ButtonStyle.secondary,
             disabled=len(slot_numbers) >= COLOR_BLOCK_SIZE,
         )
         self.view_ref = view
@@ -862,7 +868,7 @@ class _AddOptionButton(discord.ui.Button):
             return
         slot_number = await self.view_ref.cog._add_panel_option(self.view_ref.guild_id, self.block_index)
         if slot_number is None:
-            await interaction.response.send_message("Esse painel já tem 10 opções ou não há outro slot disponível.", ephemeral=True)
+            await interaction.response.send_message(ephemeral=True, **notice("Esse painel já tem 10 opções ou não há outro slot disponível."))
             return
         self.view_ref.selected_slots[self.block_index] = int(slot_number)
         await self.view_ref.cog._refresh_public_panel_messages(
@@ -877,7 +883,7 @@ class _RemoveOptionButton(discord.ui.Button):
         slot_numbers = view.cog._get_panel_slot_numbers(view.guild_id, block_index)
         super().__init__(
             label="Remover opção",
-            style=discord.ButtonStyle.danger,
+            style=discord.ButtonStyle.secondary,
             disabled=len(slot_numbers) <= 1,
         )
         self.view_ref = view
@@ -903,9 +909,11 @@ class _RemoveOptionButton(discord.ui.Button):
             await self.view_ref.force_refresh_from_background()
 
         await interaction.response.send_message(
-            "Remover esta opção do painel? O cargo não será excluído do servidor.",
             ephemeral=True,
-            view=_ConfirmActionView(self.view_ref.owner_id, action, "Opção removida do painel."),
+            view=_ConfirmActionView(
+                self.view_ref.owner_id, action,
+                "Remover esta opção do painel? O cargo não será excluído do servidor.", "Opção removida do painel.",
+            ),
         )
 
 
@@ -939,7 +947,7 @@ class _EditSlotButton(discord.ui.Button):
 
 class _SlotPresetButton(discord.ui.Button):
     def __init__(self, view: "_ColorUnifiedEditView", block_index: int):
-        super().__init__(label="Resetar preset da faixa", style=discord.ButtonStyle.danger)
+        super().__init__(label="Resetar preset da faixa", style=discord.ButtonStyle.secondary)
         self.view_ref = view
         self.block_index = int(block_index)
 
@@ -953,9 +961,11 @@ class _SlotPresetButton(discord.ui.Button):
             await self.view_ref.force_refresh_from_background()
 
         await interaction.response.send_message(
-            "Confirmar reset desta faixa para o preset? Isso também zera os vínculos de cargo dessa faixa.",
             ephemeral=True,
-            view=_ConfirmActionView(self.view_ref.owner_id, action, "Faixa resetada para o preset."),
+            view=_ConfirmActionView(
+                self.view_ref.owner_id, action,
+                "Confirmar reset desta faixa para o preset? Isso também zera os vínculos de cargo dessa faixa.", "Faixa resetada para o preset.",
+            ),
         )
 
 
@@ -972,7 +982,7 @@ class _ColorUnifiedEditView(discord.ui.LayoutView):
 
     async def ensure_owner(self, interaction: discord.Interaction) -> bool:
         if int(getattr(interaction.user, "id", 0) or 0) != self.owner_id:
-            await interaction.response.send_message("Só quem abriu esse painel pode mexer nele.", ephemeral=True)
+            await interaction.response.send_message(ephemeral=True, **notice("Só quem abriu esse painel pode mexer nele."))
             return False
         return True
 
@@ -1057,7 +1067,6 @@ class _ColorUnifiedEditView(discord.ui.LayoutView):
             discord.ui.TextDisplay("\n".join(self._header_lines())),
             discord.ui.ActionRow(_MessageSelect(self)),
             discord.ui.ActionRow(*top_controls),
-            accent_color=discord.Colour.green(),
         ))
 
         active = self.active_block
@@ -1071,10 +1080,7 @@ class _ColorUnifiedEditView(discord.ui.LayoutView):
                     )
                 )
             )
-        self.add_item(discord.ui.Container(
-            *block_children,
-            accent_color=discord.Colour.green(),
-        ))
+        self.add_item(discord.ui.Container(*block_children))
 
         if _message_supports_slots(active):
             slot_rows: list[discord.ui.Item[Any]] = [
@@ -1094,10 +1100,7 @@ class _ColorUnifiedEditView(discord.ui.LayoutView):
             ]
             if self.cog._slot_block_changed_from_preset(self.guild_id, active):
                 slot_rows.append(discord.ui.ActionRow(_SlotPresetButton(self, active)))
-            self.add_item(discord.ui.Container(
-                *slot_rows,
-                accent_color=discord.Colour.blurple(),
-            ))
+            self.add_item(discord.ui.Container(*slot_rows))
 
 
 
@@ -1128,6 +1131,19 @@ class ColorRolesCog(commands.Cog):
         for guild in self.bot.guilds:
             await self._upgrade_color_selects(guild)
 
+    async def _reuse_palette(self, message: discord.Message, guild_id: int, index: int):
+        # O anexo já pertence à mensagem. Reutilizar seu ID evita reenvio ou recriação do PNG.
+        images = [a for a in message.attachments if a.filename.lower().endswith(".png")]
+        image = next((a for a in images if a.filename == f"colors-{index}.png"), None)
+        if image is None:
+            if len(images) != 1:
+                logger.warning("Não encontrei a paleta original na mensagem %s", message.id)
+                return None
+            image = images[0]
+        view = _ColorPublicPanelView(self, guild_id, index, filename=image.filename)
+        await message.edit(view=view, content=None, embeds=[], attachments=message.attachments)
+        return view
+
     async def _upgrade_color_selects(self, guild: discord.Guild):
         """Troca só os componentes das publicações antigas, sem reenviar anexos."""
         cfg = self._get_config(guild.id)
@@ -1141,14 +1157,20 @@ class ColorRolesCog(commands.Cog):
                 message = await channel.fetch_message(mid)
                 if message.author.id != self.bot.user.id:
                     continue
-                legacy = any(
-                    str(getattr(child, "custom_id", "")).startswith(f"color:pick:{guild.id}:")
-                    or (getattr(child, "custom_id", None) == f"color:select:{guild.id}:{index}"
-                        and getattr(child, "placeholder", None) != COLOR_SELECT_PLACEHOLDER)
-                    for row in message.components for child in getattr(row, "children", ())
+                children = list(walk_components(message.components))
+                expected = f"color:select:{guild.id}:{index}"
+                menu = next((c for c in children if getattr(c, "custom_id", None) == expected), None)
+                old_buttons = any(str(getattr(c, "custom_id", "")).startswith(f"color:pick:{guild.id}:") for c in children)
+                if menu is None and not old_buttons:
+                    continue
+                ready = (
+                    len(message.components) == 1 and isinstance(message.components[0], discord.Container)
+                    and message.components[0].accent_color is None
+                    and any(isinstance(c, discord.MediaGalleryComponent) for c in children)
+                    and menu is not None and menu.placeholder == COLOR_SELECT_PLACEHOLDER
                 )
-                if legacy:
-                    await message.edit(view=_ColorPublicPanelView(self, guild.id, index))
+                if not ready and await self._reuse_palette(message, guild.id, index) is None:
+                    continue
                 self._checked_color_messages.add(mid)
             except discord.HTTPException as exc:
                 logger.warning("Não consegui atualizar o painel de cores %s: %s", mid, exc)
@@ -1665,11 +1687,7 @@ class ColorRolesCog(commands.Cog):
 
         async def reply(text: str) -> None:
             await safe_send_interaction_message(
-                interaction,
-                text,
-                ephemeral=True,
-                log=logger,
-                label="color_roles.public_pick",
+                interaction, ephemeral=True, log=logger, label="color_roles.public_pick", **notice(text),
             )
 
         # Responde/defer imediatamente. Em dias de lag na VPS, aplicar/remover cargos
@@ -1892,12 +1910,16 @@ class ColorRolesCog(commands.Cog):
             except Exception:
                 continue
             try:
-                view = _ColorPublicPanelView(self, guild_id, block_index)
+                if message.author.id != self.bot.user.id:
+                    continue
                 if components_only:
-                    await message.edit(view=view)
+                    view = await self._reuse_palette(message, guild_id, block_index)
+                    if view is None:
+                        continue
                 else:
+                    view = _ColorPublicPanelView(self, guild_id, block_index)
                     file = self._make_block_image(guild_id, block_index, filename=f"colors-{block_index}.png")
-                    await message.edit(attachments=[file], view=view)
+                    await message.edit(attachments=[file], view=view, content=None, embeds=[])
                 key = (guild_id, block_index, message_id)
                 try:
                     self.bot.add_view(view, message_id=message_id)
@@ -1931,11 +1953,11 @@ class ColorRolesCog(commands.Cog):
     @commands.guild_only()
     async def color_command(self, ctx: commands.Context):
         if not self._is_admin(getattr(ctx, "author", None)):
-            await ctx.send("Só administradores podem convocar o painel de cores.")
+            await ctx.send(**notice("Só administradores podem convocar o painel de cores."))
             return
         remaining = await self._consume_color_command_cooldown(ctx.guild.id)
         if remaining > 0:
-            await ctx.send(f"Espere {remaining:.0f}s para convocar o painel de cores de novo.")
+            await ctx.send(**notice(f"Espere {remaining:.0f}s para convocar o painel de cores de novo."))
             return
         await self._delete_existing_panel_messages(ctx.guild.id)
         message_ids = await self._post_public_panel(ctx.channel, ctx.guild)
@@ -1945,7 +1967,7 @@ class ColorRolesCog(commands.Cog):
         cfg["message_ids"] = message_ids
         await self._save_config(ctx.guild.id, cfg)
         await self._refresh_public_panel_messages(ctx.guild.id, components_only=True)
-        confirmation = await ctx.send(f"Painel de cores publicado com {self._get_panel_count(ctx.guild.id)} mensagem(ns).")
+        confirmation = await ctx.send(**notice(f"Painel de cores publicado com {self._get_panel_count(ctx.guild.id)} mensagem(ns)."))
         asyncio.create_task(self._delete_message_after(confirmation))
         asyncio.create_task(self._delete_message_after(getattr(ctx, "message", None)))
 
@@ -1953,7 +1975,7 @@ class ColorRolesCog(commands.Cog):
     @commands.guild_only()
     async def coloredit_command(self, ctx: commands.Context):
         if not self._is_admin(getattr(ctx, "author", None)):
-            await ctx.send("Só administradores podem abrir o editor de cores.")
+            await ctx.send(**notice("Só administradores podem abrir o editor de cores."))
             return
         key = (ctx.guild.id, ctx.author.id)
         old_id = self._active_edit_messages.get(key)
@@ -1968,7 +1990,7 @@ class ColorRolesCog(commands.Cog):
             payload = view.editor_message_payload()
             msg = await ctx.channel.send(view=view, files=payload["attachments"])
         except Exception as e:
-            await ctx.send(f"não consegui abrir o editor de cores: {e}")
+            await ctx.send(**notice(f"não consegui abrir o editor de cores: {e}"))
             return
         view.message = msg
         self._active_edit_messages[key] = int(msg.id)

@@ -4,7 +4,7 @@ from unittest.mock import AsyncMock, Mock
 
 import discord
 import pytest
-from test_self_roles import PLACEHOLDERS, make_server
+from test_self_roles import PLACEHOLDERS, card_text, make_server, published_select
 
 from cogs.self_roles.names import name_key, styled_name
 from cogs.self_roles.panels import PRESETS, PanelError, panels_from
@@ -73,6 +73,9 @@ async def test_terminal_is_local_admin_only_and_never_falls_back_to_shell():
     ctx.author.guild_permissions.administrator = True
     await t.terminal_command.callback(t, ctx, command="SyNcRoLeS")
     s.cog.sync_roles.assert_awaited_once_with(s.guild)
+    for call in ctx.reply.await_args_list:
+        assert card_text(call.kwargs["view"])
+    assert "Tudo certo" in card_text(ctx.reply.return_value.edit.await_args.kwargs["view"])
     t._run_shell.assert_not_called()
     t._is_owner.assert_not_called()
     t._sincronizacao.preparar.assert_not_called()
@@ -112,9 +115,9 @@ async def test_reuses_decorated_role_over_old_plain_copy_and_edits_only_select_o
     assert state["panels"][0]["message"] == "Pergunta em rascunho"
     assert state["posts"]["relationship"]["panel"]["message"] == PRESETS[2]["message"]
     assert state["posts"]["relationship"]["message_id"] == 500
-    assert set(message.edit.await_args.kwargs) == {"view"}
-    assert [o.label for o in message.view.children[0].options] == [MARRIED, SINGLE]
-    for option in message.view.children[0].options:
+    assert card_text(message.view) == "**💚 Qual é o seu status de relacionamento?**"
+    assert [o.label for o in message.view.menu.options] == [MARRIED, SINGLE]
+    for option in message.view.menu.options:
         assert option.label == s.guild.get_role(int(option.value)).name
     await t.terminal_command.callback(t, ctx, command="syncroles")
     assert s.cog.config(1) == state
@@ -142,7 +145,7 @@ async def test_drafts_bind_missing_roles_and_publish_without_duplicates():
     await s.cog.sync_roles(s.guild)
     assert len(s.roles) == 31 and len(s.messages) == 7
     for msg in s.messages.values():
-        assert all(o.label == s.guild.get_role(int(o.value)).name for o in msg.view.children[0].options)
+        assert all(o.label == s.guild.get_role(int(o.value)).name for o in msg.view.menu.options)
         msg.edit.assert_not_called()
 
 
@@ -182,7 +185,7 @@ async def test_sync_preserves_unknown_posts_and_recovers_stale_ids():
     s.roles.pop(70)
     replacement = await s.guild.create_role(MARRIED, discord.Permissions.none())
     await s.cog.sync_roles(s.guild)
-    assert msg.view.children[0].options[0].value == str(replacement.id)
+    assert msg.view.menu.options[0].value == str(replacement.id)
     msg.edit.assert_awaited_once()
 
 
@@ -222,7 +225,7 @@ async def test_five_live_messages_receive_new_placeholders_and_two_separate_draf
     raw.pop("preset_version")
     raw["panels"][1]["message"] = "Texto ainda não publicado"
     for msg in s.messages.values():
-        msg.components[0].children[0].placeholder = "❀﹒﹒𝘚𝘦𝘭𝘦𝘤𝘪𝘰𝘯𝘦 𝘰 𝘴𝘦𝘶 𝘤𝘢𝘳𝘨𝘰"
+        published_select(msg).placeholder = "❀﹒﹒𝘚𝘦𝘭𝘦𝘤𝘪𝘰𝘯𝘦 𝘰 𝘴𝘦𝘶 𝘤𝘢𝘳𝘨𝘰"
     younger = await s.guild.create_role("˗ˏˋ🍼´ˎ˗ -18", discord.Permissions.none())
     older = await s.guild.create_role("˗ˏˋ🥃´ˎ˗ +18", discord.Permissions.none())
     bump = await s.guild.create_role("Bump", discord.Permissions.none())
@@ -238,7 +241,7 @@ async def test_five_live_messages_receive_new_placeholders_and_two_separate_draf
     assert len(s.messages) == 5 and s.guild.create_role.await_count == 4
     assert raw["preset_version"] == 2
     assert raw["panels"][1]["message"] == "Texto ainda não publicado"
-    assert s.messages[501].embed.title == "🎮 Quais jogos você joga?"
+    assert card_text(s.messages[501].view) == "**🎮 Quais jogos você joga?**"
     age, pings = raw["panels"][-2:]
     assert age["options"] == [
         {"label": younger.name, "role_id": str(younger.id)},
@@ -252,15 +255,15 @@ async def test_five_live_messages_receive_new_placeholders_and_two_separate_draf
     for key, post in state["posts"].items():
         msg = s.messages[post["message_id"]]
         msg.edit.assert_awaited_once()
-        assert set(msg.edit.await_args.kwargs) == {"view"}
-        assert msg.components[0].children[0].placeholder == PLACEHOLDERS[key]
+        assert msg.edit.await_args.kwargs["embeds"] == []
+        assert published_select(msg).placeholder == PLACEHOLDERS[key]
         msg.delete.assert_not_called()
     assert s.guild.create_role.await_count == 4
     state = s.cog.config(1)
     await publish(s.cog, s.guild, state, prepare(s.cog, s.guild, state, None, 10), True)
     assert len(s.messages) == 7 and len(s.roles) == 31
     for mid, key, limit in [(505, "age", 1), (506, "pings", 5)]:
-        menu = s.messages[mid].view.children[0]
+        menu = s.messages[mid].view.menu
         assert menu.placeholder == PLACEHOLDERS[key] and menu.max_values == limit
         assert all(o.label == s.guild.get_role(int(o.value)).name for o in menu.options)
 
@@ -303,7 +306,7 @@ async def test_publish_reuses_existing_names_and_does_not_run_bulk_sync():
     chosen = prepare(s.cog, s.guild, state, "relationship", 10)
     await publish(s.cog, s.guild, state, chosen, False)
     assert len(s.guild.roles) == 2
-    options = s.messages[500].view.children[0].options
+    options = s.messages[500].view.menu.options
     assert [(o.value, o.label) for o in options] == [(str(r.id), r.name) for r in (original, single)]
     s.guild.fetch_roles.assert_not_called()
     single.edit.assert_not_called()
@@ -321,7 +324,7 @@ async def test_incomplete_message_update_can_be_retried_without_new_roles():
     assert s.cog.config(1) == original
     msg.edit = edit
     await s.cog.sync_roles(s.guild)
-    assert [opt.label for opt in msg.view.children[0].options] == [MARRIED, SINGLE]
+    assert [opt.label for opt in msg.view.menu.options] == [MARRIED, SINGLE]
     assert len(s.roles) == 2
     for role in s.guild.roles:
         role.edit.assert_awaited_once()

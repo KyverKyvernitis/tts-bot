@@ -2835,6 +2835,10 @@
 .osk-color-panel-canvas {
   display: grid;
   gap: 12px;
+  padding: 12px;
+  background: var(--osk-paper);
+  border: 1px solid var(--osk-line);
+  border-radius: 12px;
 }
 
 .osk-color-panel-canvas__copy {

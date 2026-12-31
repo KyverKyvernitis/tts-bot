@@ -5,9 +5,11 @@ from uuid import uuid4
 
 import discord
 
+from utility.role_menu import walk_components
+
 from .names import RoleIndex, name_key
 from .panels import PanelError, check_role, panels_from
-from .public import public_message, reserved_roles
+from .public import menu_id, public_message, reserved_roles
 
 
 def target_channel(guild, channel_id):
@@ -68,6 +70,16 @@ async def fetch_owned(cog, guild, post):
     return message
 
 
+async def fetch_menu(cog, guild, post):
+    message = await fetch_owned(cog, guild, post)
+    if message:
+        expected = menu_id(guild.id, post)
+        for child in walk_components(message.components):
+            if isinstance(child, discord.SelectMenu) and child.custom_id == expected:
+                return message, child
+    raise PanelError("Mensagem ausente ou substituída")
+
+
 async def withdraw(cog, guild, config, key):
     post = config["posts"][key]
     message = await fetch_owned(cog, guild, post)
@@ -120,12 +132,11 @@ async def publish(cog, guild, config, chosen, publish_all):
         channel = target_channel(guild, panel["channel_id"])
         old = posts.get(key)
         message = await fetch_owned(cog, guild, old) if old else None
-        post = {"panel": deepcopy(panel), "version": uuid4().hex[:12]}
-        payload = public_message(cog, guild, channel, post)
+        post = {"panel": deepcopy(panel), "version": uuid4().hex[:12], "layout": 2}
         if message and message.channel.id == channel.id and message.id > last_by_channel.get(channel.id, 0):
-            await message.edit(**payload)
+            await message.edit(**public_message(cog, guild.id, post, editing=True))
         else:
-            sent = await channel.send(**payload)
+            sent = await channel.send(**public_message(cog, guild.id, post))
             if message:
                 try:
                     await message.delete()

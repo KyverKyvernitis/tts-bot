@@ -272,7 +272,7 @@ class Sincronizacao:
         if not autor.guild_permissions.administrator:
             aviso = "Só administradores deste servidor podem sincronizar cargos" if comando == "syncroles" else ADMIN
             await ctx.reply(
-                view=visual.cartao("Acesso restrito", aviso, visual.AMBAR),
+                view=visual.cartao("Acesso restrito", aviso, None if comando == "syncroles" else visual.AMBAR),
                 mention_author=False,
                 allowed_mentions=SEM_MENCOES,
             )
@@ -280,7 +280,7 @@ class Sincronizacao:
         if len(argumentos) > (1 if comando == "link" else 0):
             uso = "`_cmd link [convite ou ID]`" if comando == "link" else f"`_cmd {comando}`"
             await ctx.reply(
-                view=visual.cartao("Sincronização", "Use " + uso + "."),
+                view=visual.cartao("Sincronização", "Use " + uso + ".", None if comando == "syncroles" else visual.AZUL),
                 mention_author=False,
                 allowed_mentions=SEM_MENCOES,
             )
@@ -339,15 +339,15 @@ class Sincronizacao:
         """O registro é local, independente do vínculo entre servidores."""
         cog = self.bot.get_cog("SelfRoles")
         msg = await ctx.reply(
-            view=visual.cartao("Cargos", "Conferindo os cargos…" if cog else "Registro indisponível"),
+            view=visual.cartao("Cargos", "Conferindo os cargos…" if cog else "Registro indisponível", None),
             mention_author=False, allowed_mentions=SEM_MENCOES,
         )
         if cog is None:
             return
         try:
             resumo = await cog.sync_roles(ctx.guild)
-            vista = visual.cartao("Cargos", resumo)
+            vista = visual.cartao("Cargos", resumo, None)
         except Exception:
             logger.exception("Falha ao sincronizar o registro da guilda %s", ctx.guild.id)
-            vista = visual.cartao("Cargos", "Não consegui concluir. Tente de novo com `_cmd syncroles`", visual.AMBAR)
+            vista = visual.cartao("Cargos", "Não consegui concluir. Tente de novo com `_cmd syncroles`", None)
         await msg.edit(view=vista, allowed_mentions=SEM_MENCOES)

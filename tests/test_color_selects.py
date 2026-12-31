@@ -4,15 +4,42 @@ from unittest.mock import AsyncMock, Mock
 
 import discord
 import pytest
+from discord.http import handle_message_parameters
 
 from cogs.color_roles import (
     ColorRolesCog,
     _ColorPublicPanelView,
+    _ColorRoleLinkModal,
+    _ColorSlotEditModal,
+    _ColorTemplatesEditModal,
+    _ColorUnifiedEditView,
+    _ConfirmActionView,
     _deepcopy_default_config,
 )
 
 pytestmark = pytest.mark.asyncio
 PLACEHOLDER = "❀﹒﹒𝘚𝘦𝘭𝘦𝘤𝘪𝘰𝘯𝘦 𝘴𝘶𝘢 𝘤𝘰𝘳"
+
+
+def attachment(filename, aid=200):
+    return discord.Attachment(
+        data={"id": str(aid), "filename": filename, "size": 2048, "url": "https://example.org/p.png",
+              "proxy_url": "https://example.org/p.png", "content_type": "image/png"},
+        state=NS(http=Mock()),
+    )
+
+
+def assert_palette(view, filename):
+    assert isinstance(view, discord.ui.LayoutView)
+    assert view.menu.view is view
+    card, = view.to_components()
+    assert card["type"] == 17 and card.get("accent_color") is None
+    gallery, row = card["components"]
+    assert gallery["type"] == 12 and row["type"] == 1
+    image, = gallery["items"]
+    assert image["media"]["url"] == f"attachment://{filename}"
+    select, = row["components"]
+    assert select["type"] == 3 and select["placeholder"] == PLACEHOLDER
 
 
 @pytest.fixture
@@ -33,7 +60,8 @@ async def test_each_existing_palette_has_only_one_persistent_select(colors):
         (view,) = call.args
         assert call.kwargs["message_id"] == config["message_ids"][index]
         assert view.is_persistent()
-        menu, = view.children
+        assert_palette(view, f"colors-{index + 1}.png")
+        menu = view.menu
         assert isinstance(menu, discord.ui.Select)
         assert not menu.disabled and menu.max_values == menu.min_values == 1
         assert menu.placeholder == PLACEHOLDER
@@ -51,7 +79,8 @@ async def test_selection_uses_real_slot_after_reorder(colors):
     payload = cog._public_message_kwargs(1, 1)
     assert set(payload) == {"file", "view"}
     assert payload["file"].filename == "colors-1.png"
-    menu, = payload["view"].children
+    assert_palette(payload["view"], payload["file"].filename)
+    menu = payload["view"].menu
     assert [(o.label, o.value) for o in menu.options] == [
         ("1. Rosa bebê", "25"), ("2. Azul escuro", "4"), ("3. Vermelho", "11"),
     ]
@@ -64,14 +93,15 @@ async def test_selection_uses_real_slot_after_reorder(colors):
         await menu.callback(interaction)
     assert cog._handle_public_pick.await_count == 1
     config["enabled"] = False
-    assert _ColorPublicPanelView(cog, 1, 1).children[0].disabled
+    assert _ColorPublicPanelView(cog, 1, 1).menu.disabled
 
 
 async def test_upgrade_reuses_attachments_and_skips_other_messages(colors):
     cog, config = colors
     def message(component, author=42, placeholder=None):
         child = NS(custom_id=component, placeholder=placeholder)
-        return NS(author=NS(id=author), components=[NS(children=[child])], edit=AsyncMock())
+        return NS(author=NS(id=author), components=[NS(children=[child])], edit=AsyncMock(),
+                  attachments=[attachment("paleta-antiga.png")])
     messages = {
         101: message("color:pick:1:4"), 102: message("color:select:1:2", placeholder=PLACEHOLDER),
         103: message("color:pick:1:26", 88),
@@ -81,12 +111,17 @@ async def test_upgrade_reuses_attachments_and_skips_other_messages(colors):
     cog._make_block_image = Mock(side_effect=AssertionError("A migração não gera uma imagem"))
     await cog._upgrade_color_selects(guild)
     await cog._upgrade_color_selects(guild)
-    messages[101].edit.assert_awaited_once()
-    args = messages[101].edit.await_args.kwargs
-    assert list(args) == ["view"]
-    assert isinstance(args["view"].children[0], discord.ui.Select)
-    assert args["view"].children[0].placeholder == PLACEHOLDER
-    messages[102].edit.assert_not_awaited()
+    for mid in (101, 102):
+        msg = messages[mid]
+        msg.edit.assert_awaited_once()
+        args = msg.edit.await_args.kwargs
+        assert_palette(args["view"], "paleta-antiga.png")
+        assert args["attachments"] == msg.attachments
+        with handle_message_parameters(**args) as data:
+            assert data.payload["flags"] & (1 << 15)
+            assert not data.files and not data.multipart
+            assert data.payload["embeds"] == [] and data.payload["content"] is None
+            assert data.payload["attachments"][0]["id"] == msg.attachments[0].id
     messages[103].edit.assert_not_awaited()
     assert config["message_ids"] == [101, 102, 103]
 
@@ -94,7 +129,8 @@ async def test_upgrade_reuses_attachments_and_skips_other_messages(colors):
 async def test_old_select_changes_only_its_view_on_reload(colors):
     cog, config = colors
     child = NS(custom_id="color:select:1:1", placeholder="❀﹒﹒𝘚𝘦𝘭𝘦𝘤𝘪𝘰𝘯𝘦 𝘰 𝘴𝘦𝘶 𝘤𝘢𝘳𝘨𝘰")
-    msg = NS(author=cog.bot.user, components=[NS(children=[child])], edit=AsyncMock())
+    msg = NS(author=cog.bot.user, components=[NS(children=[child])], edit=AsyncMock(),
+             attachments=[attachment("colors-1.png")])
     config["message_ids"] = [101]
     channel = NS(fetch_message=AsyncMock(return_value=msg))
     cog.bot.guilds = [NS(id=1, get_channel_or_thread=lambda _: channel)]
@@ -103,8 +139,8 @@ async def test_old_select_changes_only_its_view_on_reload(colors):
     await cog.cog_load()
     await cog.on_ready()
     msg.edit.assert_awaited_once()
-    assert set(msg.edit.await_args.kwargs) == {"view"}
-    menu, = msg.edit.await_args.kwargs["view"].children
+    assert_palette(msg.edit.await_args.kwargs["view"], "colors-1.png")
+    menu = msg.edit.await_args.kwargs["view"].menu
     assert menu.placeholder == PLACEHOLDER and menu.custom_id == child.custom_id
 
 
@@ -136,19 +172,27 @@ async def test_color_switch_toggle_and_stale_panels(colors):
     interaction.message.id = 999
     await cog._handle_public_pick(interaction, 15)
     assert member.remove_roles.await_count == 2
-    assert all(call.kwargs["ephemeral"] for call in interaction.followup.send.await_args_list)
+    for call in interaction.followup.send.await_args_list:
+        assert call.kwargs["ephemeral"]
+        assert isinstance(call.kwargs["view"], discord.ui.LayoutView)
+        assert call.kwargs["view"].children[0].accent_color is None
 
 
 async def test_enabling_published_palettes_does_not_reupload_the_png(colors):
     cog, cfg = colors
-    messages = {mid: NS(edit=AsyncMock()) for mid in cfg["message_ids"]}
+    messages = {
+        mid: NS(author=cog.bot.user, id=mid, edit=AsyncMock(), attachments=[attachment(f"colors-{i}.png")])
+        for i, mid in enumerate(cfg["message_ids"], 1)
+    }
     channel = NS(fetch_message=AsyncMock(side_effect=messages.get))
     cog.bot.get_channel = Mock(return_value=channel)
     cog._make_block_image = Mock(side_effect=AssertionError("A imagem já foi enviada"))
     await cog._refresh_public_panel_messages(1, components_only=True)
     for message in messages.values():
-        assert set(message.edit.await_args.kwargs) == {"view"}
-        assert not message.edit.await_args.kwargs["view"].children[0].disabled
+        args = message.edit.await_args.kwargs
+        assert args["attachments"] == message.attachments
+        assert_palette(args["view"], message.attachments[0].filename)
+        assert not args["view"].menu.disabled
 
 
 async def test_switching_colors_preserves_a_registration_role_with_the_same_name(colors):
@@ -157,3 +201,44 @@ async def test_switching_colors_preserves_a_registration_role_with_the_same_name
     profile, color = [NS(id=rid, name="Vermelho escuro", is_default=lambda: False) for rid in (300, 301)]
     cog.db.guild_cache[1]["self_roles"] = {"posts": {"teams": {"panel": {"options": [{"role_id": "300"}]}}}}
     assert cog._member_color_roles(NS(id=1), NS(roles=[profile, color])) == [color]
+
+
+async def test_reload_keeps_v2_card_and_skips_unrelated_messages_or_missing_images(colors):
+    cog, cfg = colors
+    view = _ColorPublicPanelView(cog, 1, 1)
+    messages = {
+        101: NS(author=cog.bot.user, edit=AsyncMock(), attachments=[attachment("colors-1.png")],
+                components=[discord.components._component_factory(c) for c in view.to_components()]),
+        102: NS(author=cog.bot.user, edit=AsyncMock(), attachments=[attachment("colors-2.png")],
+                components=[NS(children=[NS(custom_id="unrelated")])]),
+        103: NS(id=103, author=cog.bot.user, edit=AsyncMock(), attachments=[],
+                components=[NS(children=[NS(custom_id="color:select:1:3")])]),
+    }
+    channel = NS(fetch_message=AsyncMock(side_effect=messages.get))
+    guild = NS(id=1, get_channel_or_thread=lambda _: channel)
+    await cog._upgrade_color_selects(guild)
+    for message in messages.values():
+        message.edit.assert_not_awaited()
+    assert cfg["message_ids"] == [101, 102, 103]
+
+
+async def test_color_editor_and_confirmation_have_no_accents(colors):
+    cog, _ = colors
+    view = _ColorUnifiedEditView(cog, guild_id=1, owner_id=7)
+    assert len(view.children) == 3
+    for modal in (_ColorRoleLinkModal(view, 1, 1), _ColorSlotEditModal(view, 1, 1), _ColorTemplatesEditModal(view)):
+        for field in modal.to_dict()["components"]:
+            assert field["type"] == 18 and field["component"]["type"] == 4
+    assert all(card["type"] == 17 and card.get("accent_color") is None for card in view.to_components())
+    assert all(item.style == discord.ButtonStyle.secondary for item in view.walk_children()
+               if isinstance(item, discord.ui.Button))
+    action = AsyncMock()
+    prompt = _ConfirmActionView(7, action, "Remover opção?", "Opção removida")
+    assert prompt.children[0].accent_color is None and prompt.description.content == "Remover opção?"
+    interaction = NS(user=NS(id=7), response=NS(defer=AsyncMock()), edit_original_response=AsyncMock())
+    assert await prompt.interaction_check(interaction)
+    await prompt.confirm.callback(interaction)
+    action.assert_awaited_once()
+    result = interaction.edit_original_response.await_args.kwargs["view"]
+    assert result.children[0].accent_color is None
+    assert result.children[0].children[0].content == "Opção removida"
