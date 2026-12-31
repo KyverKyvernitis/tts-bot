@@ -1,4 +1,5 @@
 from copy import deepcopy
+from io import BytesIO
 from types import SimpleNamespace as NS
 from unicodedata import normalize
 from unittest.mock import AsyncMock, Mock
@@ -6,12 +7,13 @@ from unittest.mock import AsyncMock, Mock
 import discord
 import pytest
 from discord.http import handle_message_parameters
-from PIL import ImageDraw
+from PIL import Image, ImageDraw
 
 from cogs.color_roles import (
     ColorRolesCog,
     _AddOptionButton,
     _BlockSlotSelect,
+    _color_dot_png,
     _ColorPublicPanelView,
     _ColorRoleLinkModal,
     _ColorSlotEditModal,
@@ -76,6 +78,151 @@ async def test_each_existing_palette_has_only_one_persistent_select(colors):
             slot = str(index * 10 + position)
             assert option.value == slot
             assert option.label == f"{slot}. {config['slots'][slot]['name']}"
+
+
+@pytest.mark.parametrize("color", ["#000000", "#ffffff", "#8217e3"])
+async def test_color_dot_is_transparent_with_a_contrasting_edge_and_exact_fill(color):
+    data = _color_dot_png(color)
+    assert len(data) < 256 * 1024
+    with Image.open(BytesIO(data)) as image:
+        assert (image.format, image.size, image.mode) == ("PNG", (128, 128), "RGBA")
+        assert image.getpixel((0, 0))[3] == 0
+        assert image.getpixel((64, 64)) == (*bytes.fromhex(color[1:]), 255)
+        edge = image.getpixel((64, 7))
+        assert 0 < edge[3] < 255
+        assert edge[0] < 10 if color == "#ffffff" else edge[0] > 245
+
+
+@pytest.fixture
+def published_colors(colors):
+    cog, cfg = colors
+    cfg.update(panel_layout=[{"slots": [25, 4]}, {"slots": [11]}], message_ids=[101, 102])
+    cfg["slots"]["25"]["role_id"] = 700
+    cfg["slots"]["4"]["role_hex"] = "#620A33"
+    role = NS(id=700, colour=discord.Colour(0x620A33))
+    messages, remote = {}, []
+    channel = NS(fetch_message=AsyncMock(side_effect=messages.get))
+    guild = NS(id=1, get_channel_or_thread=lambda _: channel, get_role=lambda rid: role if rid == role.id else None)
+    role.guild = guild
+    cog.bot.guilds = [guild]
+    cog.bot.get_guild = lambda gid: guild if gid == 1 else None
+    cog.bot.get_channel = lambda _: channel
+
+    def create(*, name, image):
+        emoji = NS(name=name, id=5000 + len(remote), image=image)
+        remote.append(emoji)
+        return emoji
+
+    cog.bot.fetch_application_emojis = AsyncMock(side_effect=lambda: remote.copy())
+    cog.bot.create_application_emoji = AsyncMock(side_effect=create)
+
+    for index, mid in enumerate(cfg["message_ids"], 1):
+        def update(*, view, mid=mid, **kwargs):
+            messages[mid].components = [discord.components._component_factory(c) for c in view.to_components()]
+
+        messages[mid] = NS(id=mid, author=cog.bot.user, edit=AsyncMock(side_effect=update),
+                           attachments=[attachment(f"colors-{index}.png")])
+        update(view=_ColorPublicPanelView(cog, 1, index))
+    yield cog, messages, remote, role
+    cog.cog_unload()
+
+
+async def test_published_selects_reuse_application_emojis_across_slots_and_restarts(published_colors):
+    cog, messages, remote, _ = published_colors
+    cog._make_block_image = Mock(side_effect=AssertionError("O PNG original deve ser mantido"))
+    await cog.on_ready()
+    await cog._color_emojis._task
+    assert len(remote) == 2
+    with Image.open(BytesIO(remote[0].image)) as image:
+        assert image.getpixel((64, 64)) == (0x62, 0x0A, 0x33, 255)
+    for index, msg in enumerate(messages.values(), 1):
+        msg.edit.assert_awaited_once()
+        args = msg.edit.await_args.kwargs
+        assert args["attachments"] == msg.attachments
+        assert_palette(args["view"], f"colors-{index}.png")
+        with handle_message_parameters(**args) as data:
+            assert not data.files
+            options = data.payload["components"][0]["components"][1]["components"][0]["options"]
+            assert all(int(o["emoji"]["id"]) == remote[index - 1].id for o in options)
+    options = messages[101].edit.await_args.kwargs["view"].menu.options
+    assert [(o.label, o.value) for o in options] == [("1. Rosa claro", "25"), ("2. Azul escuro", "4")]
+    assert messages[102].edit.await_args.kwargs["view"].menu.options[0].label == "3. Vermelho"
+    cog.cog_unload()
+    restarted = ColorRolesCog(cog.bot)
+    await restarted.on_ready()
+    await restarted._color_emojis._task
+    assert cog.bot.fetch_application_emojis.await_count == 2
+    assert cog.bot.create_application_emoji.await_count == 2
+    for msg in messages.values():
+        msg.edit.assert_awaited_once()
+    restarted.cog_unload()
+
+
+async def test_startup_shares_emojis_between_guilds_and_ignores_unpublished_palettes(published_colors):
+    cog, messages, remote, _ = published_colors
+    first = cog._get_config(1)
+    second = _deepcopy_default_config()
+    second.update(enabled=True, channel_id=22, message_ids=[201], panel_layout=[{"slots": [11, 30]}])
+    cog.db.get_color_roles_config = {1: first, 2: second}.get
+    second_panel = _ColorPublicPanelView(cog, 2, 1)
+    other = NS(id=201, author=cog.bot.user, edit=AsyncMock(), attachments=[attachment("colors-1.png")],
+               components=[discord.components._component_factory(c) for c in second_panel.to_components()])
+    channel = NS(fetch_message=AsyncMock(return_value=other))
+    cog.bot.guilds.extend([NS(id=2, get_channel_or_thread=lambda _: channel),
+                           NS(id=3, get_channel_or_thread=lambda _: None)])
+    cog.bot.get_guild = {guild.id: guild for guild in cog.bot.guilds}.get
+    await cog.on_ready()
+    await cog._color_emojis._task
+    cog.bot.fetch_application_emojis.assert_awaited_once()
+    assert len(remote) == 3
+    red = messages[102].edit.await_args.kwargs["view"].menu.options[0]
+    shared, white = other.edit.await_args.kwargs["view"].menu.options
+    assert red.emoji == shared.emoji and white.emoji != shared.emoji
+    assert red.label == "3. Vermelho" and shared.label == "1. Vermelho"
+
+
+async def test_role_color_change_refreshes_only_its_panel_and_open_editor(published_colors):
+    cog, messages, remote, role = published_colors
+    await cog.on_ready()
+    await cog._color_emojis._task
+    for msg in messages.values():
+        msg.edit.reset_mock()
+    editor = _ColorUnifiedEditView(cog, guild_id=1, owner_id=7)
+    editor.message = NS(edit=AsyncMock())
+    cog._color_editors.add(editor)
+    before = NS(colour=role.colour)
+    await cog.on_guild_role_update(before, role)
+    messages[101].edit.assert_not_awaited()
+    role.colour = discord.Colour(0x2A8BEC)
+    await cog.on_guild_role_update(before, role)
+    await cog._color_emojis._task
+    assert len(remote) == 3
+    messages[102].edit.assert_not_awaited()
+    menu = messages[101].edit.await_args.kwargs["view"].menu
+    editor_menu = next(m for m in editor.walk_children() if isinstance(m, _BlockSlotSelect))
+    for select in (menu, editor_menu):
+        assert [o.emoji.id for o in select.options] == [remote[2].id, remote[0].id]
+        assert [o.value for o in select.options] == ["25", "4"]
+    assert editor_menu.options[0].default
+    with Image.open(BytesIO(remote[2].image)) as image:
+        assert image.getpixel((64, 64)) == (42, 139, 236, 255)
+
+
+async def test_application_emoji_limit_keeps_text_select_and_schedules_retry(published_colors):
+    cog, messages, remote, _ = published_colors
+    cog.bot.create_application_emoji.side_effect = discord.Forbidden(
+        NS(status=403, reason="Forbidden"), {"message": "Forbidden", "code": 50013},
+    )
+    await cog.on_ready()
+    await cog._color_emojis._task
+    assert not remote
+    cog.bot.create_application_emoji.assert_awaited_once()
+    assert cog._color_emojis._retry_handle is not None
+    for msg in messages.values():
+        msg.edit.assert_not_awaited()
+    menu = _ColorPublicPanelView(cog, 1, 1).menu
+    assert not menu.disabled and all(o.emoji is None for o in menu.options)
+    assert [o.value for o in menu.options] == ["25", "4"]
 
 
 @pytest.mark.parametrize("panels", [

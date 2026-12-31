@@ -25,10 +25,10 @@ export function ColorRolesPanelPreview(props: PreviewCoreProps) {
   const firstNumber = 1 + allUsedColorSlots(layout.slice(0, panelIndex)).length;
   const rawSlots = draft["color_roles.slots"];
   const slots = rawSlots && typeof rawSlots === "object" ? rawSlots as Record<string, DashboardColorSlot> : {};
-  const panelSlots = (panel?.slots ?? []).map((number) => ({
-    ...(slots[String(number)] || ({ number, name: `Cor ${number}`, text_hex: "", role_hex: "", role_id: 0, role_name: `Cor ${number}`, managed: false } as DashboardColorSlot)),
-    number,
-  }));
+  const panelSlots = (panel?.slots ?? []).map((number) => {
+    const slot = { ...slots[String(number)], number };
+    return { number, name: slot.name || `Cor ${number}`, color: colorRoleHex(slot, guildOptions) };
+  });
 
   const commitLayout = (next: typeof layout) => {
     if (layoutField && onChange) onChange(layoutField, next);
@@ -70,7 +70,7 @@ export function ColorRolesPanelPreview(props: PreviewCoreProps) {
     <div className="osk-color-panel-canvas" data-panel={panelIndex + 1}>
       <div className="osk-color-panel-canvas__image" aria-label={`Imagem de opções do Painel ${panelIndex + 1}`}>
         {panelSlots.map((slot, index) => {
-          const color = colorRoleHex(slot, guildOptions);
+          const { color } = slot;
           const selected = selectedColorSlot === slot.number;
           return (
             <button
@@ -89,7 +89,7 @@ export function ColorRolesPanelPreview(props: PreviewCoreProps) {
               onClick={(event) => { event.stopPropagation(); selectSlot(slot.number); }}
               onDoubleClick={(event) => { event.stopPropagation(); selectSlot(slot.number, true); }}
             >
-              <b>{firstNumber + index}.</b><span>{String(slot.name || `Cor ${slot.number}`)}</span>
+              <b>{firstNumber + index}.</b><span>{slot.name}</span>
             </button>
           );
         })}
@@ -99,6 +99,11 @@ export function ColorRolesPanelPreview(props: PreviewCoreProps) {
         ariaLabel="Escolha uma cor" placeholder={COLOR_SELECT_PLACEHOLDER}
         value={selectedSlot ? String(selectedSlot.number) : ""}
         options={panelSlots.map((slot, index) => ({ value: String(slot.number), label: `${firstNumber + index}. ${slot.name}`.slice(0, 100) }))}
+        renderLeading={({ value }) => {
+          const color = panelSlots.find((slot) => slot.number === Number(value))?.color;
+          return color && <span aria-hidden="true" className="osk-color-option-dot"
+            data-dark-color={needsLightOutline(color, 128) || undefined} style={{ backgroundColor: color }} />;
+        }}
         disabled={!interactive || !slotsField}
         onChange={value => selectSlot(Number(value), true)}
       />

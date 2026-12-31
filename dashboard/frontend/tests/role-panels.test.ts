@@ -41,6 +41,21 @@ test("a prévia de cores mantém a paleta e pede a escolha da cor", () => {
   const html = renderToStaticMarkup(createElement(ColorRolesPanelPreview, { fields: [], draft: {} }));
   assert.match(html, /Imagem de opções do Painel 1/);
   assert.match(html, /❀﹒﹒𝘚𝘦𝘭𝘦𝘤𝘪𝘰𝘯𝘦 𝘴𝘶𝘢 𝘤𝘰𝘳/);
+  assert.doesNotMatch(html, /osk-color-option-dot/);
+});
+
+test("a bolinha do seletor usa a cor atual do cargo vinculado, mesmo após reordenar", () => {
+  const html = renderToStaticMarkup(createElement(ColorRolesPanelPreview, {
+    fields: [], selectedColorSlot: 25, guildOptions: {
+      ok: true, channels: [], roles: [{ id: "700", name: "Vinho", color: 0x620a33 }],
+    },
+    draft: {
+      "color_roles.panel_layout": [{ id: "a", slots: [4, 25] }],
+      "color_roles.slots": { "25": { role_id: "700", role_hex: "#FFFFFF", name: "Vinho" } },
+    },
+  }));
+  assert.match(html, /class="osk-color-option-dot" data-dark-color="true" style="background-color:#620A33"/);
+  assert.match(html, />2\. Vinho</);
 });
 
 test("a prévia, o seletor e o editor contam as cores dos painéis anteriores", () => {

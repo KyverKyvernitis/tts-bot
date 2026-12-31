@@ -2897,6 +2897,15 @@
   box-shadow: 0 0 0 3px rgba(111, 82, 246, .07);
 }
 .osk-color-panel-canvas__slot:disabled { opacity: 1; }
+.osk-color-option-dot {
+  width: 18px;
+  height: 18px;
+  border-radius: 50%;
+  box-shadow: inset 0 0 0 1px rgba(0, 0, 0, .59);
+}
+.osk-color-option-dot[data-dark-color] {
+  box-shadow: inset 0 0 0 1px rgba(255, 255, 255, .69);
+}
 .osk-color-panel-canvas__select { margin-top: 0; }
 
 /* Lista compacta de cores, usada tanto na seção quanto no editor do painel. */

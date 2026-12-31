@@ -5,12 +5,14 @@ import io
 import logging
 import re
 import time
+import weakref
 from copy import deepcopy
 from typing import Any, Awaitable, Callable
 
 import discord
 from discord.ext import commands
 
+from cogs.tts.interface.application_emojis import ApplicationSelectEmojis
 from utility.interaction_safety import safe_defer_interaction, safe_send_interaction_message
 from utility.role_menu import COLOR_SELECT_PLACEHOLDER, ControlCard, notice, walk_components
 
@@ -149,12 +151,8 @@ def _panel_positions(config: dict[str, Any], block_index: int) -> dict[int, int]
     return {slot: position for position, slot in enumerate(layout[block_index - 1]["slots"], start=start)}
 
 
-def _color_options(config: dict[str, Any], block_index: int, selected: int | None = None) -> list[discord.SelectOption]:
-    options = []
-    for number, position in _panel_positions(config, block_index).items():
-        name = str(config["slots"][str(number)]["name"]).strip() or f"Cor {position}"
-        options.append(discord.SelectOption(label=f"{position}. {name}"[:100], value=str(number), default=selected == number))
-    return options
+def _emoji_ids(options: list[discord.SelectOption]) -> tuple[int | None, ...]:
+    return tuple(option.emoji.id if option.emoji else None for option in options)
 
 
 def _clean_hex(value: str | None, fallback: str) -> str:
@@ -166,6 +164,21 @@ def _clean_hex(value: str | None, fallback: str) -> str:
     if not re.fullmatch(r"#[0-9a-fA-F]{6}", raw):
         return fallback
     return raw.lower()
+
+
+def _color_dot_png(color: str) -> bytes:
+    """Gera uma amostra da cor do cargo com fundo transparente e borda de contraste."""
+    if Image is None or ImageDraw is None:
+        raise RuntimeError("Pillow não está disponível.")
+    red, green, blue = bytes.fromhex(color[1:])
+    dark = 299 * red + 587 * green + 114 * blue < 128000
+    outline = (255, 255, 255, 175) if dark else (0, 0, 0, 150)
+    image = Image.new("RGBA", (384, 384))
+    ImageDraw.Draw(image).ellipse((15, 15, 368, 368), fill=color, outline=outline, width=15)
+    output = io.BytesIO()
+    resampling = getattr(Image, "Resampling", Image)
+    image.resize((128, 128), resampling.LANCZOS).save(output, format="PNG")
+    return output.getvalue()
 
 
 def _font(size: int, *, bold: bool = True, kind: str = "math"):
@@ -497,7 +510,7 @@ class _ColorRoleLinkModal(discord.ui.Modal):
 class _ColorPickerSelect(discord.ui.Select):
     def __init__(self, cog: "ColorRolesCog", guild_id: int, block_index: int):
         cfg = cog._get_config(guild_id)
-        options = _color_options(cfg, block_index)
+        options = cog._color_options(guild_id, cfg, block_index)
         super().__init__(
             custom_id=f"color:select:{guild_id}:{block_index}",
             placeholder=COLOR_SELECT_PLACEHOLDER,
@@ -706,7 +719,9 @@ class _BlockSlotSelect(discord.ui.Select):
     def __init__(self, view: "_ColorUnifiedEditView", block_index: int):
         self.view_ref = view
         self.block_index = int(block_index)
-        options = _color_options(view.cog._get_config(view.guild_id), block_index, view.selected_slot_for(block_index))
+        options = view.cog._color_options(
+            view.guild_id, view.cog._get_config(view.guild_id), block_index, view.selected_slot_for(block_index),
+        )
         super().__init__(placeholder="Escolha a opção deste painel", options=options or [discord.SelectOption(label="Sem opções", value="0")], min_values=1, max_values=1, disabled=not bool(options))
 
     async def callback(self, interaction: discord.Interaction):
@@ -1009,6 +1024,7 @@ class _ColorUnifiedEditView(discord.ui.LayoutView):
         self._build_layout()
         if self.message is not None:
             await self.message.edit(**self.editor_message_payload())
+            self.cog._schedule_color_emojis(self.guild_id)
 
     async def refresh_editor_message(self, interaction: discord.Interaction):
         self._build_layout()
@@ -1019,6 +1035,7 @@ class _ColorUnifiedEditView(discord.ui.LayoutView):
         if target is not None:
             await target.edit(**payload)
             self.message = target
+            self.cog._schedule_color_emojis(self.guild_id)
 
     def _header_lines(self) -> list[str]:
         return [
@@ -1102,7 +1119,62 @@ class ColorRolesCog(commands.Cog):
         self._active_edit_messages: dict[tuple[int, int], int] = {}
         self._public_views_registered: set[tuple[int, int, int]] = set()
         self._color_panel_cd: dict[int, float] = {}
-        self._checked_color_messages: set[int] = set()
+        self._checked_color_messages: dict[int, tuple[int | None, ...]] = {}
+        self._emoji_palettes: dict[int, tuple[str, ...]] = {}
+        self._color_editors: weakref.WeakSet[_ColorUnifiedEditView] = weakref.WeakSet()
+        self._color_emojis = ApplicationSelectEmojis(
+            "oskcolor", _color_dot_png,
+            lambda: (color for palette in self._emoji_palettes.values() for color in palette),
+            generated=True, on_change=self._refresh_color_emojis,
+        )
+
+    def cog_unload(self):
+        self._color_emojis.close()
+
+    def _color_options(
+        self, guild_id: int, config: dict[str, Any], block_index: int, selected: int | None = None,
+    ) -> list[discord.SelectOption]:
+        options = []
+        for number, position in _panel_positions(config, block_index).items():
+            slot = config["slots"][str(number)]
+            name = str(slot["name"]).strip() or f"Cor {position}"
+            options.append(discord.SelectOption(
+                label=f"{position}. {name}"[:100], value=str(number), default=selected == number,
+                emoji=self._color_emojis.emoji(self._slot_effective_hex(guild_id, slot)),
+            ))
+        return options
+
+    def _track_palette(self, guild_id: int, cfg: dict[str, Any]):
+        self._emoji_palettes[guild_id] = tuple(
+            self._slot_effective_hex(guild_id, cfg["slots"][str(number)])
+            for panel in cfg["panel_layout"] for number in panel["slots"]
+        )
+
+    def _schedule_color_emojis(self, guild_id: int):
+        self._track_palette(guild_id, self._get_config(guild_id))
+        self._color_emojis.schedule(self.bot)
+
+    async def _refresh_color_emojis(self):
+        for guild_id in tuple(self._emoji_palettes):
+            guild = self.bot.get_guild(guild_id)
+            if guild is not None:
+                await self._upgrade_color_selects(guild)
+        for view in tuple(self._color_editors):
+            if view.is_finished() or view.message is None:
+                continue
+            for menu in view.walk_children():
+                if not isinstance(menu, _BlockSlotSelect):
+                    continue
+                options = self._color_options(
+                    view.guild_id, self._get_config(view.guild_id), menu.block_index,
+                    view.selected_slot_for(menu.block_index),
+                )
+                if _emoji_ids(options) != _emoji_ids(menu.options):
+                    menu.options = options
+                    try:
+                        await view.message.edit(view=view)
+                    except discord.HTTPException as exc:
+                        logger.warning("Falha ao atualizar emojis no editor de cores: %s", exc)
 
     @property
     def db(self):
@@ -1118,9 +1190,12 @@ class ColorRolesCog(commands.Cog):
         await self._restore_public_panel_views()
         await self._upgrade_color_menus()
 
-    async def _upgrade_color_menus(self):
-        for guild in self.bot.guilds:
+    async def _upgrade_color_menus(self, guilds: list[discord.Guild] | None = None):
+        # Reúna as paletas antes da primeira consulta ao catálogo compartilhado.
+        for guild in self.bot.guilds if guilds is None else guilds:
             await self._upgrade_color_selects(guild)
+        if self._emoji_palettes:
+            self._color_emojis.schedule(self.bot)
 
     async def _update_palette(self, message: discord.Message, guild_id: int, index: int, *, redraw: bool = False):
         images = [a for a in message.attachments if a.filename.lower().endswith(".png")]
@@ -1145,7 +1220,9 @@ class ColorRolesCog(commands.Cog):
         if not channel or not self.bot.user:
             return
         for index, mid in enumerate(cfg["message_ids"][:len(cfg["panel_layout"])], start=1):
-            if mid in self._checked_color_messages:
+            options = self._color_options(guild.id, cfg, index)
+            emoji_ids = _emoji_ids(options)
+            if self._checked_color_messages.get(mid) == emoji_ids:
                 continue
             try:
                 message = await channel.fetch_message(mid)
@@ -1157,8 +1234,9 @@ class ColorRolesCog(commands.Cog):
                 old_buttons = any(str(getattr(c, "custom_id", "")).startswith(f"color:pick:{guild.id}:") for c in children)
                 if menu is None and not old_buttons:
                     continue
-                previous = [(o.label, o.value) for o in getattr(menu, "options", ())]
-                desired = [(o.label, o.value) for o in _color_options(cfg, index)]
+                old_options = getattr(menu, "options", [])
+                previous = [(o.label, o.value) for o in old_options]
+                desired = [(o.label, o.value) for o in options]
                 # Os painéis de botões antigos sempre começavam em 1.
                 redraw = previous != desired if previous else index > 1
                 gallery = next((c for c in children if isinstance(c, discord.MediaGalleryComponent)), None)
@@ -1167,16 +1245,46 @@ class ColorRolesCog(commands.Cog):
                     and message.components[0].accent_color is None
                     and gallery is not None and len(gallery.items) == 1 and not gallery.items[0].description
                     and menu is not None and menu.placeholder == COLOR_SELECT_PLACEHOLDER
+                    # Não remova os emojis publicados enquanto o catálogo ainda está carregando.
+                    and (not self._color_emojis.generation or _emoji_ids(old_options) == emoji_ids)
                 )
                 if not ready and await self._update_palette(message, guild.id, index, redraw=redraw) is None:
                     continue
-                self._checked_color_messages.add(mid)
+                self._checked_color_messages[mid] = _emoji_ids(old_options) if ready else emoji_ids
             except (discord.HTTPException, RuntimeError, ValueError, OSError) as exc:
                 logger.warning("Não consegui atualizar o painel de cores %s: %s", mid, exc)
+        if any(mid in self._checked_color_messages for mid in cfg["message_ids"]):
+            self._track_palette(guild.id, cfg)
 
     @commands.Cog.listener()
     async def on_guild_join(self, guild: discord.Guild):
         await self._restore_public_panel_views(guild_ids=[int(guild.id)])
+        await self._upgrade_color_menus([guild])
+
+    @commands.Cog.listener()
+    async def on_guild_remove(self, guild: discord.Guild):
+        self._emoji_palettes.pop(guild.id, None)
+
+    @commands.Cog.listener()
+    async def on_guild_role_update(self, before: discord.Role, after: discord.Role):
+        guild_id = after.guild.id
+        if before.colour == after.colour or guild_id not in self._emoji_palettes:
+            return
+        cfg = self._get_config(guild_id)
+        affected = [
+            index for index, panel in enumerate(cfg["panel_layout"], 1)
+            if any(cfg["slots"][str(number)]["role_id"] == after.id for number in panel["slots"])
+        ]
+        if not affected:
+            return
+        if len(cfg["message_ids"]) == len(cfg["panel_layout"]):
+            await self._refresh_public_panel_messages(guild_id, block_indices=affected)
+        for view in tuple(self._color_editors):
+            if view.guild_id == guild_id and view.active_block in affected and not view.is_finished():
+                try:
+                    await view.force_refresh_from_background()
+                except discord.HTTPException as exc:
+                    logger.warning("Falha ao atualizar a cor no editor: %s", exc)
 
     async def _restore_public_panel_views(self, guild_ids: list[int] | None = None):
         ids: set[int] = set(int(gid) for gid in (guild_ids or []) if gid)
@@ -1509,6 +1617,7 @@ class ColorRolesCog(commands.Cog):
                     message_ids.append(int(message.id))
                     cfg["message_ids"] = message_ids
                     await self._save_config(guild_id, cfg)
+                    self._schedule_color_emojis(guild_id)
                 except Exception:
                     pass
         return self._get_panel_count(guild_id)
@@ -1538,6 +1647,7 @@ class ColorRolesCog(commands.Cog):
             return False
         cfg = self._get_config(guild_id)
         if removed_message_id and channel_id:
+            self._checked_color_messages.pop(removed_message_id, None)
             channel = self.bot.get_channel(channel_id)
             if channel is not None:
                 try:
@@ -1780,6 +1890,7 @@ class ColorRolesCog(commands.Cog):
         channel = self.bot.get_channel(channel_id) if channel_id else None
         message_ids = [int(mid) for mid in (cfg.get("message_ids") or []) if mid]
         for message_id in message_ids:
+            self._checked_color_messages.pop(message_id, None)
             if channel is None:
                 break
             try:
@@ -1886,6 +1997,7 @@ class ColorRolesCog(commands.Cog):
         message_ids = await self._post_public_panel(channel, guild)
         cfg["message_ids"] = message_ids
         await self._save_config(guild_id, cfg)
+        self._schedule_color_emojis(guild_id)
 
     async def _refresh_from_panel(self, guild_id: int, block_index: int):
         # Mudar a quantidade de opções desloca a numeração dos painéis seguintes.
@@ -1933,8 +2045,10 @@ class ColorRolesCog(commands.Cog):
                 except Exception:
                     pass
                 self._public_views_registered.add(key)
+                self._checked_color_messages[message_id] = _emoji_ids(view.menu.options)
             except discord.HTTPException as exc:
                 logger.warning("Falha ao atualizar painel de cores %s: %s", message_id, exc)
+        self._schedule_color_emojis(guild_id)
 
     def _is_admin(self, member: discord.Member | None) -> bool:
         return bool(member and member.guild_permissions.administrator)
@@ -2001,6 +2115,8 @@ class ColorRolesCog(commands.Cog):
             return
         view.message = msg
         self._active_edit_messages[key] = int(msg.id)
+        self._color_editors.add(view)
+        self._schedule_color_emojis(ctx.guild.id)
 
 
 async def setup(bot: commands.Bot):
