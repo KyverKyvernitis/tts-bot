@@ -132,7 +132,7 @@ def server():
 
 def test_defaults_and_multiple_toggle_do_not_clear_other_games():
     panels = panels_from(PRESETS)
-    assert [len(p["options"]) for p in panels] == [3, 12, 2, 5, 2, 2, 5]
+    assert [len(p["options"]) for p in panels] == [2, 12, 2, 5, 2, 2, 5]
     games = panels[1]
     for rid, option in enumerate(games["options"], 20):
         option["role_id"] = str(rid)
@@ -165,7 +165,7 @@ async def test_publish_independent_channels_and_restore_with_draft(server):
     assert chosen[1]["options"][0]["role_id"] == str(role.id)
     assert len(s.roles) == 1 and not s.messages
     await publish(s.cog, s.guild, state, chosen, True)
-    assert len(s.roles) == 31
+    assert len(s.roles) == 30
     assert [m.channel.id for m in s.messages.values()] == [10, 11, 10, 10, 10, 10, 10]
     for msg, panel in zip(s.messages.values(), PRESETS, strict=True):
         menu = msg.view.menu
@@ -192,7 +192,7 @@ async def test_publish_independent_channels_and_restore_with_draft(server):
     updated = s.messages[501].edit.await_args.kwargs
     assert updated["view"].menu.placeholder == PLACEHOLDERS["games"]
     assert card_text(updated["view"]) == "**Quem joga com você?**"
-    assert len(s.roles) == 31 and len(s.messages) == 7
+    assert len(s.roles) == 30 and len(s.messages) == 7
     await withdraw(s.cog, s.guild, state, "games")
     assert "games" not in s.cog.config(1)["posts"]
     s.messages[501].delete.assert_awaited_once()
@@ -567,7 +567,7 @@ async def test_all_linked_roles_fit_in_one_confirmation_with_realistic_ids(serve
     await editor.actions.callback(request)
     confirmation = request.response.send_message.await_args.kwargs["view"]
     assert len(confirmation.pages) == 1 and len(confirmation.content.encode("utf-16-le")) <= 4000
-    assert confirmation.content.count("<@&") == 31 and "criados" not in confirmation.content
+    assert confirmation.content.count("<@&") == 30 and "criados" not in confirmation.content
     assert "Quais pings você quer receber?" in confirmation.content
     assert not s.messages
 

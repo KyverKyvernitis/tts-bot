@@ -74,21 +74,35 @@ export function withRoleMessages(raw: unknown) {
 
 function roleKey(value: unknown): string {
   return String(value ?? "").trim().replace(/^˗ˏˋ.+?´ˎ˗\s*/, "").normalize("NFKD")
-    .replace(/\p{M}/gu, "").toLowerCase().replace(/−/g, "-").replace(/\s+/g, " ");
+    .replace(/\p{M}/gu, "").toLowerCase().replace(/−/g, "-").replace(/\s+/g, " ").replace(/\s*\/\s*/g, "/");
+}
+
+function updatePronouns(panel: unknown) {
+  if (!isPlainObject(panel) || panel.id !== "pronouns" || !Array.isArray(panel.options)) return panel;
+  const defaults = defaultRolePanels().find(p => p.id === "pronouns")?.options ?? [];
+  const options = panel.options.flatMap((item: unknown) => {
+    const option = isPlainObject(item) ? item : { label: item, role_id: "" };
+    const key = roleKey(option.label);
+    if (key === "qualquer pronome") return [];
+    const preset = defaults.find(o => roleKey(o.label) === key);
+    return [preset && !option.role_id ? preset : item];
+  });
+  return options.length ? { ...panel, options } : panel;
 }
 
 // A mesma atualização do bot para quem abrir um registro antigo pelo site primeiro.
 export function registrationDrafts(panels: unknown, stored: unknown) {
-  if (!Array.isArray(panels) || !isPlainObject(stored) || Number(stored.preset_version) >= 2) return panels;
+  if (!Array.isArray(panels)) return panels;
+  const drafts = panels.map(updatePronouns);
+  if (!isPlainObject(stored) || Number(stored.preset_version) >= 2) return drafts;
   const original = ["pronouns", "games", "relationship", "gender", "community"];
-  const ids = new Set(panels.filter(isPlainObject).map(p => p.id));
-  if (!original.every(id => ids.has(id))) return panels;
+  const ids = new Set(drafts.filter(isPlainObject).map(p => p.id));
+  if (!original.every(id => ids.has(id))) return drafts;
   const posts = isPlainObject(stored.posts) ? Object.values(stored.posts).filter(isPlainObject) : [];
-  const existing = [...panels, ...posts.map(post => post.panel)].filter(isPlainObject);
+  const existing = [...drafts, ...posts.map(post => post.panel)].filter(isPlainObject);
   const labels = new Set(existing.flatMap(p => Array.isArray(p.options) ? p.options.map(
     (o: unknown) => roleKey(isPlainObject(o) ? o.label : o),
   ) : []));
-  const drafts = [...panels];
   for (const preset of defaultRolePanels()) {
     if (drafts.length >= 25) break;
     if (preset.id !== "age" && preset.id !== "pings") continue;

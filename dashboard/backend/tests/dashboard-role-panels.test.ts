@@ -9,7 +9,8 @@ const server = "112233445566778899";
 
 test("sete menus independentes usam os mesmos modelos do bot", () => {
   const presets = defaultRolePanels();
-  assert.deepEqual(presets.map(p => p.options.length), [3, 12, 2, 5, 2, 2, 5]);
+  assert.deepEqual(presets.map(p => p.options.length), [2, 12, 2, 5, 2, 2, 5]);
+  assert.deepEqual(presets[0].options.map(o => o.label), ["˗ˏˋ🌹´ˎ˗ 𝖤𝗅𝖾/𝖽𝖾𝗅𝖾", "˗ˏˋ🌷´ˎ˗ 𝖤𝗅𝖺/𝖽𝖾𝗅𝖺"]);
   assert.ok(presets.every(p => p.message.endsWith("?")));
   assert.equal(presets[1].options[2].label, "⊱  ۫ ׅ ✧ Valorant");
   assert.ok(presets[1].options.every(o => o.label.startsWith("⊱  ۫ ׅ ✧ ")));
@@ -19,6 +20,19 @@ test("sete menus independentes usam os mesmos modelos do bot", () => {
   assert.equal(presets[6].options[0].label, "˗ˏˋ👋´ˎ˗ 𝖱𝖾𝖼𝖾𝗉𝖼𝗂𝗈𝗇𝗂𝗌𝗍𝖺");
   presets[0].title = "Alterado";
   assert.equal(defaultRolePanels()[0].title, "Pronomes");
+});
+
+test("o registro antigo perde só a opção Qualquer pronome e mantém vínculos e opções personalizadas", () => {
+  const [pronouns] = defaultRolePanels();
+  const linked = { label: "˗ˏˋ💬´ˎ˗ 𝖤𝗅𝖺/𝖽𝖾𝗅𝖺", role_id: "1546919899999999999" };
+  const custom = { label: "Elu/delu", role_id: "" };
+  const options = [linked, { label: "˗ˏˋ💬´ˎ˗ 𝖰𝗎𝖺𝗅𝗊𝗎𝖾𝗋 𝗉𝗋𝗈𝗇𝗈𝗆𝖾", role_id: "" },
+    { label: "Ele/dele", role_id: "" }, custom];
+  const panels = [{ ...pronouns, options }];
+  const guild = { ...defaultGuildDoc(server), self_roles: { panels, preset_version: 2 } };
+  const values = dashboardValuesFromDocs({ guild, welcome: defaultWelcomeDoc(server), birthday: defaultBirthdayDoc(server) });
+  assert.deepEqual(values["self_roles.panels"], [{ ...pronouns, options: [linked, pronouns.options[0], custom] }]);
+  assert.equal(options.length, 4);
 });
 
 test("o site salva os rascunhos e preserva IDs longos, publicações e paletas", () => {

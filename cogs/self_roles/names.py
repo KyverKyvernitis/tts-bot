@@ -38,6 +38,26 @@ def name_key(name: str) -> str:
 
 
 _DEFAULT_NAMES = {name_key(label): label for panel in PRESETS for label in panel["options"]}
+_PRONOUN_NAMES = {
+    name_key(label): label for panel in PRESETS if panel["id"] == "pronouns" for label in panel["options"]
+}
+
+
+def update_pronouns(panel: dict) -> dict:
+    """Retira a opção antiga pelo nome, preservando a ordem, os vínculos e as opções personalizadas."""
+    if panel["id"] != "pronouns":
+        return panel
+    options = []
+    for item in panel["options"]:
+        key = name_key(item["label"])
+        if key == "qualquer pronome":
+            continue
+        if key in _PRONOUN_NAMES and not item["role_id"]:
+            item = {**item, "label": _PRONOUN_NAMES[key]}
+        options.append(item)
+    if not options or options == panel["options"]:
+        return panel
+    return {**panel, "options": options}
 
 
 def is_games_panel(panel: dict) -> bool:
@@ -46,7 +66,7 @@ def is_games_panel(panel: dict) -> bool:
 
 def registration_drafts(stored: dict) -> list[dict]:
     """Completa o registro antigo uma vez, sem alterar publicações ou recriar categorias excluídas."""
-    panels = panels_from(stored.get("panels", PRESETS))
+    panels = [update_pronouns(p) for p in panels_from(stored.get("panels", PRESETS))]
     if "panels" not in stored or stored.get("preset_version", 1) >= 2:
         return panels
     original = {"pronouns", "games", "relationship", "gender", "community"}
@@ -101,16 +121,22 @@ class RoleIndex:
         if linked and name_key(linked.name) != key:
             return linked
         matches = self.by_name.get(key, [])
-        # Uma publicação antiga pode apontar para a cópia com 🎮, inclusive quando
-        # o cargo original com ✧ já existe. Nunca escolha pela quantidade de membros.
+        # Uma publicação antiga pode apontar para uma cópia com 🎮 ou 💬.
         if game or _GAME_PREFIX.match(label):
             originals = [r for r in matches if _GAME_PREFIX.match(r.name)]
-            if linked and (linked in originals or not originals):
+        elif key in _PRONOUN_NAMES:
+            prefix = _PRONOUN_NAMES[key].split(" ", 1)[0]
+            originals = [r for r in matches if r.name.startswith(prefix)]
+        else:
+            originals = []
+        if originals:
+            if linked in originals:
                 return linked
             if len(originals) > 1:
-                raise PanelError(f"Há cargos de jogo repetidos para {label}. Confira o vínculo pelo ID")
-            if originals:
-                return originals[0]
+                raise PanelError(f"Há cargos repetidos para {label}. Confira o vínculo pelo ID")
+            return originals[0]
+        if linked and (game or key in _PRONOUN_NAMES):
+            return linked
         # A primeira publicação pode ter criado o cargo simples mesmo quando
         # já havia um decorado com membros. Reutilize o decorado sem apagar o outro.
         decorated = [r for r in matches if _PREFIX.match(r.name)]
