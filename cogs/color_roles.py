@@ -166,13 +166,16 @@ def _clean_hex(value: str | None, fallback: str) -> str:
     return raw.lower()
 
 
+def _is_dark_dot(color: str) -> bool:
+    red, green, blue = bytes.fromhex(color[1:])
+    return 299 * red + 587 * green + 114 * blue < 128000
+
+
 def _color_dot_png(color: str) -> bytes:
-    """Gera uma amostra da cor do cargo com fundo transparente e borda de contraste."""
+    """Gera a bolinha do cargo com fundo transparente, sem contorno branco."""
     if Image is None or ImageDraw is None:
         raise RuntimeError("Pillow não está disponível.")
-    red, green, blue = bytes.fromhex(color[1:])
-    dark = 299 * red + 587 * green + 114 * blue < 128000
-    outline = (255, 255, 255, 175) if dark else (0, 0, 0, 150)
+    outline = None if _is_dark_dot(color) else (0, 0, 0, 150)
     image = Image.new("RGBA", (384, 384))
     ImageDraw.Draw(image).ellipse((15, 15, 368, 368), fill=color, outline=outline, width=15)
     output = io.BytesIO()
@@ -1125,6 +1128,8 @@ class ColorRolesCog(commands.Cog):
         self._color_emojis = ApplicationSelectEmojis(
             "oskcolor", _color_dot_png,
             lambda: (color for palette in self._emoji_palettes.values() for color in palette),
+            # Só as cores que tinham contorno branco precisam de um novo emoji.
+            version_for_id=lambda color: "solid" if _is_dark_dot(color) else "",
             generated=True, on_change=self._refresh_color_emojis,
         )
 
