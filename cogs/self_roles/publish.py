@@ -7,7 +7,7 @@ import discord
 
 from utility.role_menu import walk_components
 
-from .names import RoleIndex, name_key
+from .names import RoleIndex, is_games_panel, name_key, styled_name
 from .panels import PanelError, check_role, panels_from
 from .public import LAYOUT_VERSION, menu_id, public_message, reserved_roles
 
@@ -27,34 +27,43 @@ def prepare(cog, guild, config, selected, fallback):
     chosen = [p for p in config["panels"] if selected is None or p["id"] == selected]
     if not chosen:
         raise PanelError("Mensagem indisponível")
-    reserved = reserved_roles(cog.db, guild)
-    for key, post in config.get("posts", {}).items():
-        if selected and key != selected:
-            reserved.update(int(o["role_id"]) for o in post["panel"]["options"])
-    if not guild.me or not guild.me.guild_permissions.manage_roles:
-        raise PanelError("Preciso da permissão Gerenciar cargos")
-    index = RoleIndex(guild.roles)
-    pending = set()
     for panel in chosen:
         if not panel["channel_id"]:
             panel["channel_id"] = str(fallback)
-        target_channel(guild, panel["channel_id"])
-        for option in panel["options"]:
-            if option["role_id"]:
-                role = guild.get_role(int(option["role_id"]))
-            else:
-                role = index.match(option["label"])
-                if role is None:
-                    name = name_key(option["label"])
-                    if name in pending:
-                        raise PanelError(f"Vincule os cargos com nomes iguais pelo ID: {option['label']}")
-                    pending.add(name)
-                    continue
-                option["role_id"] = str(role.id)
-            check_role(guild, role, reserved)
-            option["label"] = role.name
-    panels_from(config["panels"])
+    _resolve_roles(cog, guild, config, chosen, guild.roles, publish_all=selected is None)
     return chosen
+
+
+def _resolve_roles(cog, guild, config, chosen, roles, *, publish_all):
+    reserved = reserved_roles(cog.db, guild)
+    selected = {panel["id"] for panel in chosen}
+    for key, post in config.get("posts", {}).items():
+        if not publish_all and key not in selected:
+            reserved.update(int(o["role_id"]) for o in post["panel"]["options"])
+    if not guild.me or not guild.me.guild_permissions.manage_roles:
+        raise PanelError("Preciso da permissão Gerenciar cargos")
+    index = RoleIndex(roles)
+    pending = set()
+    for panel in chosen:
+        target_channel(guild, panel["channel_id"])
+        game = is_games_panel(panel)
+        for option in panel["options"]:
+            linked = option["role_id"]
+            if linked and not game:
+                role = guild.get_role(int(linked))
+            else:
+                role = index.match(option["label"], linked, game=game)
+            if role is None and not linked:
+                if game:
+                    option["label"] = styled_name(option["label"], panel["emoji"], game=True)
+                name = name_key(option["label"])
+                if name in pending:
+                    raise PanelError(f"Vincule os cargos com nomes iguais pelo ID: {option['label']}")
+                pending.add(name)
+                continue
+            check_role(guild, role, reserved)
+            option.update(role_id=str(role.id), label=role.name)
+    panels_from(config["panels"])
 
 
 async def fetch_owned(cog, guild, post):
@@ -91,15 +100,13 @@ async def withdraw(cog, guild, config, key):
 
 async def publish(cog, guild, config, chosen, publish_all):
     posts = config.setdefault("posts", {})
-    reserved = reserved_roles(cog.db, guild)
-    for panel in chosen:
-        target_channel(guild, panel["channel_id"])
-        for option in panel["options"]:
-            if option["role_id"]:
-                role = guild.get_role(int(option["role_id"]))
-                check_role(guild, role, reserved)
-                option["label"] = role.name
-    panels_from(config["panels"])
+    # O cache pode estar incompleto ou um cargo pode ter aparecido após a prévia.
+    missing_games = any(
+        is_games_panel(panel) and any(not o["role_id"] for o in panel["options"])
+        for panel in chosen
+    )
+    roles = await guild.fetch_roles() if missing_games else guild.roles
+    _resolve_roles(cog, guild, config, chosen, roles, publish_all=publish_all)
 
     # O rascunho pode mudar no site durante a criação de vários cargos.
     before = cog.config(guild.id)
