@@ -51,10 +51,12 @@ class ApplicationSelectEmojis:
     """Reuse registered emojis and retry missing assets independently."""
 
     def __init__(self, namespace, assets, ids, *, dynamic_ids=None, remote_assets=None,
-                 version_for_id=None):
+                 version_for_id=None, generated=False, on_change=None):
         self.namespace, self.assets, self.ids = namespace, assets, ids
         self.dynamic_ids, self.remote_assets = dynamic_ids, remote_assets
         self.version_for_id = version_for_id
+        self.generated = generated
+        self.on_change = on_change
         self._known = {}
         self.generation = 0
         self._bot = None
@@ -186,6 +188,11 @@ class ApplicationSelectEmojis:
         self._task = asyncio.create_task(self._synchronize(bot))
 
     async def _refresh_views(self):
+        if self.on_change is not None:
+            try:
+                await self.on_change()
+            except Exception:
+                log.exception("Failed to refresh %s emoji menus", self.namespace)
         for view in tuple(self._views):
             if view._is_expired() or getattr(view, 'is_finished', lambda: False)():
                 continue
@@ -198,6 +205,19 @@ class ApplicationSelectEmojis:
                 raise
             except Exception as error:
                 log.debug('[cd_emoji] panel_update type=%s', type(error).__name__)
+
+    async def _render_image(self, bot, asset_id):
+        if self.generated:
+            # Trusted local renderers produce an upload-ready image, including alpha.
+            return await asyncio.to_thread(self.assets, asset_id)
+        cover = self.assets(asset_id)
+        remote_asset = False
+        if not cover and self.remote_assets is not None:
+            cover = self.remote_assets(bot, asset_id)
+            if inspect.isawaitable(cover):
+                cover = await cover
+            remote_asset = bool(cover)
+        return square_emoji(cover, allow_avatar_formats=remote_asset) if cover else None
 
     async def _synchronize(self, bot):
         requested = self._requested_ids
@@ -232,17 +252,10 @@ class ApplicationSelectEmojis:
                 if self._pending.get(name, {}).get('retry_at', 0) > time.monotonic():
                     continue
                 try:
-                    cover = self.assets(asset_id)
-                    remote_asset = False
-                    if not cover and self.remote_assets is not None:
-                        cover = self.remote_assets(bot, asset_id)
-                        if inspect.isawaitable(cover):
-                            cover = await cover
-                        remote_asset = bool(cover)
-                    if not cover:
+                    image = await self._render_image(bot, asset_id)
+                    if not image:
                         self._failed(asset_id, name, 'local_asset_missing')
                         continue
-                    image = square_emoji(cover, allow_avatar_formats=remote_asset)
                 except asyncio.CancelledError:
                     raise
                 except Exception as error:
