@@ -339,21 +339,20 @@ impl Panel {
 
     fn observe(&mut self, model: &mut Comparator, event: &Value) {
         let previous = model.queue().snapshot().unwrap();
-        // A profile can share the guild ID. It cannot prove a cut, add a
-        // section requirement or authorize a waiting frame.
-        let kind = &event["type"];
-        if !event["user_id"].is_null() || !(kind.is_null() || kind == "" || kind == "guild") {
-            return model.invalidate(previous.revision);
-        }
-        let Some(revision) = event["dashboard_revision"].as_u64() else {
-            return model.invalidate(previous.revision);
-        };
         // While the reader is valid, consecutive writes can supersede a late
         // event. Once a read fails, a write cannot count as its repair.
         let current = if model.queue().suspended() {
             previous
         } else {
             self.through(previous, u64::MAX)
+        };
+        // Only our own consecutive writes can advance the floor here. A
+        // profile (even from this guild) cannot supply a revision or a cut.
+        let kind = &event["type"];
+        let guild = event["user_id"].is_null() && (kind.is_null() || kind == "" || kind == "guild");
+        let Some(revision) = event["dashboard_revision"].as_u64().filter(|_| guild) else {
+            self.floor.global = self.floor.global.max(current.revision);
+            return model.invalidate(current.revision);
         };
         if self.conflicts(current, event, revision) {
             self.needs_source = true;

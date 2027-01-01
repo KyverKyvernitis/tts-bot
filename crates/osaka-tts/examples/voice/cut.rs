@@ -776,6 +776,42 @@ fn a_birthday_write_does_not_confirm_a_spurious_tts_section() {
 }
 
 #[test]
+fn invalid_read_cannot_undo_a_write_and_let_a_late_read_start_b() {
+    for section in ["birthday", "tts"] {
+        let write = json!({"event":"write","section":section,"revision":8,"enabled":true});
+        let late = json!({"event":"observe","dashboard_revision":7,"tts_enabled":true});
+        let repair = json!({"event":"observe","dashboard_revision":8,
+            "dashboard_section_revisions":{(section):8},"tts_enabled":true,"tts_last_disabled_revision":0});
+        for invalid in [
+            json!({"event":"observe","type":"user","dashboard_revision":8}),
+            json!({"event":"observe","type":"guild","user_id":"42","dashboard_revision":99,
+                "dashboard_section_revisions":{"tts":99},"tts_enabled":false,"tts_last_disabled_revision":99}),
+            json!({"event":"observe","tts_enabled":true}),
+        ] {
+            let mut trace = vec![
+                write.clone(),
+                invalid,
+                late.clone(),
+                prepared(),
+                finish_a(),
+                frame(),
+            ];
+            check(
+                &initial(),
+                &trace,
+                json!({"starts_B":0,"suspended":true,"next":"B","discarded_once":[]}),
+            );
+            trace.extend([repair.clone(), frame()]);
+            check(
+                &initial(),
+                &trace,
+                json!({"starts_B":1,"suspended":false,"next":"C","discarded_once":[]}),
+            );
+        }
+    }
+}
+
+#[test]
 fn a_profile_cannot_repair_a_read_or_supply_a_cut_or_section() {
     for meta in [
         json!({"type":"user"}),
