@@ -24,6 +24,57 @@ Cada caso recomeça do estado inicial, inclusive quando a substituição traz um
 
 O leitor separa as gravações do painel dos efeitos observados por seção. Desligar em 8 e salvar desligado em 9 conserva o corte 8. O corte descarta uma admissão anterior à marca. A geração da fila invalida reservas antigas mesmo quando a revisão não muda. A revisão zero é válida sem corte. Os testes do leitor estão no próprio exemplo e rodam com `--all-targets`.
 
+## Sessão do worker na [fase híbrida #58](https://github.com/KyverKyvernitis/tts-bot/issues/58)
+
+`worker::Workers` mantém uma sessão por par de bot e guilda. A mesma origem e geração recuperam o mixer existente com a posição, o ganho, a fila e o histórico. Uma geração nova só pode assumir depois do encerramento da antiga. O token da faixa invalida leituras atrasadas. O controle aceita pausa, retomada, anterior, salto, volume, parada da música e desconexão. Uma limpeza de fala conserva a faixa e sua posição.
+
+O [transporte local](src/worker/control.rs) é injetável. `Request::send_at` envia um objeto JSON de até 64 KiB para `Worker::serve` e verifica a resposta da mesma troca. O campo `task` vale `music_agent_command`. Identificadores de wire seguem as regras do agente. Os campos locais conservam identidade, prazo e correlação. A consulta de recibo é uma extensão local v1. O agente Python atual não oferece essa consulta. A ligação só carrega controle e metadados. O PCM de 20 ms permanece no executor.
+
+### Consumo e reentrada
+
+1. Entregar `Operation::Tts` com o comando original. `fresh=true` indica uma intenção nova. A fila da #57 possui a reserva e o leitor. Vincular uma única vez em `Worker::prepare` com o carimbo e o motor observado. Uma recusa definitiva anterior ao leitor registra zero quadros e libera a próxima fala.
+2. No callback síncrono de `VoiceSession::consume`, passar o quadro autorizado a `Worker::render` junto com a leitura da música. Se não houver entrega, renderizar a música uma vez. A espera anterior à primeira amostra deixa a música no ganho normal. Uma espera entre quadros mantém a redução. Somente um EOF limpo sinaliza fim normal com `&[]`. Para uma falha parcial, reconciliar a prova correspondente na origem.
+3. Se cair o controle, consultar `voice.receipt(&playback)` no executor original e `Operation::Query` com um ID de consulta próprio e `target_command_id` da fala. Conferir bot, guilda, origem, geração, pedido e comando. `ok` confirma a troca. O resultado da fala está em `receipt`. Resposta perdida, ausência de recibo e `unknown` não autorizam outra partida.
+4. Na limpeza, aplicar a barreira antes do quadro seguinte. O ACK de `cancel_tts` não conclui a fala. Aguardar `Ended(Cancelled)`, conferir o alvo de `voice.confirm_cancel` e só então confirmar no worker. Se a resposta se perder, consultar `voice.cancellation` na mesma origem antes de repetir a confirmação.
+
+No [exemplo executável de reentrada](tests/mixer/hybrid.rs), o bot 41 e a guilda 42 mantêm o worker `w1`, geração 7. O controle cai após o primeiro quadro de `play`. Na reconexão, a origem informa `frames=300` e a consulta do mixer retorna `fresh=false`, `frames=300` e `receipt.outcome="unknown"`. A leitura segue no índice 300. Na limpeza `cut` aos 30 s, o executor confirma 1.500 quadros e cancelamento. Repetir a confirmação devolve a prova com `changed=false`. A música continua até o quadro 1.799.
+
+### Como reproduzir
+
+O [diferencial](tests/worker_differential.rs) usa a implementação Python da mesma árvore. A [injeção de falhas](tests/worker_recovery.rs) usa o transporte em memória. Na base fixa `a2d609ff` e na branch da #58, executar também os testes do pacote indicados acima e o ensaio original de 04B com FFmpeg no PATH.
+
+```sh
+sh crates/osaka-music/tests/mixer/paired.sh debug
+sh crates/osaka-music/tests/mixer/paired.sh release
+cargo test --offline --locked -p osaka-music --test worker_differential -- --nocapture
+cargo test --offline --locked -p osaka-music --test worker_recovery --release
+```
+
+Para o teste conjunto, usar uma cópia descartável da #58 com apenas `crates/osaka-voice/` da [#57 em `6f45696b`](https://github.com/KyverKyvernitis/tts-bot/commit/6f45696b6dae2f37260ef178135df7ae98f734dc). O script liga as bibliotecas locais sem alterar os manifestos ou o lock.
+
+```sh
+sh crates/osaka-music/tests/mixer/hybrid.sh debug
+sh crates/osaka-music/tests/mixer/hybrid.sh release
+OSAKA_PACED=1 sh crates/osaka-music/tests/mixer/hybrid.sh release
+```
+
+O ensaio padrão compara os 960 pares L/R de cada quadro nas cinco trilhas de 36 s lógicos. O cronômetro inclui consumo, mistura e cópia do quadro local, após excluir os primeiros 100 quadros de cada trilha. A espera pelo leitor, a comparação das amostras e o controle ficam fora. O modo `OSAKA_PACED=1` agenda uma trilha de 1.800 quadros em intervalos de 20 ms e conta entregas tardias. A leitura de RSS em Linux inclui o processo do teste e exclui o processo filho FFmpeg. Os resultados não medem áudio ouvido no Discord.
+
+Medição local com Rust 1.99.1, Python 3.12.16 e FFmpeg 7.1.6 em x86_64. Cada perfil incluiu 8.500 medições após o aquecimento e 9.000 verificações de quadros. Os valores de RSS são amostras no começo e no fim do processo de teste.
+
+| Perfil | p50 | p95 | RSS inicial → final |
+|---|---:|---:|---:|
+| Debug | 447,217 µs | 1.793,493 µs | 2.560 → 4.532 KiB |
+| Release | 15,884 µs | 50,138 µs | 2.052 → 3.208 KiB |
+
+No modo cadenciado em release, os 1.800 quadros coincidiram em duas execuções. Houve sete quadros após o prazo de 20 ms com compilação concorrente e três na repetição sem compilação concorrente. As contagens de amostras não garantem cumprimento de prazo ou ausência de falhas audíveis no dispositivo.
+
+A capacidade configurada limita as músicas em espera. O teste com capacidade dois mantém duas faixas pendentes e três comandos registrados após 1.024 reentregas e 1.024 consultas de estado. A fila volta a zero após dois saltos. O diário em memória cresce com comandos mutáveis distintos. Não há retenção de PCM por comando nem persistência do diário após encerrar o processo.
+
+### Reversão sem repetir fala
+
+Suspender novas admissões e consultar o executor de origem. Manter a fonte ativa até o terminal ou cancelar e aguardar prova de interrupção. Não repor trechos já consumidos. Se o resultado permanecer incerto, manter a fala bloqueada para reconciliação. Guardar o token e a posição confirmada da música antes de desconectar. Só depois da liberação do dono anterior voltar ao executor da base `a2d609ff` em nova geração, com os pedidos ainda pendentes e a posição verificada. Descartar a cópia conjunta. Este laboratório não implementa transferência automática entre processos.
+
 ## Mixer PCM do worker em 04C
 
 `WorkerMixer::attach` exige uma sessão de `Playback` com o mesmo bot, servidor, worker e geração. O consumidor usa o histórico dessa sessão. Um quadro de música válido avança a posição em 20 ms. Pausa e callbacks de uma faixa substituída não avançam a posição. O fim da faixa usa o token da leitura. Uma fala pode continuar sozinha.

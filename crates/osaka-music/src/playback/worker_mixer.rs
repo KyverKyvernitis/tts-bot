@@ -1,6 +1,7 @@
 //! Single-consumer, synchronous worker lab. No transport, codec or extra queue.
 use super::{Admission, Command, Origin, Outcome, Playback, QueueState, Reject, Scope};
 use crate::mixer::{Mixer, Overlay, PcmFrame, FRAME_BYTES, FRAME_MS, SAMPLES_PER_CHANNEL};
+use std::borrow::BorrowMut;
 
 /// A read from the current playback. Empty PCM signals end of track.
 /// A short final read is padded by the mixer.
@@ -59,8 +60,25 @@ struct Cursor {
     next: u64,
 }
 
-pub struct WorkerMixer<'p> {
-    playback: &'p mut Playback,
+/// Standalone comparisons borrow a journal. A persistent worker owns it.
+pub type WorkerMixer<'p> = SessionMixer<&'p mut Playback>;
+pub(crate) type LocalMixer = SessionMixer<Playback>;
+
+impl LocalMixer {
+    pub(crate) fn renew(&mut self, origin: &Origin, mixer: Mixer) -> Result<(), Reject> {
+        if !self.playback.claim(self.scope, origin.clone()) {
+            return Err(Reject::WrongOwner);
+        }
+        self.origin = origin.clone();
+        self.mixer = mixer;
+        self.cursor = None;
+        self.pcm_only = None;
+        Ok(())
+    }
+}
+
+pub struct SessionMixer<P> {
+    playback: P,
     scope: Scope,
     origin: Origin,
     epoch: u64,
@@ -70,7 +88,7 @@ pub struct WorkerMixer<'p> {
     buffer: PcmFrame,
 }
 
-impl<'p> WorkerMixer<'p> {
+impl<'p> SessionMixer<&'p mut Playback> {
     /// Borrow the existing session. Never claim ownership on a callback.
     pub fn attach(
         playback: &'p mut Playback,
@@ -78,7 +96,21 @@ impl<'p> WorkerMixer<'p> {
         origin: &Origin,
         mixer: Mixer,
     ) -> Result<Self, Reject> {
-        let epoch = playback.owned_session(scope, origin)?.mixer_epoch;
+        Self::new(playback, scope, origin, mixer)
+    }
+}
+
+impl<P: BorrowMut<Playback>> SessionMixer<P> {
+    pub(crate) fn new(
+        mut playback: P,
+        scope: Scope,
+        origin: &Origin,
+        mixer: Mixer,
+    ) -> Result<Self, Reject> {
+        let epoch = playback
+            .borrow_mut()
+            .owned_session(scope, origin)?
+            .mixer_epoch;
         Ok(Self {
             epoch,
             playback,
@@ -92,7 +124,11 @@ impl<'p> WorkerMixer<'p> {
     }
 
     pub fn playback(&mut self) -> &mut Playback {
-        self.playback
+        self.playback.borrow_mut()
+    }
+
+    pub(crate) fn state(&self) -> &Playback {
+        self.playback.borrow()
     }
 
     pub fn mixer(&mut self) -> &mut Mixer {
@@ -107,10 +143,27 @@ impl<'p> WorkerMixer<'p> {
         speech: Option<SpeechFrame<'_>>,
         now_ms: u64,
     ) -> Result<Rendered<'a>, Reject> {
-        let session = self.playback.owned_session(self.scope, &self.origin)?;
+        let session = self
+            .playback
+            .borrow_mut()
+            .owned_session(self.scope, &self.origin)?;
         if session.mixer_epoch != self.epoch {
             return Err(Reject::Stale);
         }
+        // A temporary gap in the reader is not an end of speech. Keep
+        // ducking only after a real first frame and until the stop barrier.
+        let speaking = session.active.as_ref().is_some_and(|id| {
+            !session.cancelled.contains(id)
+                && session
+                    .latest
+                    .get(id)
+                    .and_then(|c| session.journal.get(c))
+                    .is_some_and(|e| {
+                        e.progress.first_frame
+                            && !e.terminal()
+                            && e.command.remaining_ms(now_ms) > 0
+                    })
+        });
         let history = &mut session.music;
         let token = history.playback_token();
         if session.active.is_some() || history.paused() {
@@ -139,7 +192,8 @@ impl<'p> WorkerMixer<'p> {
         // ducked music on that tick, but never invent a 04B speech frame.
         let overlay = speech
             .filter(|_| accepted.is_ok())
-            .map(|s| Overlay::new(s.pcm, s.volume));
+            .map(|s| Overlay::new(s.pcm, s.volume))
+            .or_else(|| speaking.then(|| Overlay::new(&[], 0.0)));
         let mixed = self.mixer.mix(music.map(|m| m.pcm), overlay.as_slice());
         let audio = match mixed {
             Some(frame) if music.is_some() || accepted == Ok(true) => {
@@ -171,6 +225,7 @@ impl<'p> WorkerMixer<'p> {
         }
         let session = self
             .playback
+            .borrow_mut()
             .sessions
             .get_mut(&self.scope)
             .ok_or(Reject::Stale)?;
@@ -181,6 +236,7 @@ impl<'p> WorkerMixer<'p> {
                 || entry.progress.first_frame
                 || !self
                     .playback
+                    .borrow_mut()
                     .consume_reserved(play, admission, snapshot, now_ms)?
             {
                 return Err(Reject::Stale);

@@ -6,6 +6,9 @@ O pacote lê `lab.settings` na porta do MongoDB descartável de
 `127.0.0.1`. A base e a coleção são fixas. O leitor não recebe URI, credenciais,
 caminho de dados ou endereço de produção. Só o painel publica configurações.
 
+O [ensaio do Gateway híbrido](HYBRID.md) acrescenta o cache de permissões,
+a fila por guilda, o ping e o clique de feedback.
+
 ## Consultar dentro do processo Rust
 
 Na raiz, compile os binários. Para o exemplo, use a porta da instância

@@ -5,8 +5,9 @@ use super::{
     ActiveQueue, CancelError, ClearReceipt, Playback, Reservation, Terminal, VoiceConsumer,
 };
 use osaka_store::Error;
+use std::collections::BTreeSet;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Weak};
+use std::sync::{Arc, Mutex, Weak};
 
 /// 960 pares L/R s16le a 48 kHz, 20 ms por quadro.
 pub const PCM_FRAME_BYTES: usize = 3840;
@@ -31,10 +32,35 @@ pub enum PcmEvent {
     Ended(Terminal),
 }
 
+// Dois consumidores independentes podem receber o mesmo Arc por engano.
+// A identidade da alocação é estável enquanto existir a referência fraca.
+// A trava protege só a aquisição e a devolução, sem ler ou cancelar sob ela.
+static SOURCES: Mutex<BTreeSet<usize>> = Mutex::new(BTreeSet::new());
+
+struct SourceLease(usize);
+
+impl SourceLease {
+    fn acquire(source: &Arc<dyn PcmSource>) -> Option<Self> {
+        let key = Arc::as_ptr(source).cast::<()>().addr();
+        let mut sources = SOURCES.lock().unwrap_or_else(|err| err.into_inner());
+        sources.insert(key).then(|| Self(key))
+    }
+}
+
+impl Drop for SourceLease {
+    fn drop(&mut self) {
+        SOURCES
+            .lock()
+            .unwrap_or_else(|err| err.into_inner())
+            .remove(&self.0);
+    }
+}
+
 /// O dono da fila e o leitor compartilham o sinal de interrupção, nunca
 /// uma trava em torno da leitura bloqueante.
 pub(super) struct Stream {
     token: u64,
+    _lease: SourceLease,
     // O recibo pode sobreviver à fonte e ao arquivo temporário do replay.
     source: Weak<dyn PcmSource>,
     stopped: AtomicBool,
@@ -117,16 +143,10 @@ impl VoiceConsumer {
         source: Arc<dyn PcmSource>,
         expected: Option<usize>,
     ) -> Result<PcmExecutor, Error> {
-        let reader = Arc::downgrade(&source);
-        if self.active.values().any(|slot| {
-            slot.playing_pcm
-                .iter()
-                .chain(&slot.reserved_pcm)
-                .any(|s| s.source.ptr_eq(&reader))
-        }) {
+        let Some(lease) = SourceLease::acquire(&source) else {
             self.abort(&reservation);
             return Err(Error::Conflict);
-        }
+        };
         if playback.guild_id != reservation.guild
             || playback.play.token != reservation.token
             || !playback.valid_ids()
@@ -138,7 +158,8 @@ impl VoiceConsumer {
         }
         let stream = Arc::new(Stream {
             token: reservation.token,
-            source: reader,
+            _lease: lease,
+            source: Arc::downgrade(&source),
             stopped: AtomicBool::new(false),
             acknowledged_stop: AtomicBool::new(false),
         });
@@ -158,6 +179,10 @@ impl VoiceConsumer {
 }
 
 impl PcmExecutor {
+    pub(super) fn control(&self) -> Arc<Stream> {
+        Arc::clone(&self.stream)
+    }
+
     pub fn reservation(&self) -> &Reservation {
         &self.reservation
     }

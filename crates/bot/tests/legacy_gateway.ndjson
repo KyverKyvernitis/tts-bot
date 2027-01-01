@@ -1,0 +1,8 @@
+{"v":1,"op":"feedback.resolve_prompt","event_id":"101","guild_id":"1","channel_id":"11","message_id":"50","actor_id":"12","protocol":"42","can_manage":true,"remaining_ms":1500}
+{"v":1,"op":"feedback.resolve_prompt","event_id":"102","guild_id":"1","channel_id":"11","message_id":"50","actor_id":"12","protocol":"42","can_manage":false,"remaining_ms":1500}
+{"v":1,"op":"feedback.resolve_prompt","event_id":"103","guild_id":"1","channel_id":"11","message_id":"51","actor_id":"12","protocol":"43","can_manage":true,"remaining_ms":1500}
+{"v":1,"op":"feedback.resolve_prompt","event_id":"104","guild_id":"1","channel_id":"11","message_id":"59","actor_id":"12","protocol":"99","can_manage":true,"remaining_ms":1500}
+{"v":1,"op":"feedback.resolve_prompt","event_id":"105","guild_id":"1","channel_id":"11","message_id":"52","actor_id":"12","protocol":"FDB-000045","can_manage":true,"remaining_ms":1500}
+{"v":1,"op":"feedback.resolve_prompt","event_id":"106","guild_id":"1","channel_id":"11","message_id":"50","actor_id":"12","protocol":"FDB-000045","can_manage":true,"remaining_ms":1500}
+{"v":1,"op":"feedback.resolve_prompt","event_id":"107","guild_id":"2","channel_id":"21","message_id":"60","actor_id":"14","protocol":"44","can_manage":true,"remaining_ms":1500}
+{"v":1,"op":"feedback.resolve_prompt","event_id":"108","guild_id":"1","channel_id":"21","message_id":"60","actor_id":"14","protocol":"44","can_manage":true,"remaining_ms":1500}

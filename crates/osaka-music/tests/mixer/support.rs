@@ -76,8 +76,8 @@ pub fn verify(output: Audio<'_>, i: i16, talking: bool) {
     }
 }
 
-pub fn setup() -> (Playback, Command, u64) {
-    let play = Command {
+pub fn command() -> Command {
+    Command {
         scope: SCOPE,
         origin: Origin {
             worker_id: "w1".into(),
@@ -94,7 +94,11 @@ pub fn setup() -> (Playback, Command, u64) {
             part: 1,
         },
         deadline_ms: 90_000,
-    };
+    }
+}
+
+pub fn setup() -> (Playback, Command, u64) {
+    let play = command();
     let mut state = Playback::default();
     assert!(state.claim(SCOPE, play.origin.clone()));
     let music = state.music_mut(SCOPE, &play.origin).unwrap();

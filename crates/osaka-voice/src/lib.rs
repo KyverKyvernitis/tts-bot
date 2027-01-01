@@ -4,6 +4,8 @@
 
 mod cancellation;
 pub mod pcm;
+mod reader;
+pub mod session;
 
 pub use cancellation::{CancelError, ClearReceipt, Playback, Terminal};
 pub use osaka_tts::{Play, Session};

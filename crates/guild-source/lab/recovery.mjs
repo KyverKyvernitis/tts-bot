@@ -11,7 +11,7 @@ const b = "9007199254741025";
 
 // mongoLab não expõe stop(). Desligue pelo próprio cliente do laboratório,
 // com a identidade local conferida, sem enviar sinais a um PID do sistema.
-async function stopDisposable(lab, port) {
+export async function stopDisposable(lab, port) {
   const uri = new URL(lab.options.mongoUri);
   assert.equal(uri.protocol, "mongodb:");
   assert.equal(uri.host, `127.0.0.1:${port}`);

@@ -3,6 +3,8 @@
 #![forbid(unsafe_code)]
 
 mod commands;
+#[cfg(unix)]
+pub mod legacy;
 mod ping;
 mod source;
 mod voice;

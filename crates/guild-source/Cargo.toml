@@ -8,7 +8,7 @@ description = "Leitura local das configurações do painel para o ensaio de voz"
 
 [dependencies]
 bot = { path = "../bot" }
-serde = "1"
+serde = { version = "1", features = ["derive"] }
 mongodb = { version = "~3.10.2", default-features = false, features = ["sync", "compat-3-3-0", "bson-3", "rustls-tls"] }
 osaka-store = { path = "../osaka-store" }
 osaka-voice = { path = "../osaka-voice" }
