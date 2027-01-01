@@ -101,8 +101,7 @@ export function ColorRolesPanelPreview(props: PreviewCoreProps) {
         options={panelSlots.map((slot, index) => ({ value: String(slot.number), label: `${firstNumber + index}. ${slot.name}`.slice(0, 100) }))}
         renderLeading={({ value }) => {
           const color = panelSlots.find((slot) => slot.number === Number(value))?.color;
-          return color && <span aria-hidden="true" className="osk-color-option-dot"
-            data-dark-color={needsLightOutline(color, 128) || undefined} style={{ backgroundColor: color }} />;
+          return color && <span aria-hidden="true" className="osk-color-option-star" style={{ backgroundColor: color }} />;
         }}
         disabled={!interactive || !slotsField}
         onChange={value => selectSlot(Number(value), true)}
