@@ -438,6 +438,31 @@ impl Playback {
         session.target(cmd).ok()?.receipt.as_ref()
     }
 
+    /// A control was accepted but the executor never acquired a reader.
+    /// Keep its own negative evidence without replacing a previous part
+    /// in latest or making this failed admission the active reservation.
+    pub(crate) fn reject_unprepared(&mut self, play: &Command) -> Result<(), Reject> {
+        let s = self.owned_session(play.scope, &play.origin)?;
+        if !matches!(play.action, Action::Play { .. }) || s.journal.contains_key(&play.command_id) {
+            return Err(Reject::Conflict);
+        }
+        let mut entry = Entry {
+            command: play.clone(),
+            admission: s.gate.current.admission(None),
+            cancel_ack: false,
+            progress: Progress::default(),
+            receipt: None,
+        };
+        let outcome = if s.cancelled.contains(&play.tts_request_id) {
+            Outcome::Cancelled
+        } else {
+            Outcome::FailedBeforeStart
+        };
+        entry.record(outcome, Some(false));
+        s.journal.insert(play.command_id.clone(), entry);
+        Ok(())
+    }
+
     pub fn progress(&self, cmd: &Command) -> Option<&Progress> {
         if !matches!(cmd.action, Action::Play { .. }) {
             return None;

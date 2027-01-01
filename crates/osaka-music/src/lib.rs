@@ -9,5 +9,6 @@ pub mod mixer;
 pub mod playback;
 pub mod protocol;
 pub mod session;
+pub mod worker;
 
 pub use playback::worker_mixer;
