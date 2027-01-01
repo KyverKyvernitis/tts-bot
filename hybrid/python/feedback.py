@@ -390,10 +390,29 @@ async def run(path, stats):
                 path.unlink()
 
 
+async def run_stdio():
+    """Par Unix do supervisor de laboratório. Um pedido por vez, com a mesma cog."""
+    server = Server(await FeedbackService.create(), None)
+    while line := await asyncio.to_thread(sys.stdin.buffer.readline, MAX_BYTES + 1):
+        # Uma linha truncada não pode virar o início de outro clique.
+        if len(line) > MAX_BYTES or not line.endswith(b"\n"):
+            return
+        reader = asyncio.StreamReader(limit=MAX_BYTES)
+        reader.feed_data(line)
+        reader.feed_eof()
+        result = await server.receive(reader)
+        if result is not None:
+            print(json.dumps(result, separators=(",", ":")), flush=True)
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--socket", required=True, type=Path)
+    transport = parser.add_mutually_exclusive_group(required=True)
+    transport.add_argument("--socket", type=Path)
+    transport.add_argument("--stdio", action="store_true")
     parser.add_argument("--stats", type=Path)
     args = parser.parse_args()
+    if args.stdio and args.stats:
+        parser.error("--stats requer --socket")
     os.umask(0o177)
-    asyncio.run(run(args.socket, args.stats))
+    asyncio.run(run_stdio() if args.stdio else run(args.socket, args.stats))

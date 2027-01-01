@@ -1,16 +1,19 @@
-"""Prova opcional da #59 com o bot --hybrid-lab de Atlas (43ebc6f8).
+"""Prova da #59 com o supervisor da mesma árvore.
 
-Passe o caminho absoluto do binário daquele SHA. A bancada usa o supervisor
-e o cliente de Atlas, e o auxiliar desta árvore. Nenhuma composição de Git.
+Passe o binário bot. Use --pair para o par Unix anônimo. O modo por caminho
+inclui saturação da fila de conexões em Linux.
 """
+from contextlib import ExitStack
 import json
 from pathlib import Path
 from select import select
 import shutil
 import signal
+import socket
 import subprocess
 import sys
 import tempfile
+from threading import Timer
 from time import monotonic, sleep
 from unittest import TestCase
 
@@ -38,23 +41,84 @@ def prepare(root, version):
             views.write("\n# Teste de troca da cog de feedback.\n")
 
 
-def probe(binary, root):
+def backlog(path, child, send, read, ask, state):
+    """Conexão bloqueada até 700 ms, clique válido apenas por 250 ms."""
+    with ExitStack() as resources:
+        child.suspend()
+        resources.callback(child.resume)
+        until = monotonic() + 2
+        while child.status() != psutil.STATUS_STOPPED:
+            check.assertLess(monotonic(), until)
+            sleep(.005)
+        for _ in range(17):
+            client = resources.enter_context(socket.socket(socket.AF_UNIX))
+            client.setblocking(False)
+            client.connect(str(path))
+        with socket.socket(socket.AF_UNIX) as extra:
+            extra.setblocking(False)
+            with check.assertRaises(BlockingIOError):
+                extra.connect(str(path))
+        click = dict(CLICKS[0], event_id="950", remaining_ms=250)
+        ping = dict(bot_id="10", channel_id="11", actor_id="12", event_id="951",
+                    now_ms=100, deadline_ms=1600, utility=True, input=dict(kind="slash", name="ping"),
+                    ping=dict(ack_elapsed_us=500))
+        timer = Timer(.7, child.resume)
+        timer.start()
+        try:
+            start = monotonic()
+            pending = send("feedback", event=click)
+            fast = send("core", event=dict(guild_id="1", op="command", command=ping))
+            reply = read(fast)
+            check.assertEqual(reply["state"], state)
+            check.assertEqual(reply["result"]["route"], "ping")
+            refused = read(pending)
+            elapsed = monotonic() - start
+            check.assertEqual(refused["error"], "expired")
+            check.assertLess(elapsed, .5)
+            check.assertGreaterEqual(elapsed, .22)
+            check.assertEqual(refused["worker_pid"], child.pid)
+            check.assertEqual(ask("feedback", event=click)["error"], "duplicate")
+            print("backlog_ms", round(elapsed * 1000, 2))
+        finally:
+            timer.join()
+    # A abertura que sair do kernel após o prazo não pode entregar o clique.
+    until = monotonic() + 2
+    while True:
+        result = ask("feedback", event=dict(CLICKS[0], event_id=str(send.serial + 10000)))
+        if result.get("error") != "busy":
+            check.assertEqual(result["worker_pid"], child.pid)
+            check.assertEqual(result["result"]["action"], ACTIONS[0])
+            break
+        check.assertLess(monotonic(), until)
+        sleep(.02)
+
+
+def probe(binary, root, pair=False):
     for name in ("a", "b"):
         prepare(root, name)
-    command = [binary, "--hybrid-lab", root, sys.executable, "a"]
+    command = [binary, "--hybrid-pair-lab" if pair else "--hybrid-lab", root, sys.executable, "a"]
     with subprocess.Popen(command, env={}, bufsize=0, stdin=subprocess.PIPE,
                           stdout=subprocess.PIPE, stderr=subprocess.PIPE) as core:
         ids = set()
 
-        def ask(kind, **fields):
-            index = len(ids) + 1
-            request = dict(id=index, kind=kind, **fields)
+        def send(kind, **fields):
+            send.serial += 1
+            request = dict(id=send.serial, kind=kind, **fields)
             core.stdin.write(json.dumps(request).encode() + b"\n")
+            return send.serial
+
+        send.serial = 0
+
+        def read(index):
             check.assertTrue(select([core.stdout], [], [], 8)[0], "sem resposta do supervisor")
             response = json.loads(core.stdout.readline())
             check.assertEqual((response["core_pid"], response["id"]), (core.pid, index))
+            check.assertNotIn(index, ids)
             ids.add(index)
             return response
+
+        def ask(kind, **fields):
+            return read(send(kind, **fields))
 
         def healthy():
             until = monotonic() + 6
@@ -85,7 +149,8 @@ def probe(binary, root):
 
         try:
             workers = [healthy()]
-            check.assertEqual((root / "feedback.sock").stat().st_mode & 0o777, 0o600)
+            if not pair:
+                check.assertEqual((root / "feedback.sock").stat().st_mode & 0o777, 0o600)
             for row in (HERE / "cancellation/clear.ndjson").read_bytes().splitlines()[:7]:
                 state = ask("core", event=json.loads(row))["state"]
             check.assertEqual((state["playing"], state["reserved"]), (1, 2))
@@ -94,6 +159,8 @@ def probe(binary, root):
             check.assertEqual(ask("feedback", event=CLICKS[0])["error"], "duplicate")
             child = psutil.Process(workers[0])
             check.assertEqual(child.ppid(), core.pid)
+            if not pair and sys.platform.startswith("linux"):
+                backlog(root / "feedback.sock", child, send, read, ask, state)
             child.send_signal(signal.SIGKILL)
             child.wait(timeout=5)
             workers.append(healthy())
@@ -131,4 +198,4 @@ def probe(binary, root):
 
 if __name__ == "__main__":
     with tempfile.TemporaryDirectory(prefix="u4-") as directory:
-        probe(Path(sys.argv[1]).resolve(strict=True), Path(directory))
+        probe(Path(sys.argv[1]).resolve(strict=True), Path(directory), "--pair" in sys.argv)
