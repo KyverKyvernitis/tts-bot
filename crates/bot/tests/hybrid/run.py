@@ -176,11 +176,18 @@ def faults(root):
         assert refused["error"] == "worker_rejected" and "internal-no-echo" not in str(refused)
         assert s.healthy()["worker_pid"] == refused["worker_pid"]
         s.send("feedback", event={**EXPECTED, "event_id": "399", "protocol": "HANG", "remaining_ms": 400})
+        clicks = {}
         for i in range(32):
-            s.send("feedback", event={**EXPECTED, "event_id": str(400 + i), "remaining_ms": 100})
+            request = s.send("feedback", event={**EXPECTED, "event_id": str(400 + i), "remaining_ms": 100})
+            clicks[request] = 400 + i
         results = [s.read() for _ in range(33)]
-        assert any(r.get("error") == "queue_full" for r in results)
+        full = [clicks[r["id"]] for r in results if r.get("error") == "queue_full"]
+        assert full
         assert not any(r["ok"] for r in results)
+        s.healthy()
+        for number in full:
+            assert s.click(number)["error"] == "duplicate"
+            assert s.click(number, can_manage=False)["error"] == "duplicate"
 
 
 def interrupted(root):

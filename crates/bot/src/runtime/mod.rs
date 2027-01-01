@@ -98,12 +98,8 @@ fn dispatch(tx: SyncSender<(u64, Work)>) -> io::Result<()> {
         };
         match tx.try_send((id, job)) {
             Ok(()) => (),
-            Err(TrySendError::Full((_, denied))) => {
-                if let Work::Feedback(event, _) = denied {
-                    seen.remove(&event.event_id);
-                }
-                reject(id, "queue_full")?
-            }
+            // A recusa consome o clique, como em LegacyBridge::submit.
+            Err(TrySendError::Full(_)) => reject(id, "queue_full")?,
             Err(TrySendError::Disconnected(_)) => return Err(io::ErrorKind::BrokenPipe.into()),
         }
     }

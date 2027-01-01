@@ -1,6 +1,7 @@
 //! Somente esta tarefa toca no filho e no diário de atualizações.
 //! Uma troca é uma barreira entre dois pedidos, sem reenvio em caso de dúvida.
 use super::{emit, feedback::Feedback, process::Worker, Check};
+use bot::legacy::TimedSocket;
 use osaka_release::cogs::{Request, Store};
 use serde_json::{json, Value};
 use std::io;
@@ -18,7 +19,7 @@ pub struct Supervisor {
     worker: Option<Worker>,
     store: Store,
     python: PathBuf,
-    socket: Option<PathBuf>,
+    socket: Option<TimedSocket>,
     retry_at: Instant,
     backoff: Duration,
     starts: u64,
@@ -37,7 +38,7 @@ impl Supervisor {
         Ok(Self {
             store,
             python,
-            socket: (!pair).then(|| root.join("feedback.sock")),
+            socket: (!pair).then(|| TimedSocket::new(root.join("feedback.sock"))),
             worker: None,
             retry_at: Instant::now(),
             backoff: MIN_RETRY,
@@ -48,7 +49,7 @@ impl Supervisor {
 
     fn start(&mut self, path: PathBuf) -> Check<()> {
         self.starts += 1;
-        let w = Worker::start(&self.python, &path, self.socket.as_deref())?;
+        let w = Worker::start(&self.python, &path, self.socket.as_mut())?;
         self.worker = Some(w);
         self.last_error = None;
         Ok(())
@@ -106,10 +107,19 @@ impl Supervisor {
             return Err("expired");
         }
         let worker = self.worker.as_ref().ok_or("offline")?;
-        match worker
-            .connect()
-            .and_then(|conn| request.call(conn, deadline))
-        {
+        let result = match worker.connect(self.socket.as_mut(), deadline) {
+            // Nenhum byte saiu do núcleo. Um atraso no accept não exige
+            // sacrificar a cog nem repetir o clique depois do prazo.
+            Err(code @ ("expired" | "busy")) => return Err(code),
+            Err(code) => Err(code),
+            Ok(conn) => request.call(conn, deadline).and_then(|reply| {
+                if let Some(socket) = &self.socket {
+                    socket.check().map_err(|e| e.code())?;
+                }
+                Ok(reply)
+            }),
+        };
+        match result {
             Ok(reply) => {
                 self.backoff = MIN_RETRY;
                 Ok(json!(reply))

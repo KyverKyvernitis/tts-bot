@@ -13,6 +13,7 @@ use std::{
     time::{Duration, Instant},
 };
 use transport::SocketId;
+pub use transport::TimedSocket;
 pub use wire::{Action, FeedbackAction, FeedbackRequest, MAX_LINE};
 
 const RECEIPT_LIMIT: usize = 4096;

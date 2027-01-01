@@ -1,4 +1,5 @@
 use super::{feedback, Check};
+use bot::legacy::TimedSocket;
 use osaka_release::cogs::ENTRY;
 use std::fs;
 use std::os::fd::OwnedFd;
@@ -12,6 +13,7 @@ use std::time::{Duration, Instant};
 // descritor e o auxiliar órfão sai. O script recebe o argv da execução direta.
 const LAUNCH: &str = r#"
 import os, runpy, sys, threading
+os.umask(0o177)
 
 def watch():
     while os.read(0, 1):
@@ -38,22 +40,31 @@ fn remove_socket(path: &Path) -> Check<()> {
 }
 
 impl Worker {
-    pub fn connect(&self) -> Check<UnixStream> {
-        match (&self.socket, &self.pair) {
-            (Some(path), None) => UnixStream::connect(path),
-            (None, Some(endpoint)) => endpoint.try_clone(),
-            _ => return Err("invalid_transport"),
+    pub fn connect(
+        &self,
+        socket: Option<&mut TimedSocket>,
+        deadline: Instant,
+    ) -> Check<UnixStream> {
+        match (socket, &self.pair) {
+            (Some(transport), None) => transport.open(deadline).map_err(|e| e.code()),
+            (None, Some(endpoint)) => endpoint.try_clone().map_err(|_| "offline"),
+            _ => Err("invalid_transport"),
         }
-        .map_err(|_| "offline")
     }
 
-    pub fn start(python: &Path, bundle: &Path, socket: Option<&Path>) -> Check<Self> {
+    pub fn start(
+        python: &Path,
+        bundle: &Path,
+        mut socket: Option<&mut TimedSocket>,
+    ) -> Check<Self> {
         let mut cmd = Command::new(python);
         cmd.args(["-I", "-B", "-u"])
             .current_dir(bundle)
             .env_clear()
             .stderr(Stdio::null());
-        let pair = if let Some(path) = socket {
+        let pair = if let Some(transport) = socket.as_deref_mut() {
+            transport.new_generation();
+            let path = transport.path();
             remove_socket(path)?;
             cmd.args(["-c", LAUNCH, ENTRY, "--socket"])
                 .arg(path)
@@ -73,7 +84,7 @@ impl Worker {
         drop(cmd);
         let mut w = Self {
             child,
-            socket: socket.map(Path::to_owned),
+            socket: socket.as_deref().map(|s| s.path().to_owned()),
             pair,
         };
         let until = Instant::now() + Duration::from_secs(4);
@@ -81,9 +92,10 @@ impl Worker {
             if !w.alive() {
                 return Err("worker_exit");
             }
-            if let Ok(conn) = w.connect() {
-                let ok = feedback::ready(conn, until).is_ok();
-                if !ok {
+            if let Ok(conn) = w.connect(socket.as_deref_mut(), until) {
+                if feedback::ready(conn, until).is_err()
+                    || socket.as_deref().is_some_and(|s| s.check().is_err())
+                {
                     return Err("probe_failed");
                 }
                 if w.alive() {

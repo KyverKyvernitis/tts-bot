@@ -63,24 +63,67 @@ impl Connector {
             .start
             .try_send(())
             .map_err(|_| LegacyError::Internal)?;
-        loop {
-            let wait = match remaining(deadline).and_then(|left| id.check(path).map(|_| left)) {
-                Ok(left) => left.min(Duration::from_millis(25)),
-                Err(error) => {
-                    // Descartar os dois canais. Um connect que retorne
-                    // mais tarde apenas fechará o descritor aberto.
-                    self.stalled.push((id, opener.task));
-                    return Err(error);
-                }
-            };
-            match opener.ready.recv_timeout(wait) {
-                Ok(stream) => {
-                    self.idle = Some(opener);
-                    return stream.map_err(|_| LegacyError::Unavailable);
-                }
-                Err(RecvTimeoutError::Timeout) => continue,
-                Err(RecvTimeoutError::Disconnected) => return Err(LegacyError::Internal),
+        match wait_for_open(&opener.ready, deadline, || id.check(path)) {
+            Ok(result) => {
+                self.idle = Some(opener);
+                result.map_err(|_| LegacyError::Unavailable)
+            }
+            Err(error) => {
+                // Descartar os dois canais. Um connect que retorne
+                // mais tarde apenas fechará o descritor aberto.
+                self.stalled.push((id, opener.task));
+                Err(error)
             }
         }
+    }
+}
+
+fn wait_for_open(
+    ready: &mpsc::Receiver<io::Result<UnixStream>>,
+    deadline: Instant,
+    check: impl Fn() -> Result<(), LegacyError>,
+) -> Result<io::Result<UnixStream>, LegacyError> {
+    loop {
+        check()?;
+        let wait = remaining(deadline)?.min(Duration::from_millis(25));
+        match ready.recv_timeout(wait) {
+            Ok(stream) => {
+                remaining(deadline)?;
+                return Ok(stream);
+            }
+            Err(RecvTimeoutError::Timeout) => continue,
+            Err(RecvTimeoutError::Disconnected) => return Err(LegacyError::Internal),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_stalled_open_never_renews_the_budget_or_delivers_a_late_socket() {
+        let (tx, rx) = mpsc::sync_channel(1);
+        let deadline = Instant::now() + Duration::from_millis(60);
+        // O emissor continua vivo e não entrega nada durante o prazo.
+        assert_eq!(
+            wait_for_open(&rx, deadline, || Ok(())).unwrap_err(),
+            LegacyError::Expired
+        );
+        assert!(Instant::now() >= deadline);
+        drop(rx);
+        let (late, _) = UnixStream::pair().unwrap();
+        assert!(tx.send(Ok(late)).is_err());
+    }
+
+    #[test]
+    fn an_already_open_socket_cannot_bypass_an_expired_deadline() {
+        let (tx, rx) = mpsc::sync_channel(1);
+        let (stream, _) = UnixStream::pair().unwrap();
+        tx.send(Ok(stream)).unwrap();
+        assert_eq!(
+            wait_for_open(&rx, Instant::now(), || Ok(())).unwrap_err(),
+            LegacyError::Expired
+        );
     }
 }

@@ -9,7 +9,7 @@ use std::{
         fs::{FileTypeExt, MetadataExt},
         net::UnixStream,
     },
-    path::Path,
+    path::{Path, PathBuf},
     time::Instant,
 };
 
@@ -20,6 +20,53 @@ pub(super) struct SocketId {
     device: u64,
     inode: u64,
     changed: (i64, i64),
+}
+
+/// O supervisor usa a mesma abertura limitada da ponte, inclusive na prova
+/// de inicialização. O endereço é fixo para toda a vida das threads de abertura.
+pub struct TimedSocket {
+    path: PathBuf,
+    connector: super::connector::Connector,
+    generation: Option<SocketId>,
+}
+
+impl TimedSocket {
+    pub fn new(path: PathBuf) -> Self {
+        Self {
+            path,
+            connector: Default::default(),
+            generation: None,
+        }
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    /// Só depois de recolher o filho anterior. As aberturas atrasadas
+    /// continuam contando para o limite, inclusive durante a troca de cog.
+    pub fn new_generation(&mut self) {
+        self.generation = None;
+    }
+
+    pub fn open(&mut self, deadline: Instant) -> Result<UnixStream, LegacyError> {
+        remaining(deadline)?;
+        let id = SocketId::inspect(&self.path)?;
+        if self.generation.is_some_and(|old| old != id) {
+            return Err(LegacyError::Unavailable);
+        }
+        let stream = self.connector.connect(&self.path, id, deadline)?;
+        id.check(&self.path)?;
+        remaining(deadline)?;
+        self.generation = Some(id);
+        Ok(stream)
+    }
+
+    pub fn check(&self) -> Result<(), LegacyError> {
+        self.generation
+            .ok_or(LegacyError::Unavailable)?
+            .check(&self.path)
+    }
 }
 
 impl SocketId {

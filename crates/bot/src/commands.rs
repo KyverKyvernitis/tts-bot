@@ -129,7 +129,12 @@ impl Commands {
         });
         let doc = doc.filter(|d| d.guild_id == guild).ok_or("unavailable")?;
         if let Body::Message { content } = &event.input {
-            if content.trim().to_lowercase() == format!("{}clear", doc.bot_prefix().to_lowercase())
+            // O controle TTS verifica o prefixo isolado e depois o alias
+            // inteiro. Em grego o sigma pode mudar entre as duas conversões.
+            let text = ping::trim_message(content).to_lowercase();
+            let prefix = doc.bot_prefix();
+            if text.starts_with(&prefix.to_lowercase())
+                && text == format!("{prefix}clear").to_lowercase()
             {
                 if event.ping.is_some() {
                     return Err("unsupported");
