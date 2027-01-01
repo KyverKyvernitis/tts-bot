@@ -1,7 +1,7 @@
 //! Somente esta tarefa toca no filho e no diário de atualizações.
 //! Uma troca é uma barreira entre dois pedidos, sem reenvio em caso de dúvida.
-use super::{emit, feedback::Feedback, process::Worker, Check};
-use bot::legacy::TimedSocket;
+use super::{feedback::Feedback, process::Worker, Check};
+use crate::legacy::TimedSocket;
 use osaka_release::cogs::{Request, Store};
 use serde_json::{json, Value};
 use std::io;
@@ -152,7 +152,11 @@ impl Supervisor {
         reply
     }
 
-    pub fn run(mut self, jobs: Receiver<(u64, Work)>) -> io::Result<()> {
+    pub fn run(
+        mut self,
+        jobs: Receiver<(u64, Work)>,
+        mut emit: impl FnMut(u64, Value) -> io::Result<()>,
+    ) -> io::Result<()> {
         loop {
             self.recover();
             match jobs.recv_timeout(Duration::from_millis(100)) {

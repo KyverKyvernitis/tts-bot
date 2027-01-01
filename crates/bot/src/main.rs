@@ -2,14 +2,11 @@
 #![forbid(unsafe_code)]
 
 #[cfg(unix)]
-mod runtime;
+use bot::runtime;
 
-use bot::Replay;
+use bot::{Replay, MAX_LINE, MAX_REPLAY};
 use std::io::{self, BufRead, Read, Write};
 use std::process::ExitCode;
-
-const MAX_LINE: usize = 256 * 1024;
-const MAX_REPLAY: usize = 16 * 1024 * 1024;
 
 fn run(mut input: impl BufRead, mut output: impl Write) -> io::Result<()> {
     let mut replay = Replay::default();

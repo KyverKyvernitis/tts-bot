@@ -1,5 +1,5 @@
 use super::{feedback, Check};
-use bot::legacy::TimedSocket;
+use crate::legacy::TimedSocket;
 use osaka_release::cogs::ENTRY;
 use std::fs;
 use std::os::fd::OwnedFd;

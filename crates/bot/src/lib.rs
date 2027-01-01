@@ -6,6 +6,8 @@ mod commands;
 #[cfg(unix)]
 pub mod legacy;
 mod ping;
+#[cfg(unix)]
+pub mod runtime;
 mod source;
 mod voice;
 
@@ -14,6 +16,9 @@ use osaka_store::GuildId;
 use osaka_voice::{Reservation, VoiceConsumer};
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
+
+pub const MAX_LINE: usize = 256 * 1024;
+pub const MAX_REPLAY: usize = 16 * 1024 * 1024;
 
 /// Uma instância por ensaio. A fila e os recibos pertencem ao VoiceConsumer.
 /// As reservas aqui são apenas as credenciais de execução emitidas por ele.
@@ -48,8 +53,8 @@ impl Replay {
         let queue = self.consumer.queue(id);
         let store = self.consumer.store();
         let doc = store.get(id);
-        let ready = store.voice(id).is_ok_and(|d| d.tts_enabled)
-            && !queue.is_some_and(|q| q.suspended());
+        let ready =
+            store.voice(id).is_ok_and(|d| d.tts_enabled) && !queue.is_some_and(|q| q.suspended());
         let state = json!({
             "revision": doc.map(|d| d.dashboard_revision),
             "tts_revision": doc.map(|d| d.tts_revision()),

@@ -1,11 +1,14 @@
 //! O controlador de teste fornece contexto e frames por canais lógicos
 //! separados. Sem login, tokens ou envio ao Discord.
 #![forbid(unsafe_code)]
+#[cfg(unix)]
+#[path = "hybrid-gateway/supervised.rs"]
+mod supervised;
 use guild_source::{
     gateway::{decode_line, Gateway, GatewayError, MAX_LINE},
     hybrid::Hybrid,
     pool::GuildPool,
-    MongoSource,
+    MongoSource, Source,
 };
 use osaka_store::GuildId;
 use serde_json::{json, Value};
@@ -41,22 +44,48 @@ impl Clock {
     }
 }
 
-fn options() -> Option<(NonZeroU16, bool)> {
+struct Options {
+    port: Option<NonZeroU16>,
+    scripted: bool,
+    #[cfg(unix)]
+    supervisor: Option<supervised::Config>,
+}
+
+fn options() -> Option<Options> {
     let mut args = env::args_os().skip(1);
-    if args.next()? != "--port" {
-        return None;
-    }
-    let number = args.next()?;
-    let port = number.to_str()?;
-    if !port.bytes().all(|c| c.is_ascii_digit()) {
-        return None;
-    }
-    let scripted = match args.next() {
-        None => false,
-        Some(s) if s == "--scripted" && args.next().is_none() => true,
+    let port = match args.next()?.to_str()? {
+        "--port" => {
+            let number = args.next()?;
+            let port = number.to_str()?;
+            if !port.bytes().all(|c| c.is_ascii_digit()) {
+                return None;
+            }
+            Some(port.parse().ok()?)
+        }
+        "--fixture" => None,
         _ => return None,
     };
-    Some((port.parse().ok()?, scripted))
+    let mut options = Options {
+        port,
+        scripted: false,
+        #[cfg(unix)]
+        supervisor: None,
+    };
+    match args.next() {
+        None => (),
+        Some(s) if s == "--scripted" => options.scripted = true,
+        #[cfg(unix)]
+        Some(s) if s == "--supervised" || s == "--supervised-pair" => {
+            options.supervisor = Some(supervised::Config {
+                pair: s == "--supervised-pair",
+                root: args.next()?.into(),
+                python: args.next()?.into(),
+                initial: args.next()?.into_string().ok()?,
+            });
+        }
+        _ => return None,
+    }
+    args.next().is_none().then_some(options)
 }
 
 fn read(clock: Clock, input: SyncSender<(u64, Vec<u8>)>) -> io::Result<()> {
@@ -92,11 +121,32 @@ fn emit(out: &Output, item: Value) -> Result<()> {
     out.try_send(item).map_err(|_| "output_unavailable")
 }
 
+#[derive(Clone)]
+struct LabSource(Option<MongoSource>);
+
+impl Source for LabSource {
+    fn fetch(&mut self, guild: GuildId) -> std::result::Result<Vec<Value>, osaka_store::Error> {
+        if let Some(mongo) = &mut self.0 {
+            return mongo.fetch(guild);
+        }
+        // Só --fixture seleciona a imagem sintética, nunca uma falha do banco.
+        if !matches!(guild.get(), 1 | 2) {
+            return Err(osaka_store::Error::Unavailable);
+        }
+        Ok(vec![
+            json!({"guild_id":guild,"type":"guild","bot_prefix":"_","dashboard_revision":7,
+            "dashboard_section_revisions":{"tts":7},"tts_enabled":true,"tts_last_disabled_revision":0}),
+        ])
+    }
+}
+
 struct Lab {
     clock: Clock,
     gateway: Gateway<Vec<Value>>,
-    router: Hybrid<MongoSource>,
+    router: Hybrid<LabSource>,
     reads: Vec<Receiver<Result<Value>>>,
+    #[cfg(unix)]
+    supervisor: Option<supervised::Cogs>,
 }
 
 impl Lab {
@@ -138,6 +188,16 @@ impl Lab {
                     "ready":self.gateway.is_ready(),"sequence":self.gateway.sequence()
                 })
             }));
+        }
+        #[cfg(unix)]
+        if let Some(cogs) = &mut self.supervisor {
+            if row.get("reply_for").is_some() {
+                return Err("external_reply_disabled");
+            }
+            if count == 1 && row.get("supervisor").is_some() {
+                cogs.control(row["supervisor"].take())?;
+                return Ok(None);
+            }
         }
         if count == 2 && row.get("reply_for").is_some() {
             let expected = row["reply_for"]
@@ -195,7 +255,18 @@ impl Lab {
         for frame in self.gateway.transport_mut().drain(..) {
             emit(out, json!({"gateway":frame}))?;
         }
+        #[cfg(unix)]
+        if let Some(cogs) = &mut self.supervisor {
+            cogs.poll(&mut self.router, out)?;
+        }
         while let Some(reply) = self.router.poll() {
+            #[cfg(unix)]
+            if let Some(cogs) = &mut self.supervisor {
+                if reply.get("request").is_some() {
+                    cogs.forward(&mut self.router, out, reply)?;
+                    continue;
+                }
+            }
             emit(out, reply)?;
         }
         let mut i = 0;
@@ -212,14 +283,32 @@ impl Lab {
         }
         Ok(())
     }
+
+    fn finished(&self) -> bool {
+        #[cfg(unix)]
+        if self
+            .supervisor
+            .as_ref()
+            .is_some_and(supervised::Cogs::pending)
+        {
+            return false;
+        }
+        self.router.pending() == 0 && self.reads.is_empty()
+    }
 }
 
-fn run(port: NonZeroU16, scripted: bool) -> Result<()> {
-    let source = MongoSource::loopback(port).map_err(|_| "invalid_port")?;
+fn run(options: Options) -> Result<()> {
+    let source = LabSource(
+        options
+            .port
+            .map(MongoSource::loopback)
+            .transpose()
+            .map_err(|_| "invalid_port")?,
+    );
     let pool = GuildPool::new(4, 64, 256, move |_| source.clone()).map_err(|_| "pool_error")?;
     let clock = Clock {
         start: Instant::now(),
-        scripted: scripted.then(|| Arc::new(AtomicU64::new(0))),
+        scripted: options.scripted.then(|| Arc::new(AtomicU64::new(0))),
     };
     let timer = clock.clone();
     let mut lab = Lab {
@@ -227,6 +316,11 @@ fn run(port: NonZeroU16, scripted: bool) -> Result<()> {
         gateway: Gateway::new(Vec::new()),
         router: Hybrid::new(pool, "10".parse().unwrap(), move || timer.now()),
         reads: Vec::new(),
+        #[cfg(unix)]
+        supervisor: options
+            .supervisor
+            .map(supervised::Cogs::start)
+            .transpose()?,
     };
     let (sender, input) = mpsc::sync_channel(32);
     let (out, output) = mpsc::sync_channel(128);
@@ -246,12 +340,16 @@ fn run(port: NonZeroU16, scripted: bool) -> Result<()> {
             }
             Err(RecvTimeoutError::Timeout) => (),
             Err(RecvTimeoutError::Disconnected) => {
-                if lab.router.pending() == 0 && lab.reads.is_empty() {
+                if lab.finished() {
                     break;
                 }
                 thread::sleep(Duration::from_millis(1));
             }
         }
+    }
+    #[cfg(unix)]
+    if let Some(cogs) = lab.supervisor.take() {
+        cogs.shutdown()?;
     }
     drop(out);
     writer
@@ -265,11 +363,13 @@ fn run(port: NonZeroU16, scripted: bool) -> Result<()> {
 }
 
 fn main() -> ExitCode {
-    let Some((port, scripted)) = options() else {
-        eprintln!("Uso: hybrid-gateway --port PORTA [--scripted] < roteiro.ndjson");
+    let Some(options) = options() else {
+        eprintln!("Uso: hybrid-gateway (--port PORTA | --fixture) [--scripted] < roteiro.ndjson");
+        #[cfg(unix)]
+        eprintln!("Modo supervisionado em tempo real: acrescente (--supervised | --supervised-pair) RAIZ PYTHON_ABSOLUTO VERSAO");
         return ExitCode::from(2);
     };
-    if let Err(reason) = run(port, scripted) {
+    if let Err(reason) = run(options) {
         eprintln!("Ensaio interrompido ({reason}).");
         return ExitCode::FAILURE;
     }

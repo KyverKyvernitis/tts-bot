@@ -269,6 +269,12 @@ impl<S: Source + Send + 'static> Hybrid<S> {
         self.check(&permit)?;
         Ok(action)
     }
+
+    /// Uma falha local não produz linha da cog. Liberar só a autorização
+    /// pendente, preservando o recibo do evento para impedir nova execução.
+    pub fn abandon_feedback(&mut self, expected: GuildId) {
+        self.feedback.remove(&expected.get());
+    }
 }
 
 // O Store da #48 mantém o prefixo e a revisão. Uma falha nunca autoriza
