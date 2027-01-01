@@ -10,10 +10,11 @@ from discord.http import handle_message_parameters
 from PIL import Image, ImageDraw
 
 from cogs.color_roles import (
+    COLOR_STAR_PATH,
     ColorRolesCog,
     _AddOptionButton,
     _BlockSlotSelect,
-    _color_dot_png,
+    _color_star_png,
     _ColorPublicPanelView,
     _ColorRoleLinkModal,
     _ColorSlotEditModal,
@@ -82,19 +83,15 @@ async def test_each_existing_palette_has_only_one_persistent_select(colors):
 
 
 @pytest.mark.parametrize("color", ["#000000", "#ffffff", "#8217e3", "#8b0000", "#1f1f1f"])
-async def test_color_dot_keeps_exact_fill_without_a_white_outline(color):
-    data = _color_dot_png(color)
+async def test_recolored_star_preserves_every_alpha_value_and_has_no_outline(color):
+    data = _color_star_png(color)
     assert len(data) < 256 * 1024
-    with Image.open(BytesIO(data)) as image:
+    with Image.open(COLOR_STAR_PATH) as original, Image.open(BytesIO(data)) as image:
         assert (image.format, image.size, image.mode) == ("PNG", (128, 128), "RGBA")
-        assert image.getpixel((0, 0))[3] == 0
+        assert image.getchannel("A").tobytes() == original.getchannel("A").tobytes()
+        assert image.getpixel((31, 31))[3] == 0
         assert image.getpixel((64, 64)) == (*bytes.fromhex(color[1:]), 255)
-        for xy in ((64, 8), (8, 64), (64, 119), (119, 64)):
-            edge = image.getpixel(xy)
-            if color == "#ffffff":
-                assert max(edge[:3]) < 10 and 0 < edge[3] < 255
-            else:
-                assert edge == image.getpixel((64, 64))
+        assert image.convert("RGB").getextrema() == tuple((v, v) for v in bytes.fromhex(color[1:]))
 
 
 @pytest.fixture
@@ -131,13 +128,13 @@ def published_colors(colors):
     cog.cog_unload()
 
 
-async def test_startup_replaces_only_white_outlined_emojis_on_published_menus(published_colors):
+async def test_startup_replaces_both_dot_versions_with_stars_on_published_menus(published_colors):
     cog, messages, remote, _ = published_colors
     cfg = cog._get_config(1)
     cfg["slots"]["11"]["role_hex"] = "#ffd700"
     cog.db.get_color_roles_config = lambda _: cfg
-    for index, color in enumerate(("#620a33", "#ffd700"), 1):
-        old = NS(name=emoji_name("oskcolor", color), id=4000 + index)
+    for index, asset in enumerate(("#620a33:solid", "#ffd700"), 1):
+        old = NS(name=emoji_name("oskcolor", asset), id=4000 + index)
         remote.append(old)
         view = _ColorPublicPanelView(cog, 1, index)
         for option in view.menu.options:
@@ -146,15 +143,14 @@ async def test_startup_replaces_only_white_outlined_emojis_on_published_menus(pu
 
     await cog.on_ready()
     await cog._color_emojis._task
-    cog.bot.create_application_emoji.assert_awaited_once()
-    messages[102].edit.assert_not_awaited()
-    assert cog._color_emojis.emoji("#ffd700").id == remote[1].id
-    messages[101].edit.assert_awaited_once()
-    args = messages[101].edit.await_args.kwargs
-    assert args["attachments"] == messages[101].attachments
-    assert [o.emoji.id for o in args["view"].menu.options] == [remote[2].id, remote[2].id]
-    with Image.open(BytesIO(remote[2].image)) as image:
-        assert image.getpixel((64, 8)) == (0x62, 0x0A, 0x33, 255)
+    assert cog.bot.create_application_emoji.await_count == 2
+    for mid, star, slots in [(101, remote[2], ["25", "4"]), (102, remote[3], ["11"])]:
+        messages[mid].edit.assert_awaited_once()
+        args = messages[mid].edit.await_args.kwargs
+        assert args["attachments"] == messages[mid].attachments
+        assert [(o.value, o.emoji.id) for o in args["view"].menu.options] == [(slot, star.id) for slot in slots]
+        with Image.open(BytesIO(star.image)) as image, Image.open(COLOR_STAR_PATH) as original:
+            assert image.getchannel("A").tobytes() == original.getchannel("A").tobytes()
 
 
 async def test_published_selects_reuse_application_emojis_across_slots_and_restarts(published_colors):

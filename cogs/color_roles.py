@@ -7,6 +7,8 @@ import re
 import time
 import weakref
 from copy import deepcopy
+from functools import lru_cache
+from pathlib import Path
 from typing import Any, Awaitable, Callable
 
 import discord
@@ -27,6 +29,7 @@ except Exception:  # pragma: no cover - runtime guard only
 logger = logging.getLogger(__name__)
 
 COLOR_PANEL_TIMEOUT = 600.0
+COLOR_STAR_PATH = Path(__file__).resolve().parents[1] / "shared" / "wht_cstmstar2.png"
 COLOR_COMMAND_COOLDOWN = 20.0
 COLOR_COMMAND_CLEANUP_DELAY = 6.0
 COLOR_BLOCK_SIZE = 10
@@ -166,21 +169,21 @@ def _clean_hex(value: str | None, fallback: str) -> str:
     return raw.lower()
 
 
-def _is_dark_dot(color: str) -> bool:
-    red, green, blue = bytes.fromhex(color[1:])
-    return 299 * red + 587 * green + 114 * blue < 128000
+@lru_cache(maxsize=1)
+def _color_star_alpha():
+    with Image.open(COLOR_STAR_PATH) as star:
+        return star.getchannel("A")
 
 
-def _color_dot_png(color: str) -> bytes:
-    """Gera a bolinha do cargo com fundo transparente, sem contorno branco."""
-    if Image is None or ImageDraw is None:
+def _color_star_png(color: str) -> bytes:
+    """Aplica a cor do cargo preservando a transparência da estrela original."""
+    if Image is None:
         raise RuntimeError("Pillow não está disponível.")
-    outline = None if _is_dark_dot(color) else (0, 0, 0, 150)
-    image = Image.new("RGBA", (384, 384))
-    ImageDraw.Draw(image).ellipse((15, 15, 368, 368), fill=color, outline=outline, width=15)
+    alpha = _color_star_alpha()
+    image = Image.new("RGBA", alpha.size, color)
+    image.putalpha(alpha)
     output = io.BytesIO()
-    resampling = getattr(Image, "Resampling", Image)
-    image.resize((128, 128), resampling.LANCZOS).save(output, format="PNG")
+    image.save(output, format="PNG")
     return output.getvalue()
 
 
@@ -1126,10 +1129,10 @@ class ColorRolesCog(commands.Cog):
         self._emoji_palettes: dict[int, tuple[str, ...]] = {}
         self._color_editors: weakref.WeakSet[_ColorUnifiedEditView] = weakref.WeakSet()
         self._color_emojis = ApplicationSelectEmojis(
-            "oskcolor", _color_dot_png,
+            "oskcolor", _color_star_png,
             lambda: (color for palette in self._emoji_palettes.values() for color in palette),
-            # Só as cores que tinham contorno branco precisam de um novo emoji.
-            version_for_id=lambda color: "solid" if _is_dark_dot(color) else "",
+            # O ID do emoji original distingue as estrelas das antigas bolinhas.
+            version_for_id=lambda _: "star_1588282907015778487",
             generated=True, on_change=self._refresh_color_emojis,
         )
 

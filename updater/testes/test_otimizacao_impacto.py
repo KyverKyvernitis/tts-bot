@@ -24,6 +24,7 @@ def _classify(tmp_path: Path, changed: str) -> dict[str, int]:
 source "{functions}"
 CHANGED_FILES_RAW="$TEST_CHANGED_FILES"
 classify_changed_files
+printf 'BOT=%s\n' "$BOT_CHANGED"
 printf 'FRONT=%s FRONT_TESTS=%s BACK=%s BACK_TESTS=%s FRONT_TESTS_REQUIRED=%s FRONT_TYPECHECK_REQUIRED=%s BACK_TESTS_REQUIRED=%s\n' "$FRONT_CHANGED" "$FRONT_TESTS_CHANGED" "$BACK_CHANGED" "$BACK_TESTS_CHANGED" "$FRONT_TESTS_REQUIRED" "$FRONT_TYPECHECK_REQUIRED" "$BACK_TESTS_REQUIRED"
 '''
     import os
@@ -46,12 +47,12 @@ printf 'FRONT=%s FRONT_TESTS=%s BACK=%s BACK_TESTS=%s FRONT_TESTS_REQUIRED=%s FR
 
 def test_frontend_test_only_does_not_mark_runtime_for_publish(tmp_path: Path) -> None:
     values = _classify(tmp_path, "dashboard/frontend/tests/app.test.ts")
-    assert values == {"FRONT": 0, "FRONT_TESTS": 1, "BACK": 0, "BACK_TESTS": 0, "FRONT_TESTS_REQUIRED": 1, "FRONT_TYPECHECK_REQUIRED": 0, "BACK_TESTS_REQUIRED": 0}
+    assert values == {"BOT": 0, "FRONT": 0, "FRONT_TESTS": 1, "BACK": 0, "BACK_TESTS": 0, "FRONT_TESTS_REQUIRED": 1, "FRONT_TYPECHECK_REQUIRED": 0, "BACK_TESTS_REQUIRED": 0}
 
 
 def test_backend_test_only_does_not_mark_runtime_for_restart(tmp_path: Path) -> None:
     values = _classify(tmp_path, "dashboard/backend/tests/api.test.ts")
-    assert values == {"FRONT": 0, "FRONT_TESTS": 0, "BACK": 0, "BACK_TESTS": 1, "FRONT_TESTS_REQUIRED": 0, "FRONT_TYPECHECK_REQUIRED": 0, "BACK_TESTS_REQUIRED": 1}
+    assert values == {"BOT": 0, "FRONT": 0, "FRONT_TESTS": 0, "BACK": 0, "BACK_TESTS": 1, "FRONT_TESTS_REQUIRED": 0, "FRONT_TYPECHECK_REQUIRED": 0, "BACK_TESTS_REQUIRED": 1}
 
 
 def test_source_plus_tests_keeps_runtime_publish_required(tmp_path: Path) -> None:
@@ -60,7 +61,7 @@ def test_source_plus_tests_keeps_runtime_publish_required(tmp_path: Path) -> Non
         "dashboard/frontend/tests/app.test.ts\ndashboard/frontend/src/App.tsx\n"
         "dashboard/backend/tests/api.test.ts\ndashboard/backend/src/index.ts",
     )
-    assert values == {"FRONT": 1, "FRONT_TESTS": 1, "BACK": 1, "BACK_TESTS": 1, "FRONT_TESTS_REQUIRED": 1, "FRONT_TYPECHECK_REQUIRED": 1, "BACK_TESTS_REQUIRED": 1}
+    assert values == {"BOT": 0, "FRONT": 1, "FRONT_TESTS": 1, "BACK": 1, "BACK_TESTS": 1, "FRONT_TESTS_REQUIRED": 1, "FRONT_TYPECHECK_REQUIRED": 1, "BACK_TESTS_REQUIRED": 1}
 
 
 def test_unknown_dashboard_path_is_conservatively_runtime_relevant(tmp_path: Path) -> None:
@@ -90,6 +91,12 @@ def test_deploy_reports_test_only_without_publication_or_restart() -> None:
     assert "publicação não necessária" in frontend
     assert '${BACK_TESTS_CHANGED:-0} == 1' in backend
     assert "publicação não necessária" in backend
+
+
+def test_shared_color_star_refreshes_the_bot_and_frontend(tmp_path: Path) -> None:
+    values = _classify(tmp_path, "shared/wht_cstmstar2.png")
+    assert values["BOT"] == values["FRONT"] == 1
+    assert values["BACK"] == values["FRONT_TYPECHECK_REQUIRED"] == 0
 
 
 def test_frontend_css_only_skips_unit_tests_and_typecheck(tmp_path: Path) -> None:
