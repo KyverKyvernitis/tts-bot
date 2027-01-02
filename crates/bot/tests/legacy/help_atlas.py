@@ -55,6 +55,26 @@ def gateway(binary, root, version, named, peer=None):
     check.assertFalse((root / "feedback.sock").exists())
 
 
+def invalid_subjects(suite, lab):
+    """O Gateway de Atlas admite assuntos maiores que o contrato local."""
+    initial = lab.health()
+    for start, slash in ((600, False), (610, True)):
+        suite.card(lab, start, slash, "Ω" * 100)
+        for event, subject in enumerate(("Ω" * 101, "ab\ncd"), start + 1):
+            frame = suite.help_event(slash, subject)
+            lab.dispatch(frame, event)
+            check.assertEqual(lab.read(), {"event_id": str(event), "error": "worker_rejected"})
+            lab.dispatch(frame, event)
+            check.assertEqual(lab.read(), {"event_id": str(event), "error": "duplicate"})
+            check.assertEqual(lab.health(), initial)
+        suite.card(lab, start + 3, slash, "ping")
+    event = dict(suite.CLICKS[0], event_id="620")
+    lab.click(event)
+    lab.expect_click(event, suite.ACTIONS[0])
+    check.assertEqual(lab.health(), initial)
+    print("Limites · 4 cartões, 4 recusas, 8 duplicatas e 1 confirmação no mesmo PID", flush=True)
+
+
 def feedback_only(suite, lab):
     """A prova privada do pacote de uma família continua obrigatória."""
     worker = lab.health()
@@ -89,7 +109,9 @@ def run(reference, atlas, binaries, composed_test=False, paced=False):
             for name in ("a", "updated", "broken"):
                 prepare(reference, root, name)
             with gateway(binary, root, "a", named, peer) as proc:
-                suite.exercise(suite.Lab(proc), peer)
+                lab = suite.Lab(proc)
+                suite.exercise(lab, peer)
+                invalid_subjects(suite, lab)
         with tempfile.TemporaryDirectory(prefix="atlas59-") as folder:
             root = Path(folder).resolve()
             prepare(reference, root, "feedback")

@@ -13,6 +13,20 @@ MARKER = "DADO_PRIVADO_59"
 
 
 class HelpBoundary(unittest.TestCase):
+    def test_invalid_help_arguments_keep_only_the_validated_event_id(self):
+        for stdio in (True, False):
+            with self.subTest(stdio=stdio), Lab(ROOT, stdio=stdio) as lab:
+                for source in ("prefix", "slash"):
+                    for fields in ({"subject": "Ω" * 101}, {"subject": "ab\ncd"},
+                                   {"bot_prefix": "?" * 33}):
+                        req = help_request(source=source, **fields)
+                        self.assertEqual(lab.ask(req), dict(
+                            v=1, status="error", code="invalid_request", event_id="201"))
+                        self.assertIsNone(lab.ask(dict(req, actor_id="0"))["event_id"])
+                        self.assertIsNone(lab.ask(dict(req, event_id="0201"))["event_id"])
+                    self.assertEqual(lab.ask(help_request(202, source))["action"], "help_card")
+                self.assertEqual(lab.ask(feedback(203)), confirmation(203))
+
     def test_disabled_module_does_not_fall_back_to_another_operation(self):
         for stdio in (True, False):
             with self.subTest(stdio=stdio), Lab(ROOT, utility=False, stdio=stdio) as lab:

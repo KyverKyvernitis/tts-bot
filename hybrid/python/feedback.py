@@ -70,6 +70,10 @@ def validate(request):
         raise ValueError
 
 
+class InvalidHelpArgument(ValueError):
+    """O envelope é válido e o núcleo já reservou este evento."""
+
+
 def validate_help(request):
     envelope(request, HELP_FIELDS, "help.open")
     prefix, subject = request["bot_prefix"], request["subject"]
@@ -80,7 +84,7 @@ def validate_help(request):
         and (subject is None or isinstance(subject, str) and len(subject) <= 100)
         and not any(unicodedata.category(c) in ("Cc", "Cs") for c in prefix + (subject or ""))
     ):
-        raise ValueError
+        raise InvalidHelpArgument
 
 
 def unique(pairs):
@@ -412,6 +416,10 @@ class Server:
                     raise TimeoutError
         except TimeoutError:
             result = error(event_id, "expired")
+        except InvalidHelpArgument:
+            # A recusa precisa corresponder ao pedido. Um ID nulo aqui
+            # faria o supervisor tratar o auxiliar saudável como perdido.
+            result = error(request["event_id"], "invalid_request")
         except (ValueError, RecursionError):
             result = error(event_id, "invalid_request")
         else:
