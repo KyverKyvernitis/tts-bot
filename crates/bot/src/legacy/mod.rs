@@ -1,10 +1,12 @@
-//! Fronteira local da cog de feedback. Uma ponte por núcleo, mantida entre
+//! Fronteira local de feedback e ajuda. Uma ponte por núcleo, mantida entre
 //! trocas do auxiliar. O receptor decide a rota antes de chamar submit.
 //! O ping continua em Replay e nunca entra nesta fila.
 mod connector;
+mod help;
 mod transport;
 mod wire;
 
+pub use help::{HelpAccess, HelpAction, HelpDelivery, HelpRequest, HelpSource};
 use std::{
     collections::HashMap,
     path::{Path, PathBuf},
@@ -28,6 +30,8 @@ pub enum LegacyError {
     Conflict,
     Busy,
     Unavailable,
+    ModuleUnavailable,
+    Denied,
     Internal,
     Limit,
 }
@@ -42,6 +46,8 @@ impl LegacyError {
             Self::Conflict => "conflict",
             Self::Busy => "busy",
             Self::Unavailable => "unavailable",
+            Self::ModuleUnavailable => "module_unavailable",
+            Self::Denied => "denied",
             Self::Internal => "internal",
             Self::Limit => "limit",
         }
@@ -63,10 +69,66 @@ fn remaining(deadline: Instant) -> Result<Duration, LegacyError> {
         .ok_or(LegacyError::Expired)
 }
 
-type Delivery = Result<(FeedbackAction, SocketId), LegacyError>;
+// O tipo da operação é escolhido pelo núcleo. A resposta nunca escolhe a rota.
+enum Request {
+    Feedback(FeedbackRequest),
+    Help(HelpRequest, HelpAccess),
+}
+
+enum Reply {
+    Feedback(FeedbackAction),
+    Help(HelpAction),
+}
+
+impl Request {
+    fn id(&self) -> &str {
+        match self {
+            Self::Feedback(req) => req.event_id(),
+            Self::Help(req, _) => req.event_id(),
+        }
+    }
+
+    fn deadline(&self) -> Instant {
+        match self {
+            Self::Feedback(req) => req.deadline,
+            Self::Help(req, _) => req.deadline,
+        }
+    }
+
+    fn identity(&self) -> wire::Identity {
+        match self {
+            Self::Feedback(req) => req.identity(),
+            Self::Help(req, _) => req.identity(),
+        }
+    }
+
+    fn check(&self) -> Result<(), LegacyError> {
+        remaining(self.deadline())?;
+        if let Self::Help(req, access) = self {
+            req.ready(access)?;
+        }
+        Ok(())
+    }
+
+    fn encode(&mut self) -> Result<Vec<u8>, LegacyError> {
+        match self {
+            Self::Feedback(req) => req.encode(),
+            Self::Help(req, access) => req.encode(access),
+        }
+    }
+
+    fn validate(self, line: &[u8]) -> Result<Reply, LegacyError> {
+        match self {
+            Self::Feedback(req) => req.validate(line).map(Reply::Feedback),
+            Self::Help(req, access) => req.validate_body(line, &access).map(Reply::Help),
+        }
+    }
+}
+
+type Delivery = Result<(Reply, SocketId), LegacyError>;
 
 struct Job {
-    request: FeedbackRequest,
+    request: Request,
     reply: mpsc::SyncSender<Delivery>,
 }
 
@@ -82,6 +144,13 @@ pub struct Pending {
 impl Pending {
     /// Aguardar fora do heartbeat, do caminho de ping e da fila de voz.
     pub fn wait(self) -> Result<FeedbackAction, LegacyError> {
+        match self.receive()? {
+            Reply::Feedback(action) => Ok(action),
+            Reply::Help(_) => Err(LegacyError::InvalidResponse),
+        }
+    }
+
+    fn receive(self) -> Result<Reply, LegacyError> {
         let result = self
             .reply
             .recv_timeout(remaining(self.deadline)?)
@@ -95,6 +164,22 @@ impl Pending {
         generation.check(&self.path)?;
         remaining(self.deadline)?;
         Ok(action)
+    }
+}
+
+/// A retirada da ajuda usa os mesmos controles de prazo e geração do feedback.
+#[derive(Debug)]
+pub struct PendingHelp(Pending);
+
+impl PendingHelp {
+    pub fn wait(self) -> Result<HelpAction, LegacyError> {
+        match self.0.receive()? {
+            Reply::Help(action) => {
+                action.check()?;
+                Ok(action)
+            }
+            Reply::Feedback(_) => Err(LegacyError::InvalidResponse),
+        }
     }
 }
 
@@ -145,7 +230,7 @@ impl LegacyBridge {
             state: state.clone(),
         };
         thread::Builder::new()
-            .name("feedback".into())
+            .name("legacy".into())
             .spawn(move || serve(&path, receiver, &state))
             .map_err(|_| LegacyError::Internal)?;
         Ok(bridge)
@@ -154,9 +239,24 @@ impl LegacyBridge {
     /// Reserva o ID antes de testar prazo e capacidade. Nenhuma recusa
     /// pode virar uma nova chance por reentrega ou mudança de permissão.
     pub fn submit(&self, request: FeedbackRequest) -> Result<Pending, LegacyError> {
+        self.enqueue(Request::Feedback(request))
+    }
+
+    /// A permissão é fornecida pelo receptor por fora dos bytes do pedido.
+    /// A mesma fila e a mesma tabela de IDs atendem às duas famílias.
+    pub fn submit_help(
+        &self,
+        request: HelpRequest,
+        access: &HelpAccess,
+    ) -> Result<PendingHelp, LegacyError> {
+        self.enqueue(Request::Help(request, access.clone()))
+            .map(PendingHelp)
+    }
+
+    fn enqueue(&self, request: Request) -> Result<Pending, LegacyError> {
         let mut state = self.state.lock().map_err(|_| LegacyError::Internal)?;
         let identity = request.identity();
-        if let Some(prior) = state.seen.get(request.event_id()) {
+        if let Some(prior) = state.seen.get(request.id()) {
             return Err(if prior == &identity {
                 LegacyError::Duplicate
             } else {
@@ -167,9 +267,9 @@ impl LegacyBridge {
         if state.seen.len() >= RECEIPT_LIMIT {
             return Err(LegacyError::Limit);
         }
-        state.seen.insert(request.event_id().to_owned(), identity);
-        let deadline = request.deadline;
-        remaining(deadline)?;
+        state.seen.insert(request.id().to_owned(), identity);
+        let deadline = request.deadline();
+        request.check()?;
         let stats = &mut state.stats;
         if stats.queued >= stats.capacity {
             return Err(LegacyError::Busy);
@@ -210,8 +310,8 @@ fn serve(path: &Path, jobs: mpsc::Receiver<Job>, state: &Mutex<State>) {
             let Ok(mut state) = state.lock() else { break };
             let stats = &mut state.stats;
             stats.queued -= 1;
-            if remaining(request.deadline).is_err() {
-                let _ = reply.send(Err(LegacyError::Expired));
+            if let Err(error) = request.check() {
+                let _ = reply.send(Err(error));
                 continue;
             }
             stats.in_flight = 1;

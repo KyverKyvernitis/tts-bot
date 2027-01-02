@@ -6,7 +6,7 @@ use std::time::{Duration, Instant};
 
 /// Inclui o LF. Uma linha de entrada sem LF reserva um byte para o terminador.
 pub const MAX_LINE: usize = 64 * 1024;
-const MAX_ACK_MS: u64 = 3_000;
+pub(super) const MAX_ACK_MS: u64 = 3_000;
 
 #[derive(Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -26,15 +26,25 @@ struct Prompt {
 /// Só a identidade fica no recibo. Nova autorização ou novo tempo não
 /// transformam uma reentrega em outra interação.
 #[derive(PartialEq, Eq)]
-pub(super) struct Identity {
-    guild: String,
-    channel: String,
-    message: String,
-    actor: String,
-    protocol: String,
+pub(super) enum Identity {
+    Feedback {
+        guild: String,
+        channel: String,
+        message: String,
+        actor: String,
+        protocol: String,
+    },
+    Help {
+        guild: String,
+        channel: String,
+        actor: String,
+        source: super::HelpSource,
+        prefix: String,
+        subject: Option<String>,
+    },
 }
 
-fn decimal(id: &str) -> bool {
+pub(super) fn decimal(id: &str) -> bool {
     !id.starts_with('0') && id.bytes().all(|b| b.is_ascii_digit()) && id.parse::<u64>().is_ok()
 }
 
@@ -49,7 +59,7 @@ fn protocol(value: &str) -> bool {
     }
 }
 
-fn object(line: &[u8]) -> bool {
+pub(super) fn object(line: &[u8]) -> bool {
     // Serde também desserializa structs a partir de sequências posicionais.
     line.iter().find(|b| !b.is_ascii_whitespace()) == Some(&b'{') && !line.contains(&b'\n')
 }
@@ -98,7 +108,7 @@ impl FeedbackRequest {
 
     pub(super) fn identity(&self) -> Identity {
         let p = &self.prompt;
-        Identity {
+        Identity::Feedback {
             guild: p.guild_id.clone(),
             channel: p.channel_id.clone(),
             message: p.message_id.clone(),
