@@ -18,6 +18,10 @@ impl<S: Source> BotSession<S> {
         }
     }
 
+    pub(crate) fn enable_long_running(&mut self) {
+        self.replay.enable_long_running();
+    }
+
     /// Erros de formato interrompem a entrada. Recusas do domínio incluem o
     /// estado após a operação, inclusive se a fila foi suspensa ou invalidada.
     pub fn step(&mut self, event: Value) -> serde_json::Result<Value> {

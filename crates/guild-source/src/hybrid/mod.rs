@@ -1,6 +1,7 @@
 //! O dono do Gateway admite trabalho e consulta resultados prontos.
 //! Só este núcleo pode transformar uma resposta do auxiliar numa ação.
 mod context;
+mod durable;
 mod feedback;
 pub use crate::gateway::MAX_LINE;
 pub use context::{Access, Card};
@@ -11,11 +12,14 @@ use crate::{
     BotSession, Source,
 };
 use context::{id, Key, Route};
+use durable::Durable;
 use osaka_store::GuildId;
 use serde_json::{json, Value};
 use std::{
     collections::{HashMap, HashSet},
     hash::BuildHasher,
+    io,
+    path::Path,
     sync::{
         mpsc::{Receiver, TryRecvError},
         Arc,
@@ -33,6 +37,11 @@ struct Permit {
     event: u64,
     access: Arc<Access>,
     deadline: u64,
+}
+
+struct Plan {
+    permit: Permit,
+    route: Route,
 }
 
 enum Ready {
@@ -53,6 +62,7 @@ pub struct Hybrid<S: Source> {
     bot: GuildId,
     access: HashMap<Key, Arc<Access>>,
     receipts: HashMap<u64, u64>,
+    durable: Option<Durable>,
     pending: Vec<Pending>,
     feedback: HashMap<u64, Permit>,
 }
@@ -78,9 +88,32 @@ impl<S: Source + Send + 'static> Hybrid<S> {
             clock: Arc::new(clock),
             access: HashMap::new(),
             receipts: HashMap::new(),
+            durable: None,
             pending: Vec::new(),
             feedback: HashMap::new(),
         }
+    }
+
+    /// Modo contínuo. O diretório pertence exclusivamente a este núcleo
+    /// e precisa sobreviver às reinicializações. Abrir antes de conectar.
+    pub fn with_receipts(
+        pool: GuildPool<S>,
+        bot: GuildId,
+        clock: impl Fn() -> u64 + Send + Sync + 'static,
+        dir: &Path,
+    ) -> io::Result<Self> {
+        let mut this = Self::new(pool, bot, clock);
+        this.durable = Some(Durable::open(dir, (this.clock)())?);
+        Ok(this)
+    }
+
+    /// Encerrar depois de drenar pending() com poll(), fora do heartbeat.
+    /// Chamadas de feedback sem término permanecem incertas na retomada.
+    pub fn close(self) -> io::Result<()> {
+        if let Some(durable) = self.durable {
+            durable.close()?;
+        }
+        Ok(())
     }
 
     /// Atualização pelo provedor confiável. Substituir o Arc invalida
@@ -109,7 +142,7 @@ impl<S: Source + Send + 'static> Hybrid<S> {
     /// Uma sessão invalidada precisa de contexto novo. Preservar recibos.
     pub fn invalidate_access(&mut self) {
         self.access.clear();
-        self.feedback.clear();
+        self.discard_feedback(|_| true);
     }
 
     pub fn metrics(&self) -> PoolMetrics {
@@ -117,11 +150,19 @@ impl<S: Source + Send + 'static> Hybrid<S> {
     }
 
     pub fn pending(&self) -> usize {
-        self.pending.len()
+        self.pending.len() + self.durable.as_ref().map_or(0, Durable::pending)
     }
 
     /// Reconciliação explícita na mesma FIFO, apenas com uma consulta nativa.
     pub fn reconfirm(&self, guild: GuildId) -> Result<Receiver<Result<Value>>> {
+        // Não ultrapasse o comando da mesma guilda que aguarda o disco.
+        if self
+            .durable
+            .as_ref()
+            .is_some_and(|d| d.scheduled().any(|id| id == guild))
+        {
+            return Err("busy");
+        }
         self.pool
             .try_submit(guild, move |session| {
                 session
@@ -134,6 +175,17 @@ impl<S: Source + Send + 'static> Hybrid<S> {
     /// O prazo absoluto pertence ao receptor, nunca a um campo de d.
     pub fn submit(&mut self, dispatch: Dispatch, deadline_ms: u64) -> Result<()> {
         let event = id(&dispatch.data["id"])?.get();
+        if let Some(durable) = &mut self.durable {
+            let now = (self.clock)();
+            let busy = self.pending.len() + durable.scheduled().count() >= PENDING_LIMIT;
+            let active = self.pending.len() + self.feedback.len();
+            let (access, bot) = (&self.access, self.bot);
+            // Capturar a autorização (ou a recusa) já na recepção. Uma
+            // alteração de cache durante o sync não concede nova autoridade.
+            return durable.admit(bot, event, dispatch, now, active, |d| {
+                Self::plan(access, bot, event, d, now, deadline_ms, busy)
+            });
+        }
         // A sequência muda em retomadas. Guardar um resumo do evento original
         // sem armazenar o texto. Uma recusa também consome o ID neste bot.
         let signature = self
@@ -151,13 +203,31 @@ impl<S: Source + Send + 'static> Hybrid<S> {
             return Err("event_limit");
         }
         self.receipts.insert(event, signature);
+        let plan = Self::plan(
+            &self.access,
+            self.bot,
+            event,
+            dispatch,
+            (self.clock)(),
+            deadline_ms,
+            self.pending.len() >= PENDING_LIMIT,
+        )?;
+        self.launch(plan)
+    }
 
-        let now = (self.clock)();
+    fn plan(
+        cache: &HashMap<Key, Arc<Access>>,
+        bot: GuildId,
+        event: u64,
+        dispatch: Dispatch,
+        now: u64,
+        deadline_ms: u64,
+        busy: bool,
+    ) -> Result<Plan> {
         if now >= deadline_ms {
             return Err("expired");
         }
-        let access = self
-            .access
+        let access = cache
             .get(&context::key(&dispatch)?)
             .ok_or("unknown_member")?
             .clone();
@@ -165,16 +235,28 @@ impl<S: Source + Send + 'static> Hybrid<S> {
         if now >= deadline {
             return Err("expired");
         }
-        let route = access.resolve(dispatch, self.bot)?;
-        if self.pending.len() >= PENDING_LIMIT {
+        let route = access.resolve(dispatch, bot)?;
+        if busy {
             return Err("busy");
         }
 
-        let permit = Permit {
-            event,
-            access: access.clone(),
-            deadline,
-        };
+        Ok(Plan {
+            permit: Permit {
+                event,
+                access,
+                deadline,
+            },
+            route,
+        })
+    }
+
+    fn launch(&mut self, Plan { permit, route }: Plan) -> Result<()> {
+        let continuous = self.durable.is_some();
+        if continuous {
+            self.check(&permit)?;
+        }
+        let (event, deadline) = (permit.event, permit.deadline);
+        let access = permit.access.clone();
         let bot = self.bot;
         let clock = self.clock.clone();
         let rx = self
@@ -182,6 +264,9 @@ impl<S: Source + Send + 'static> Hybrid<S> {
             .try_submit(access.guild_id, move |session| {
                 if clock() >= deadline {
                     return Err("expired");
+                }
+                if continuous {
+                    session.enable_long_running();
                 }
                 current(session, access.guild_id)?;
                 let now = clock();
@@ -224,9 +309,35 @@ impl<S: Source + Send + 'static> Hybrid<S> {
         Ok(permit.deadline - now)
     }
 
+    fn complete(&mut self, event: u64) -> Result<()> {
+        if let Some(durable) = &mut self.durable {
+            durable.complete(event, (self.clock)())?;
+        }
+        Ok(())
+    }
+
+    fn discard_feedback(&mut self, discard: impl Fn(&Permit) -> bool) {
+        let removed = self
+            .feedback
+            .iter()
+            .filter_map(|(&id, p)| discard(p).then_some(id))
+            .collect::<Vec<_>>();
+        for id in removed {
+            self.feedback.remove(&id);
+            // A falha fica latente no diário e bloqueia novas decisões.
+            let _ = self.complete(id);
+        }
+    }
+
     /// Retira somente resultados prontos. Sem espera por um servidor lento
     /// nem ultrapassagem de uma resposta anterior da mesma guilda.
     pub fn poll(&mut self) -> Option<Value> {
+        while let Some((event, plan)) = self.durable.as_mut().and_then(Durable::next) {
+            if let Err(err) = plan.and_then(|plan| self.launch(plan)) {
+                let error = self.complete(event).err().unwrap_or(err);
+                return Some(json!({"event_id":event.to_string(),"error":error}));
+            }
+        }
         let mut visited = HashSet::new();
         let (index, result) = self.pending.iter().enumerate().find_map(|(i, p)| {
             if !visited.insert(p.permit.access.guild_id.get()) {
@@ -240,23 +351,34 @@ impl<S: Source + Send + 'static> Hybrid<S> {
         })?;
         let permit = self.pending.remove(index).permit;
         let event = permit.event;
-        let output = self.check(&permit).and_then(|_| match result? {
-            Ready::Ping(mut reply) => {
-                reply["event_id"] = json!(event.to_string());
-                Ok(reply)
-            }
-            Ready::Feedback => {
-                let now = (self.clock)();
-                self.feedback.retain(|_, p| p.deadline > now);
-                let remaining = self.check(&permit)?;
-                if self.feedback.len() >= FEEDBACK_LIMIT {
-                    return Err("helper_busy");
+        let valid = self.durable.as_ref().map_or(Ok(()), Durable::healthy);
+        let mut output = valid
+            .and_then(|_| self.check(&permit))
+            .and_then(|_| match result? {
+                Ready::Ping(mut reply) => {
+                    reply["event_id"] = json!(event.to_string());
+                    Ok(reply)
                 }
-                let request = feedback::request(&permit.access, event, remaining);
-                self.feedback.insert(event, permit);
-                Ok(json!({"event_id":event.to_string(),"request":request}))
+                Ready::Feedback => {
+                    let now = (self.clock)();
+                    self.discard_feedback(|p| p.deadline <= now);
+                    if let Some(durable) = &self.durable {
+                        durable.healthy()?;
+                    }
+                    let remaining = self.check(&permit)?;
+                    if self.feedback.len() >= FEEDBACK_LIMIT {
+                        return Err("helper_busy");
+                    }
+                    let request = feedback::request(&permit.access, event, remaining);
+                    self.feedback.insert(event, permit);
+                    Ok(json!({"event_id":event.to_string(),"request":request}))
+                }
+            });
+        if !self.feedback.contains_key(&event) {
+            if let Err(error) = self.complete(event) {
+                output = Err(error);
             }
-        });
+        }
         Some(output.unwrap_or_else(|err| json!({"event_id":event.to_string(),"error":err})))
     }
 
@@ -264,16 +386,20 @@ impl<S: Source + Send + 'static> Hybrid<S> {
     /// Consumir antes de validar também torna as recusas definitivas.
     pub fn finish_feedback(&mut self, expected: GuildId, line: &[u8]) -> Result<Value> {
         let permit = self.feedback.remove(&expected.get()).ok_or("not_pending")?;
-        self.check(&permit)?;
-        let action = feedback::validate(&permit.access, permit.event, line)?;
-        self.check(&permit)?;
-        Ok(action)
+        let result = self
+            .check(&permit)
+            .and_then(|_| feedback::validate(&permit.access, permit.event, line))
+            .and_then(|action| self.check(&permit).map(|_| action));
+        self.complete(permit.event)?;
+        result
     }
 
     /// Uma falha local não produz linha da cog. Liberar só a autorização
     /// pendente, preservando o recibo do evento para impedir nova execução.
     pub fn abandon_feedback(&mut self, expected: GuildId) {
-        self.feedback.remove(&expected.get());
+        if self.feedback.remove(&expected.get()).is_some() {
+            let _ = self.complete(expected.get());
+        }
     }
 }
 

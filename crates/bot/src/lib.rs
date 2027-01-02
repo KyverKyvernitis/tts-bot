@@ -6,6 +6,7 @@ mod commands;
 #[cfg(unix)]
 pub mod legacy;
 mod ping;
+pub mod receipts;
 #[cfg(unix)]
 pub mod runtime;
 mod source;
@@ -39,6 +40,13 @@ impl Default for Replay {
 }
 
 impl Replay {
+    /// Ative antes do primeiro comando de uma sessão persistente. O receptor
+    /// fornece `now_ms` monotônico e IDs de evento únicos para esta instância.
+    /// Repetir a chamada conserva a janela e os recibos já admitidos.
+    pub fn enable_long_running(&mut self) {
+        self.commands.enable_long_running();
+    }
+
     /// Falha de formato interrompe o ensaio. Recusas de domínio retornam
     /// ok=false com o estado observado, permitindo testar a recuperação.
     pub fn step(&mut self, mut event: Value) -> serde_json::Result<Value> {

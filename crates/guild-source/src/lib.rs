@@ -21,4 +21,5 @@ pub use session::BotSession;
 
 pub mod gateway;
 pub mod hybrid;
+pub mod journal;
 pub mod pool;

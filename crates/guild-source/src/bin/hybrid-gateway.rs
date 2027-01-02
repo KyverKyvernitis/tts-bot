@@ -16,6 +16,7 @@ use std::{
     env,
     io::{self, BufRead, Read, Write},
     num::NonZeroU16,
+    path::PathBuf,
     process::ExitCode,
     sync::{
         atomic::{AtomicU64, Ordering},
@@ -47,6 +48,7 @@ impl Clock {
 struct Options {
     port: Option<NonZeroU16>,
     scripted: bool,
+    receipts: Option<PathBuf>,
     #[cfg(unix)]
     supervisor: Option<supervised::Config>,
 }
@@ -68,10 +70,20 @@ fn options() -> Option<Options> {
     let mut options = Options {
         port,
         scripted: false,
+        receipts: None,
         #[cfg(unix)]
         supervisor: None,
     };
-    match args.next() {
+    let mut mode = args.next();
+    if mode.as_deref() == Some("--receipts".as_ref()) {
+        let dir = args.next()?;
+        if dir.is_empty() || dir.to_string_lossy().starts_with("--") {
+            return None;
+        }
+        options.receipts = Some(dir.into());
+        mode = args.next();
+    }
+    match mode {
         None => (),
         Some(s) if s == "--scripted" => options.scripted = true,
         #[cfg(unix)]
@@ -122,15 +134,18 @@ fn emit(out: &Output, item: Value) -> Result<()> {
 }
 
 #[derive(Clone)]
-struct LabSource(Option<MongoSource>);
+struct LabSource {
+    mongo: Option<MongoSource>,
+    fixture_guilds: u64,
+}
 
 impl Source for LabSource {
     fn fetch(&mut self, guild: GuildId) -> std::result::Result<Vec<Value>, osaka_store::Error> {
-        if let Some(mongo) = &mut self.0 {
+        if let Some(mongo) = &mut self.mongo {
             return mongo.fetch(guild);
         }
         // Só --fixture seleciona a imagem sintética, nunca uma falha do banco.
-        if !matches!(guild.get(), 1 | 2) {
+        if guild.get() > self.fixture_guilds {
             return Err(osaka_store::Error::Unavailable);
         }
         Ok(vec![
@@ -298,23 +313,30 @@ impl Lab {
 }
 
 fn run(options: Options) -> Result<()> {
-    let source = LabSource(
-        options
+    let source = LabSource {
+        fixture_guilds: if options.receipts.is_some() { 100 } else { 2 },
+        mongo: options
             .port
             .map(MongoSource::loopback)
             .transpose()
             .map_err(|_| "invalid_port")?,
-    );
+    };
     let pool = GuildPool::new(4, 64, 256, move |_| source.clone()).map_err(|_| "pool_error")?;
     let clock = Clock {
         start: Instant::now(),
         scripted: options.scripted.then(|| Arc::new(AtomicU64::new(0))),
     };
     let timer = clock.clone();
+    let bot = "10".parse().unwrap();
+    let now = move || timer.now();
+    let router = match options.receipts {
+        Some(dir) => Hybrid::with_receipts(pool, bot, now, &dir).map_err(|_| "invalid_receipts")?,
+        None => Hybrid::new(pool, bot, now),
+    };
     let mut lab = Lab {
         clock: clock.clone(),
         gateway: Gateway::new(Vec::new()),
-        router: Hybrid::new(pool, "10".parse().unwrap(), move || timer.now()),
+        router,
         reads: Vec::new(),
         #[cfg(unix)]
         supervisor: options
@@ -351,6 +373,7 @@ fn run(options: Options) -> Result<()> {
     if let Some(cogs) = lab.supervisor.take() {
         cogs.shutdown()?;
     }
+    lab.router.close().map_err(|_| "receipt_failure")?;
     drop(out);
     writer
         .join()
@@ -364,7 +387,7 @@ fn run(options: Options) -> Result<()> {
 
 fn main() -> ExitCode {
     let Some(options) = options() else {
-        eprintln!("Uso: hybrid-gateway (--port PORTA | --fixture) [--scripted] < roteiro.ndjson");
+        eprintln!("Uso: hybrid-gateway (--port PORTA | --fixture) [--receipts DIR] [--scripted] < roteiro.ndjson");
         #[cfg(unix)]
         eprintln!("Modo supervisionado em tempo real: acrescente (--supervised | --supervised-pair) RAIZ PYTHON_ABSOLUTO VERSAO");
         return ExitCode::from(2);

@@ -1,6 +1,9 @@
 //! Despacho de utilidades no ensaio. O receptor fornece identidade,
 //! permissão e prazo separadamente do conteúdo da mensagem.
-use crate::ping;
+use crate::{
+    ping,
+    receipts::{Reject, Window},
+};
 use osaka_discord::{
     Authorization, Destination, Dispatcher, Evidence, Identity, Input, Permissions, Refusal,
 };
@@ -75,7 +78,8 @@ enum Body {
 
 #[derive(Default)]
 pub(crate) struct Commands {
-    seen: HashMap<(u64, u64, u64), Seen>,
+    seen: HashMap<(u64, u64, u64), (u64, Seen)>,
+    running: Option<Window<Seen>>,
 }
 
 struct Seen {
@@ -88,7 +92,39 @@ fn clear_route(revision: u64) -> Value {
     json!({"route": "clear", "revision": revision})
 }
 
+impl Seen {
+    fn repeated(&self, id: Identity, input: u64, event: &Command) -> Result<Value, &'static str> {
+        if self.identity != id || self.input != input {
+            return Err("conflict");
+        }
+        // A voz devolve o recibo da limpeza original, sem repetir o efeito,
+        // inclusive se o prefixo já mudou. Recusas continuam consumidas.
+        self.clear_revision
+            .filter(|_| event.ping.is_none())
+            .map(clear_route)
+            .ok_or("duplicate")
+    }
+}
+
 impl Commands {
+    pub(super) fn enable_long_running(&mut self) {
+        if self.running.is_some() {
+            return;
+        }
+        // Mesmo uma ativação tardia não pode esquecer eventos do modo curto.
+        // Na sessão longa o ID é global. Se havia colisão entre guildas,
+        // conserve a primeira identidade e recuse a outra como conflito.
+        let mut old = self.seen.drain().collect::<Vec<_>>();
+        old.sort_unstable_by_key(|((bot, guild, id), (at, _))| (*id, *at, *bot, *guild));
+        old.dedup_by_key(|((_, _, id), _)| *id);
+        old.sort_unstable_by_key(|((_, _, id), (at, _))| (*at, *id));
+        let records = old
+            .into_iter()
+            .map(|((_, _, id), (at, value))| (id, value, Some(at)));
+        self.running = Some(Window::restore(0, records).expect("recibos válidos do replay"));
+        self.seen.shrink_to_fit();
+    }
+
     pub(crate) fn dispatch(
         &mut self,
         guild: GuildId,
@@ -106,27 +142,46 @@ impl Commands {
         // só a chave impede reexecução. O resumo distingue conflitos sem reter texto.
         let key = (id.bot_id, id.guild_id, id.event_id);
         let input = self.seen.hasher().hash_one(&event.input);
-        if let Some(prior) = self.seen.get(&key) {
-            if prior.identity != id || prior.input != input {
-                return Err("conflict");
+        // Uma recusa também consome o evento, mesmo se a permissão mudar.
+        let new = Seen {
+            identity: id,
+            input,
+            clear_revision: None,
+        };
+        if let Some(window) = &mut self.running {
+            match window.admit(id.event_id, new, event.now_ms) {
+                Err(Reject::Retained) => {
+                    return window
+                        .get(id.event_id)
+                        .expect("recibo retido")
+                        .repeated(id, input, event)
+                }
+                Err(Reject::Stale) => return Err("stale"),
+                Err(Reject::Full) => return Err("busy"),
+                Ok(()) => {}
             }
-            // Uma resposta perdida recupera o recibo da limpeza original,
-            // inclusive se o prefixo já mudou. Recusas continuam consumidas.
-            return prior
-                .clear_revision
-                .filter(|_| event.ping.is_none())
-                .map(clear_route)
-                .ok_or("duplicate");
+            let receipt = window.get_mut(id.event_id).expect("recibo admitido");
+            let result = Self::route(guild, doc, event, receipt);
+            window.complete(id.event_id, event.now_ms);
+            return result;
+        }
+        if let Some((_, prior)) = self.seen.get(&key) {
+            return prior.repeated(id, input, event);
         }
         if self.seen.len() >= EVENT_LIMIT {
             return Err("command_limit");
         }
-        // Uma recusa também consome o evento, mesmo se a permissão mudar.
-        let receipt = self.seen.entry(key).or_insert(Seen {
-            identity: id,
-            input,
-            clear_revision: None,
-        });
+        let (_, receipt) = self.seen.entry(key).or_insert((event.now_ms, new));
+        Self::route(guild, doc, event, receipt)
+    }
+
+    fn route(
+        guild: GuildId,
+        doc: Option<&GuildDocument>,
+        event: &Command,
+        receipt: &mut Seen,
+    ) -> Result<Value, &'static str> {
+        let id = receipt.identity;
         let doc = doc.filter(|d| d.guild_id == guild).ok_or("unavailable")?;
         if let Body::Message { content } = &event.input {
             // O controle TTS verifica o prefixo isolado e depois o alias
@@ -298,6 +353,92 @@ mod tests {
         assert_eq!(send(&mut commands, &doc, &event), Err("command_limit"));
         event.event_id = 1;
         assert_eq!(send(&mut commands, &doc, &event), Err("duplicate"));
+    }
+
+    #[test]
+    fn long_running_commands_accept_twenty_thousand_and_protect_both_edges() {
+        let mut commands = Commands::default();
+        let mut event: Command = serde_json::from_value(sample()).unwrap();
+        let doc = guild(1);
+        let first = event.event_id;
+        let next = first + 20_000;
+        for id in first..next {
+            commands.enable_long_running();
+            event.event_id = id;
+            assert_eq!(send(&mut commands, &doc, &event).unwrap()["route"], "ping");
+        }
+        assert!(commands.seen.is_empty());
+        let window = commands.running.as_ref().unwrap();
+        assert_eq!(window.len(), crate::receipts::CAPACITY);
+        let oldest = next - crate::receipts::CAPACITY as u64;
+        assert_eq!(window.floor(), oldest - 1);
+        for id in [first, oldest - 1] {
+            event.event_id = id;
+            assert_eq!(send(&mut commands, &doc, &event), Err("stale"));
+        }
+        for id in [oldest, next - 1] {
+            event.event_id = id;
+            assert_eq!(send(&mut commands, &doc, &event), Err("duplicate"));
+            assert_eq!(send(&mut commands, &guild(2), &event), Err("conflict"));
+        }
+        event.input = Body::Message {
+            content: "!help".into(),
+        };
+        assert_eq!(send(&mut commands, &doc, &event), Err("conflict"));
+    }
+
+    #[test]
+    fn changing_mode_or_permission_cannot_reopen_an_earlier_denial() {
+        let mut commands = Commands::default();
+        let mut event: Command = serde_json::from_value(sample()).unwrap();
+        let doc = guild(1);
+        event.utility = false;
+        assert_eq!(send(&mut commands, &doc, &event), Err("denied"));
+        commands.enable_long_running();
+        event.utility = true;
+        assert_eq!(send(&mut commands, &doc, &event), Err("duplicate"));
+        event.now_ms += crate::receipts::RETENTION_MS;
+        event.deadline_ms = event.now_ms + 1;
+        assert_eq!(send(&mut commands, &doc, &event), Err("stale"));
+        event.event_id += 1;
+        assert!(send(&mut commands, &doc, &event).is_ok());
+    }
+
+    #[test]
+    fn long_running_replay_returns_the_clear_receipt_without_clearing_again() {
+        let mut replay = crate::Replay::default();
+        replay.enable_long_running();
+        let mut events = include_str!("../tests/cancellation/clear.ndjson")
+            .lines()
+            .map(|line| serde_json::from_str::<Value>(line).unwrap());
+        for event in events.by_ref().take(7) {
+            assert_eq!(replay.step(event).unwrap()["ok"], true);
+        }
+        let mut clear = events.find(|e| e["op"] == "command").unwrap();
+        let first = replay.step(clear.clone()).unwrap();
+        assert_eq!(first["result"]["cancellation"]["changed"], true);
+        assert_eq!(first["state"]["discarded"], json!([2, 3]));
+        let receipt = &first["result"]["cancellation"];
+        let terminal = replay
+            .step(json!({
+                "guild_id":1, "op":"confirm_cancel", "outcome":"cancelled",
+                "command_id":receipt["command_id"], "target":receipt["target"]
+            }))
+            .unwrap();
+        assert_eq!(terminal["ok"], true);
+        let admit = json!({"guild_id":1,"op":"admit",
+            "entries":[{"token":4,"group":"d","signature":"new"}]});
+        let admitted = replay.step(admit).unwrap();
+        assert_eq!(admitted["ok"], true);
+        replay.enable_long_running();
+        let duplicate = replay.step(clear.clone()).unwrap();
+        assert_eq!(duplicate["result"]["cancellation"]["changed"], false);
+        assert_eq!(duplicate["state"], admitted["state"]);
+        clear["command"]["now_ms"] = json!(34_000 + crate::receipts::RETENTION_MS);
+        clear["command"]["deadline_ms"] = json!(35_000 + crate::receipts::RETENTION_MS);
+        let late = replay.step(clear).unwrap();
+        assert_eq!(late["error"], "stale");
+        assert_eq!(late["state"], admitted["state"]);
     }
 
     #[test]
