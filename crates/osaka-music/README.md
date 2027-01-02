@@ -24,6 +24,10 @@ Cada caso recomeça do estado inicial, inclusive quando a substituição traz um
 
 O leitor separa as gravações do painel dos efeitos observados por seção. Desligar em 8 e salvar desligado em 9 conserva o corte 8. O corte descarta uma admissão anterior à marca. A geração da fila invalida reservas antigas mesmo quando a revisão não muda. A revisão zero é válida sem corte. Os testes do leitor estão no próprio exemplo e rodam com `--all-targets`.
 
+## Processo separado do worker
+
+A [continuação da #58 sobre `9ad1bd7b`](lab/README.md) executa a sessão de música e fala em outro processo. O guia contém o comando de inicialização, o protocolo do pipe, os testes de 36 s e os limites da recuperação após a morte do mixer. Para rodar a bateria local a partir da raiz, use `sh crates/osaka-music/lab/worker.sh release test`.
+
 ## Sessão do worker na [fase híbrida #58](https://github.com/KyverKyvernitis/tts-bot/issues/58)
 
 `worker::Workers` mantém uma sessão por par de bot e guilda. A mesma origem e geração recuperam o mixer existente com a posição, o ganho, a fila e o histórico. Uma geração nova só pode assumir depois do encerramento da antiga. O token da faixa invalida leituras atrasadas. O controle aceita pausa, retomada, anterior, salto, volume, parada da música e desconexão. Uma limpeza de fala conserva a faixa e sua posição.

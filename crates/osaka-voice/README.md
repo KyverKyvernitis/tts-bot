@@ -28,3 +28,97 @@ cargo test --offline --locked --release -p osaka-voice
 O chamador responde pela procedência e atualidade da fonte. Prefira registros brutos para preservar indícios de revisão e corte em uma imagem malformada. Se uma conversão externa retornar apenas erro de documento, revisão ou ID inválido, o consumidor exigirá confirmação direta. Uma falha de transporte sem dados não informa uma nova revisão.
 
 O modelo é síncrono e tem um único dono. A confirmação do primeiro quadro, o efeito e seu recibo são decisões em memória. Persistência entre processos, recuperação de uma interrupção entre o efeito e a gravação e consumo por um executor de áudio real exigem integração própria.
+
+## Controle da fala na sessão híbrida · #57 × #58
+
+O [adaptador](control/mod.rs) é um módulo Rust para o ponto de composição que conhece
+`osaka_voice`, `osaka_music` e `serde_json`. Importe-o por caminho como em
+[paired.rs](tests/control/paired.rs). A biblioteca de voz expõe diretamente as
+[consultas e provas da sessão](src/session/control.rs). A composição separada
+evita uma dependência circular e preserva o lock do workspace.
+
+1. No núcleo, crie um `VoiceControl::new(scope, origin)` por bot e guilda em uma origem nova.
+   Use `intent(&playback, &command, now_ms, &mut transport)`. O token da reserva
+   acompanha o comando no registro local. O campo `token` da resposta geral pertence
+   à música. Partes sucessivas do mesmo pedido têm comandos e reservas diferentes.
+2. No worker, aplique os registros do painel à mesma `VoiceSession` que admite,
+   prepara e consome a fala. Passe a `Worker::prepare` o par devolvido por
+   `authorization(&voice, &playback, &command)`. Ele contém o carimbo da admissão
+   original e a imagem atual. Aplique `snapshot(&voice)` em `Worker::observe_queue`
+   após mudanças. O primeiro quadro só parte dentro de `VoiceSession::consume`.
+   Enquanto A toca, B pode ter um leitor preparado. Somente após o término de A e
+   nova validação da reserva cabe a intenção de B. Desligar o painel descarta B e
+   preserva A. O fim natural mantém a reserva válida para o próximo consumo.
+3. Para limpar, o núcleo envia `cancel(&playback, id, deadline_ms, now_ms, transport)`.
+   No worker, associe o pedido ao comando original e aplique `accept_cancel` antes
+   de `Worker::acknowledge_cancel`. O corte também descarta a próxima reserva.
+   Mesmo se a fila foi limpa sem alvo antes do primeiro quadro, só encaminhe
+   `Worker::confirm_cancel` após `prove_cancel` comprovar o terminal do leitor.
+4. Troque o enlace conservando o cliente e o executor. Uma repetição idêntica da
+   intenção ou do corte consulta o registro local. Para obter evidência nova use
+   `query(&playback, id, deadline_ms, now_ms, transport)` com o relógio do cenário.
+   O prazo da consulta é independente do prazo da fala. Só um recibo terminal
+   correlacionado libera outra fala ou a troca de origem. `state` lê evidência
+   guardada, inclusive de uma geração anterior.
+
+[Pipe](control/pipe.rs) aceita um leitor com buffer e um escritor. Um pedido por
+vez, até 65.536 bytes de JSON mais LF em cada direção. O LF fica fora do hash.
+A leitura PCM e o mixer ficam no worker. O supervisor é responsável pelo prazo
+da E/S bloqueante e pelo fechamento do enlace com erro. Não execute E/S de
+controle na rotina de renderização.
+
+**Limites do laboratório.** O histórico de mutações cresce com o ensaio e vive
+em memória. Se o núcleo perder o histórico, impeça a reutilização da origem e dos
+IDs. A consulta identifica o comando por IDs e não carrega o texto anterior.
+Uma negativa de conflito perdida nesse cenário pode deixar um recibo antigo
+indistinguível. Para retomar, recupere o registro original ou resolva a sessão
+anterior e estabeleça uma geração nova. Uma desconexão, um prazo vencido ou
+o desaparecimento do processo não comprovam término.
+
+### Reprodução local
+
+Da raiz do workspace com Rust, FFmpeg e dependências em cache, execute em
+uma cópia descartável. O script usa Cargo com `--offline --locked` e compila
+o teste conjunto com `rustc`. O segundo argumento opcional filtra por
+`wire::`, `session::` ou `disconnect::`.
+
+```sh
+sh crates/osaka-voice/tests/control.sh debug
+sh crates/osaka-voice/tests/control.sh release
+```
+
+O [filho de teste](tests/control/peer.rs) usa `Worker::serve` com relógio
+determinístico e sem áudio. Compara os cinco [pedidos](tests/control/fixtures/requests.jsonl)
+e [respostas](tests/control/fixtures/replies.jsonl) integrais. Os testes de
+[sessão](tests/control/session.rs) e [desconexão](tests/control/disconnect.rs)
+usam o leitor FFmpeg local, PCM sintético e o mixer da #58 no mesmo processo.
+O processo persistente da #58 e a integração central de Atlas têm validação própria.
+
+### Cruzamento com o processo persistente da #58
+
+Em uma cópia descartável contendo também `crates/osaka-music/` de
+[`dd6f96e0`](https://github.com/KyverKyvernitis/tts-bot/commit/dd6f96e0a68dd292b42ead7edb411045e8a61644),
+execute os comandos abaixo. Também é possível passar o caminho de um binário
+já compilado em `MIXER_WORKER` ao segundo comando de cada perfil.
+
+```sh
+for profile in debug release
+do
+  sh crates/osaka-music/lab/worker.sh "$profile" build
+  sh crates/osaka-voice/tests/control.sh "$profile" process
+done
+```
+
+Esse modo inicia o filho com `--manual`, usa diretórios temporários exclusivos
+e confere os arquivos de captura depois da saída do processo. Os cinco pedidos
+com início em 80 ms reproduzem literalmente as três primeiras respostas.
+O worker já confirmou o corte antes da primeira amostra na consulta de 60 ms.
+O par de referência posterga a prova até 80 ms. O ensaio confere a diferença e
+os demais campos, inclusive o hash.
+
+Nos quatro traços com música, o cliente perde uma resposta após o efeito e
+recupera o resultado por consulta. A captura contém 1.800 quadros por traço.
+O processo atual admite uma parte sintética. A recusa `unsupported_source`
+ocorre antes da admissão. A resposta `uncertain` da geração seguinte mantém
+o pedido bloqueado. A prova de múltiplas partes usa a sessão e o mixer no
+laboratório pareado da #57.

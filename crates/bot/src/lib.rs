@@ -6,6 +6,7 @@ mod commands;
 #[cfg(unix)]
 pub mod legacy;
 mod ping;
+pub mod receipts;
 pub mod record;
 #[cfg(unix)]
 pub mod runtime;
@@ -43,6 +44,13 @@ impl Replay {
     /// Ler o prefixo da imagem confirmada na mesma tarefa que roteia a mensagem.
     pub fn bot_prefix(&self, guild: GuildId) -> Option<&str> {
         self.consumer.store().get(guild).map(|doc| doc.bot_prefix())
+    }
+
+    /// Ative antes do primeiro comando de uma sessão persistente. O receptor
+    /// fornece `now_ms` monotônico e IDs de evento únicos para esta instância.
+    /// Repetir a chamada conserva a janela e os recibos já admitidos.
+    pub fn enable_long_running(&mut self) {
+        self.commands.enable_long_running();
     }
 
     /// Falha de formato interrompe o ensaio. Recusas de domínio retornam

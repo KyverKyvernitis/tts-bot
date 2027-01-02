@@ -3,7 +3,9 @@
 O executável `hybrid-gateway` usa o transporte simulado de [gateway.rs](src/gateway.rs),
 um cliente local de MongoDB e uma sessão [BotSession](src/session.rs) por guilda.
 Os clones de `MongoSource` compartilham o cliente do driver. O bot de teste tem ID
-`10`. O programa não faz login, não publica comandos nem inicia o auxiliar.
+`10`. O programa não faz login nem publica comandos. O auxiliar só inicia
+quando selecionado explicitamente pelo modo supervisionado. Para ensaios que
+atravessam reinícios, veja [recibos persistentes](RECEIPTS.md).
 
 ## Reproduzir
 
@@ -101,10 +103,11 @@ controlador. A entrada tem 32 posições e a saída tem 128. Cada linha de
 entrada e cada resposta do auxiliar têm limite de 64 KiB incluindo LF.
 O consumidor deve drenar stdout. Saturar a saída encerra o ensaio.
 
-Há até 1.024 contextos e 4.096 recibos de evento. IDs não são expulsos
+Há até 1.024 contextos e 4.096 recibos de evento. No modo finito
+(padrão, sem `--receipts`), IDs não são expulsos
 para abrir espaço a novas ações. Ao atingir o limite, encerre o roteiro
 e inicie outra sessão de laboratório. A proteção contra duplicatas cobre
-a retomada no mesmo processo. Não há persistência dos recibos em disco.
+a retomada no mesmo processo. O modo finito não grava recibos em disco.
 A prova não cobre eleição entre máquinas, Discord real, operação contínua,
 carga da VPS nem captura ou reprodução de áudio.
 

@@ -1,6 +1,8 @@
 //! Uma sessão por guilda no worker. O transporte pode reconectar e consultar
 //! o mesmo dono sem iniciar outra leitura. A sessão não toca nem mistura áudio.
 //! A fila, as decisões do painel e os recibos de limpeza continuam no consumidor.
+mod control;
+
 use crate::cancellation::valid_id;
 use crate::pcm::{PcmEvent, PcmFrame, PcmSource};
 use crate::reader::Reader;

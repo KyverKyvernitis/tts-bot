@@ -65,6 +65,21 @@ impl WorkerProcess {
             }
             sent += n;
         }
+        self.read_frame(limit)
+    }
+
+    /// Só o mixer-worker iniciado com --ready envia este registro antes de
+    /// receber o primeiro comando. O prazo não se renova com bytes parciais.
+    pub fn wait_ready(&mut self, limit: Instant) -> std::io::Result<()> {
+        let packet = self.read_frame(limit)?;
+        let ready = bot::record::decode(&packet).map_err(|_| std::io::ErrorKind::InvalidData)?;
+        if ready != serde_json::json!({"v":1,"op":"worker.ready"}) {
+            return Err(std::io::ErrorKind::InvalidData.into());
+        }
+        Ok(())
+    }
+
+    fn read_frame(&mut self, limit: Instant) -> std::io::Result<Vec<u8>> {
         let mut response = Vec::new();
         let mut buf = [0; 4096];
         loop {
@@ -111,6 +126,27 @@ impl WorkerProcess {
 
     pub fn invalidate(&mut self) {
         self.usable = false;
+    }
+
+    /// Depois de drenar os retornos, enviar EOF e aguardar a gravação final.
+    /// A limpeza de emergência em Drop fica limitada ao filho desta sessão.
+    pub fn finish(mut self) -> std::io::Result<()> {
+        if !self.usable {
+            return Ok(());
+        }
+        self.pipe.shutdown(std::net::Shutdown::Write)?;
+        let deadline = Instant::now() + Duration::from_secs(2);
+        loop {
+            if let Some(status) = self.child.try_wait()? {
+                return if status.success() {
+                    Ok(())
+                } else {
+                    Err(std::io::Error::other("worker_exit"))
+                };
+            }
+            remaining(deadline)?;
+            std::thread::sleep(Duration::from_millis(3));
+        }
     }
 }
 
