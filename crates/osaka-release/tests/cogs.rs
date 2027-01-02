@@ -195,3 +195,49 @@ fn failed_activation_is_remembered_without_changing_the_active_generation() {
     assert_eq!(s.generation(), 1);
     assert_eq!(s.current().name, "b");
 }
+
+#[test]
+fn selective_help_requires_a_declared_module_and_exact_paths() {
+    for file in [
+        "utility/commands/help.py",
+        "utility/help_activity.py",
+        "utility/help_center.py",
+        "shared/help_catalog.json",
+        "utility/commands/other.py",
+        "shared/config.json",
+        ENTRY,
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o700)).unwrap();
+        for label in ["a", "b"] {
+            let package = bundle(dir.path(), label, "same");
+            write(
+                &package,
+                "modules.json",
+                r#"{"modules":{"feedback":["utility"],"utility":[]}}"#,
+            );
+            write(&package, "cogs/utility.py", "ok");
+            write(&package, file, label);
+        }
+        let store = Store::open(dir.path(), "a").unwrap();
+        assert!(store.verified_release(store.current()).unwrap().1);
+        let change = store.prepare(apply("b"));
+        if matches!(
+            file,
+            "utility/commands/other.py" | "shared/config.json" | ENTRY
+        ) {
+            assert_eq!(change.err(), Some("restart_required"));
+        } else {
+            let impact = change.unwrap().impact;
+            assert_eq!(impact.changed, ["utility".into()].into());
+            assert_eq!(
+                impact.affected,
+                ["feedback".into(), "utility".into()].into()
+            );
+        }
+    }
+    let (dir, store) = setup();
+    assert!(!store.verified_release(store.current()).unwrap().1);
+    write(dir.path(), "releases/b/utility/help_center.py", "new");
+    assert_eq!(store.prepare(apply("b")).err(), Some("restart_required"));
+}

@@ -4,6 +4,9 @@
 #[cfg(unix)]
 #[path = "hybrid-gateway/supervised.rs"]
 mod supervised;
+#[cfg(unix)]
+#[path = "hybrid-gateway/worker.rs"]
+mod worker;
 use guild_source::{
     gateway::{decode_line, Gateway, GatewayError, MAX_LINE},
     hybrid::Hybrid,
@@ -49,10 +52,12 @@ struct Options {
     scripted: bool,
     #[cfg(unix)]
     supervisor: Option<supervised::Config>,
+    #[cfg(unix)]
+    worker: Option<Vec<std::ffi::OsString>>,
 }
 
 fn options() -> Option<Options> {
-    let mut args = env::args_os().skip(1);
+    let mut args = env::args_os().skip(1).peekable();
     let port = match args.next()?.to_str()? {
         "--port" => {
             let number = args.next()?;
@@ -70,12 +75,18 @@ fn options() -> Option<Options> {
         scripted: false,
         #[cfg(unix)]
         supervisor: None,
+        #[cfg(unix)]
+        worker: None,
     };
-    match args.next() {
+    match args.peek() {
         None => (),
-        Some(s) if s == "--scripted" => options.scripted = true,
+        Some(s) if s == "--scripted" => {
+            args.next();
+            options.scripted = true;
+        }
         #[cfg(unix)]
         Some(s) if s == "--supervised" || s == "--supervised-pair" => {
+            let s = args.next()?;
             options.supervisor = Some(supervised::Config {
                 pair: s == "--supervised-pair",
                 root: args.next()?.into(),
@@ -83,7 +94,18 @@ fn options() -> Option<Options> {
                 initial: args.next()?.into_string().ok()?,
             });
         }
+        #[cfg(unix)]
+        Some(s) if s == "--worker-lab" => (),
         _ => return None,
+    }
+    #[cfg(unix)]
+    if args.peek().is_some_and(|s| s == "--worker-lab") {
+        args.next();
+        let executable = args.next()?;
+        if !std::path::Path::new(&executable).is_absolute() || port.is_some() {
+            return None;
+        }
+        options.worker = Some(std::iter::once(executable).chain(args.by_ref()).collect());
     }
     args.next().is_none().then_some(options)
 }
@@ -147,6 +169,8 @@ struct Lab {
     reads: Vec<Receiver<Result<Value>>>,
     #[cfg(unix)]
     supervisor: Option<supervised::Cogs>,
+    #[cfg(unix)]
+    worker: Option<worker::Link>,
 }
 
 impl Lab {
@@ -215,6 +239,12 @@ impl Lab {
         if count != 1 {
             return Err("invalid_control");
         }
+        #[cfg(unix)]
+        if row.get("worker").is_some() {
+            let link = self.worker.as_mut().ok_or("worker_disabled")?;
+            link.submit(row["worker"].take(), &self.clock)?;
+            return Ok(None);
+        }
         if row["cache"].is_object() {
             let access = row["cache"].take();
             if !access["card"].is_null() && !access["card"].is_object() {
@@ -256,6 +286,10 @@ impl Lab {
             emit(out, json!({"gateway":frame}))?;
         }
         #[cfg(unix)]
+        if let Some(link) = &mut self.worker {
+            link.poll(out)?;
+        }
+        #[cfg(unix)]
         if let Some(cogs) = &mut self.supervisor {
             cogs.poll(&mut self.router, out)?;
         }
@@ -285,6 +319,10 @@ impl Lab {
     }
 
     fn finished(&self) -> bool {
+        #[cfg(unix)]
+        if self.worker.as_ref().is_some_and(worker::Link::pending) {
+            return false;
+        }
         #[cfg(unix)]
         if self
             .supervisor
@@ -321,7 +359,16 @@ fn run(options: Options) -> Result<()> {
             .supervisor
             .map(supervised::Cogs::start)
             .transpose()?,
+        #[cfg(unix)]
+        worker: options
+            .worker
+            .map(|args| worker::Link::open(args, clock.clone()))
+            .transpose()?,
     };
+    #[cfg(unix)]
+    if lab.supervisor.is_some() {
+        lab.router.enable_supervised_help();
+    }
     let (sender, input) = mpsc::sync_channel(32);
     let (out, output) = mpsc::sync_channel(128);
     let writer = thread::spawn(move || write(output));
@@ -351,6 +398,10 @@ fn run(options: Options) -> Result<()> {
     if let Some(cogs) = lab.supervisor.take() {
         cogs.shutdown()?;
     }
+    #[cfg(unix)]
+    if let Some(link) = lab.worker.take() {
+        link.shutdown()?;
+    }
     drop(out);
     writer
         .join()
@@ -367,6 +418,8 @@ fn main() -> ExitCode {
         eprintln!("Uso: hybrid-gateway (--port PORTA | --fixture) [--scripted] < roteiro.ndjson");
         #[cfg(unix)]
         eprintln!("Modo supervisionado em tempo real: acrescente (--supervised | --supervised-pair) RAIZ PYTHON_ABSOLUTO VERSAO");
+        #[cfg(unix)]
+        eprintln!("Controle opcional em --fixture somente, no fim da linha: --worker-lab BINARIO_ABSOLUTO [ARG...]");
         return ExitCode::from(2);
     };
     if let Err(reason) = run(options) {

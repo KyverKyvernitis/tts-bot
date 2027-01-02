@@ -1,4 +1,4 @@
-//! Acesso ao único auxiliar de feedback. O Gateway mantém os prazos,
+//! Acesso ao auxiliar compartilhado. O Gateway mantém os prazos,
 //! autorizações e recibos. O supervisor pode trocar o filho entre pedidos.
 use super::{emit, GuildId, Hybrid, LabSource, Output, Result};
 use bot::runtime::CogHost;
@@ -20,7 +20,7 @@ pub(super) struct Config {
 pub(super) struct Cogs {
     host: CogHost,
     replies: Receiver<(u64, Value)>,
-    clicks: Vec<(GuildId, Instant)>,
+    clicks: Vec<(u64, GuildId, Instant)>,
     control_pending: bool,
 }
 
@@ -78,19 +78,29 @@ impl Cogs {
         let start = Instant::now();
         let event: GuildId =
             serde_json::from_value(row["event_id"].take()).map_err(|_| "invalid_id")?;
-        let request = row["request"].take();
-        let left = request["remaining_ms"].as_u64().ok_or("invalid_ttl")?;
+        let mut request = row["request"].take();
+        let (serial, left) = match router.take_delivery(event) {
+            Ok(ticket) => ticket,
+            Err(code) => {
+                if code != "duplicate" {
+                    router.abandon_feedback(event);
+                }
+                return emit(out, json!({"event_id":event,"error":code}));
+            }
+        };
+        request["remaining_ms"] = json!(left);
         let result = if self.clicks.len() >= 16 {
             Err("helper_busy")
         } else {
-            self.host.feedback(event.get(), request, start)
+            self.host
+                .submit_admitted(serial, event.get(), request, start)
         };
         if let Err(code) = result {
             router.abandon_feedback(event);
             return emit(out, json!({"event_id":event,"error":code}));
         }
         self.clicks
-            .push((event, start + Duration::from_millis(left)));
+            .push((serial, event, start + Duration::from_millis(left)));
         Ok(())
     }
 
@@ -100,11 +110,11 @@ impl Cogs {
         let now = Instant::now();
         let mut i = 0;
         while i < self.clicks.len() {
-            if self.clicks[i].1 > now {
+            if self.clicks[i].2 > now {
                 i += 1;
                 continue;
             }
-            let (event, _) = self.clicks.swap_remove(i);
+            let (_, event, _) = self.clicks.swap_remove(i);
             router.abandon_feedback(event);
             emit(out, json!({"event_id":event,"error":"expired"}))?;
         }
@@ -120,10 +130,10 @@ impl Cogs {
                 emit(out, json!({"supervisor":reply}))?;
                 continue;
             }
-            let Some(index) = self.clicks.iter().position(|(event, _)| event.get() == id) else {
+            let Some(index) = self.clicks.iter().position(|(serial, _, _)| *serial == id) else {
                 continue; // O prazo já encerrou a chamada.
             };
-            let (event, _) = self.clicks.swap_remove(index);
+            let (_, event, _) = self.clicks.swap_remove(index);
             let answer = if reply["ok"] == true {
                 let mut line = serde_json::to_vec(&reply["result"]).map_err(|_| "invalid_reply")?;
                 line.push(b'\n');

@@ -1,7 +1,6 @@
 //! Gateway de laboratório. O chamador fornece o relógio monotônico e os
 //! frames. Nenhuma etapa consulta o banco, abre conexão ou espera uma resposta.
-use serde::de::{DeserializeSeed, Deserializer, Error, MapAccess, SeqAccess, Visitor};
-use serde_json::{json, Map, Value};
+use serde_json::{json, Value};
 use std::fmt;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -58,68 +57,7 @@ pub fn decode_line(line: &[u8]) -> Result<Value, GatewayError> {
     if body.contains(&b'\n') || body.contains(&b'\r') {
         return Err(GatewayError::InvalidFrame);
     }
-    let mut parser = serde_json::Deserializer::from_slice(body);
-    let value = parser
-        .deserialize_map(Element)
-        .map_err(|_| GatewayError::InvalidFrame)?;
-    parser.end().map_err(|_| GatewayError::InvalidFrame)?;
-    Ok(value)
-}
-
-// Aplicar a mesma validação em cada mapa, inclusive dentro de listas.
-// A conversão direta para Value já teria apagado uma chave repetida.
-#[derive(Clone, Copy)]
-struct Element;
-
-impl<'de> DeserializeSeed<'de> for Element {
-    type Value = Value;
-
-    fn deserialize<D: Deserializer<'de>>(self, input: D) -> Result<Value, D::Error> {
-        input.deserialize_any(self)
-    }
-}
-
-impl<'de> Visitor<'de> for Element {
-    type Value = Value;
-
-    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str("JSON com chaves únicas e números inteiros sem sinal")
-    }
-
-    fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Value, A::Error> {
-        let mut fields = Map::new();
-        while let Some(key) = map.next_key::<String>()? {
-            if fields.contains_key(&key) {
-                return Err(A::Error::custom("chave duplicada"));
-            }
-            fields.insert(key, map.next_value_seed(self)?);
-        }
-        Ok(Value::Object(fields))
-    }
-
-    fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Value, A::Error> {
-        let mut items = Vec::new();
-        while let Some(item) = seq.next_element_seed(self)? {
-            items.push(item);
-        }
-        Ok(Value::Array(items))
-    }
-
-    fn visit_str<E>(self, text: &str) -> Result<Value, E> {
-        Ok(text.into())
-    }
-
-    fn visit_u64<E>(self, n: u64) -> Result<Value, E> {
-        Ok(n.into())
-    }
-
-    fn visit_bool<E>(self, b: bool) -> Result<Value, E> {
-        Ok(b.into())
-    }
-
-    fn visit_unit<E>(self) -> Result<Value, E> {
-        Ok(Value::Null)
-    }
+    bot::record::decode(body).map_err(|_| GatewayError::InvalidFrame)
 }
 
 /// O transporte deve devolver erro imediatamente se não puder aceitar a saída.

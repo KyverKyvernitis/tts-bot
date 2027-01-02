@@ -143,10 +143,19 @@ impl Store {
     }
 
     pub fn verified_path(&self, version: &Version) -> Check<PathBuf> {
-        if Bundle::read(&self.root, &version.name)?.version != *version {
+        self.verified_release(version).map(|(path, _)| path)
+    }
+
+    /// O caminho e a rota opcional vêm da mesma versão conferida.
+    pub fn verified_release(&self, version: &Version) -> Check<(PathBuf, bool)> {
+        let bundle = Bundle::read(&self.root, &version.name)?;
+        if bundle.version != *version {
             return Err("package_changed");
         }
-        Ok(self.root.join("releases").join(&version.name))
+        Ok((
+            self.root.join("releases").join(&version.name),
+            bundle.has_help(),
+        ))
     }
 
     pub fn replay(&self, request: &Request) -> Check<Option<&Impact>> {

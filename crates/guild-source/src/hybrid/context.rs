@@ -93,6 +93,7 @@ pub(super) fn key(dispatch: &Dispatch) -> Result<Key> {
 
 pub(super) enum Route {
     Ping(Value),
+    Help(Value),
     Feedback,
 }
 
@@ -115,7 +116,7 @@ impl Access {
             || self.manage_threads
     }
 
-    pub(super) fn resolve(&self, event: Dispatch, bot: GuildId) -> Result<Route> {
+    pub(super) fn resolve(&self, event: Dispatch, bot: GuildId, help: bool) -> Result<Route> {
         let d = &event.data;
         if self.antibot {
             return Err("antibot");
@@ -140,6 +141,20 @@ impl Access {
             let text = content.trim_end_matches(|c: char| {
                 c.is_whitespace() || ('\u{1c}'..='\u{1f}').contains(&c)
             });
+            if help
+                && text
+                    .trim_start_matches(|c: char| {
+                        c.is_whitespace() || ('\u{1c}'..='\u{1f}').contains(&c)
+                    })
+                    .split(' ')
+                    .next()
+                    .is_some_and(|s| s.to_lowercase().ends_with("help"))
+            {
+                if !self.utility {
+                    return Err("denied");
+                }
+                return Ok(Route::Help(json!({"kind":"message","content":content})));
+            }
             if !text.to_lowercase().ends_with("ping") {
                 return Err("unsupported");
             }
@@ -150,6 +165,35 @@ impl Access {
         }
         let data = &d["data"];
         match d["type"].as_u64() {
+            Some(2)
+                if help
+                    && data["name"] == "help"
+                    && data["type"] == 1
+                    && data.get("custom_id").is_none() =>
+            {
+                if !self.utility {
+                    return Err("denied");
+                }
+                let subject = match data.get("options").map(|v| v.as_array().map(Vec::as_slice)) {
+                    None | Some(Some([])) => None,
+                    Some(Some([option]))
+                        if option["type"] == 3
+                            && option["name"] == "assunto"
+                            && option.as_object().is_some_and(|o| o.len() == 3) =>
+                    {
+                        Some(
+                            option["value"]
+                                .as_str()
+                                .filter(|v| !v.is_empty() && v.chars().count() <= 4000)
+                                .ok_or("invalid_subject")?,
+                        )
+                    }
+                    _ => return Err("invalid_subject"),
+                };
+                Ok(Route::Help(
+                    json!({"kind":"slash","name":"help","subject":subject}),
+                ))
+            }
             Some(2)
                 if data["name"] == "ping"
                     && data["type"] == 1

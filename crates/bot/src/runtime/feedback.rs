@@ -61,7 +61,7 @@ pub fn ready(conn: UnixStream, deadline: Instant) -> Check<()> {
     probe.call(conn, deadline).map(|_| ())
 }
 
-fn remaining(deadline: Instant) -> Check<Duration> {
+pub(super) fn remaining(deadline: Instant) -> Check<Duration> {
     let left = deadline.saturating_duration_since(Instant::now());
     if left.as_millis() == 0 {
         return Err("expired");
@@ -97,34 +97,10 @@ impl Feedback {
         Ok(start + Duration::from_millis(self.remaining_ms))
     }
 
-    pub fn call(mut self, mut conn: UnixStream, deadline: Instant) -> Check<Reply> {
+    pub fn call(mut self, conn: UnixStream, deadline: Instant) -> Check<Reply> {
         let left = remaining(deadline)?;
         self.remaining_ms = self.remaining_ms.min(left.as_millis() as u64);
-        let mut payload = serde_json::to_vec(&self).map_err(|_| "invalid_feedback")?;
-        payload.push(b'\n');
-        conn.set_write_timeout(Some(left)).map_err(|_| "offline")?;
-        conn.write_all(&payload).map_err(|_| "send_failed")?;
-        let mut buf = [0u8; 4096];
-        let mut body = Vec::new();
-        loop {
-            conn.set_read_timeout(Some(remaining(deadline)?))
-                .map_err(|_| "offline")?;
-            let len = conn.read(&mut buf).map_err(|e| match e.kind() {
-                std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut => "expired",
-                _ => "read_failed",
-            })?;
-            if len == 0 || body.len() + len > LIMIT {
-                return Err("invalid_feedback_reply");
-            }
-            body.extend_from_slice(&buf[..len]);
-            if buf[..len].contains(&b'\n') {
-                if !body.ends_with(b"\n") || body[..body.len() - 1].contains(&b'\n') {
-                    return Err("invalid_feedback_reply");
-                }
-                break;
-            }
-        }
-        remaining(deadline)?;
+        let body = exchange(conn, &self, deadline)?;
         let r: Reply = match serde_json::from_slice(&body) {
             Ok(reply) => reply,
             Err(_) => {
@@ -155,5 +131,48 @@ impl Feedback {
         }
         remaining(deadline)?;
         Ok(r)
+    }
+}
+
+pub(super) fn exchange(
+    mut conn: UnixStream,
+    request: &impl Serialize,
+    deadline: Instant,
+) -> Check<Vec<u8>> {
+    let mut payload = serde_json::to_vec(request).map_err(|_| "invalid_request")?;
+    payload.push(b'\n');
+    if payload.len() > LIMIT {
+        return Err("too_large");
+    }
+    let mut sent = 0;
+    while sent < payload.len() {
+        conn.set_write_timeout(Some(remaining(deadline)?))
+            .map_err(|_| "offline")?;
+        let n = conn.write(&payload[sent..]).map_err(|_| "send_failed")?;
+        if n == 0 {
+            return Err("send_failed");
+        }
+        sent += n;
+    }
+    let mut buf = [0u8; 4096];
+    let mut body = Vec::new();
+    loop {
+        conn.set_read_timeout(Some(remaining(deadline)?))
+            .map_err(|_| "offline")?;
+        let len = conn.read(&mut buf).map_err(|e| match e.kind() {
+            std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut => "expired",
+            _ => "read_failed",
+        })?;
+        if len == 0 || body.len() + len > LIMIT {
+            return Err("invalid_feedback_reply");
+        }
+        body.extend_from_slice(&buf[..len]);
+        if let Some(pos) = buf[..len].iter().position(|b| *b == b'\n') {
+            if pos + 1 != len {
+                return Err("invalid_feedback_reply");
+            }
+            remaining(deadline)?;
+            return Ok(body);
+        }
     }
 }

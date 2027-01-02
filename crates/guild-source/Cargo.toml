@@ -11,6 +11,7 @@ bot = { path = "../bot" }
 serde = { version = "1", features = ["derive"] }
 mongodb = { version = "~3.10.2", default-features = false, features = ["sync", "compat-3-3-0", "bson-3", "rustls-tls"] }
 osaka-store = { path = "../osaka-store" }
+osaka-music = { path = "../osaka-music" }
 osaka-voice = { path = "../osaka-voice" }
 serde_json = "1"
 # O cliente síncrono do driver inicia um runtime próprio.

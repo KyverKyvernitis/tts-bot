@@ -1,6 +1,6 @@
 //! Somente esta tarefa toca no filho e no diário de atualizações.
 //! Uma troca é uma barreira entre dois pedidos, sem reenvio em caso de dúvida.
-use super::{feedback::Feedback, process::Worker, Check};
+use super::{feedback::Feedback, help::Help, process::Worker, Check};
 use crate::legacy::TimedSocket;
 use osaka_release::cogs::{Request, Store};
 use serde_json::{json, Value};
@@ -13,6 +13,7 @@ pub enum Work {
     Status,
     Update(Request),
     Feedback(Feedback, Instant),
+    Help(Help, Instant),
 }
 
 pub struct Supervisor {
@@ -24,6 +25,7 @@ pub struct Supervisor {
     backoff: Duration,
     starts: u64,
     last_error: Option<&'static str>,
+    help: bool,
 }
 
 const MIN_RETRY: Duration = Duration::from_millis(100);
@@ -44,12 +46,22 @@ impl Supervisor {
             backoff: MIN_RETRY,
             starts: 0,
             last_error: None,
+            help: false,
         })
     }
 
-    fn start(&mut self, path: PathBuf) -> Check<()> {
+    fn start(&mut self, (path, help): (PathBuf, bool)) -> Check<()> {
         self.starts += 1;
         let w = Worker::start(&self.python, &path, self.socket.as_mut())?;
+        if help {
+            let deadline = Instant::now() + Duration::from_millis(1500);
+            let stream = w.connect(self.socket.as_mut(), deadline)?;
+            Help::probe(stream, deadline).map_err(|_| "help_probe_failed")?;
+            if self.socket.as_ref().is_some_and(|s| s.check().is_err()) {
+                return Err("help_probe_failed");
+            }
+        }
+        self.help = help;
         self.worker = Some(w);
         self.last_error = None;
         Ok(())
@@ -72,7 +84,7 @@ impl Supervisor {
         if self.retry_at <= Instant::now() {
             let result = self
                 .store
-                .verified_path(self.store.current())
+                .verified_release(self.store.current())
                 .and_then(|path| self.start(path));
             if let Err(e) = result {
                 self.failed(e);
@@ -85,7 +97,7 @@ impl Supervisor {
             return Ok(json!({"impact":impact,"replayed":true}));
         }
         let plan = self.store.prepare(req.clone())?;
-        let path = self.store.verified_path(plan.target())?;
+        let path = self.store.verified_release(plan.target())?;
         let impact = plan.impact.clone();
         self.worker = None;
         let result = self.start(path).and_then(|()| self.store.commit(plan));
@@ -102,7 +114,11 @@ impl Supervisor {
         }
     }
 
-    fn feedback(&mut self, request: Feedback, deadline: Instant) -> Check<Value> {
+    fn call(
+        &mut self,
+        deadline: Instant,
+        send: impl FnOnce(std::os::unix::net::UnixStream) -> Check<Value>,
+    ) -> Check<Value> {
         if deadline <= Instant::now() {
             return Err("expired");
         }
@@ -112,7 +128,7 @@ impl Supervisor {
             // sacrificar a cog nem repetir o clique depois do prazo.
             Err(code @ ("expired" | "busy")) => return Err(code),
             Err(code) => Err(code),
-            Ok(conn) => request.call(conn, deadline).and_then(|reply| {
+            Ok(conn) => send(conn).and_then(|reply| {
                 if let Some(socket) = &self.socket {
                     socket.check().map_err(|e| e.code())?;
                 }
@@ -122,7 +138,7 @@ impl Supervisor {
         match result {
             Ok(reply) => {
                 self.backoff = MIN_RETRY;
-                Ok(json!(reply))
+                Ok(reply)
             }
             Err("worker_rejected") => Err("worker_rejected"),
             Err(code) => {
@@ -137,11 +153,18 @@ impl Supervisor {
         let result = match job {
             Work::Status => Ok(Value::Null),
             Work::Update(req) => self.update(req),
-            Work::Feedback(request, deadline) => self.feedback(request, deadline),
+            Work::Feedback(request, deadline) => self.call(deadline, |conn| {
+                request.call(conn, deadline).map(|reply| json!(reply))
+            }),
+            Work::Help(_, _) if !self.help => Err("help_unavailable"),
+            Work::Help(request, deadline) => {
+                self.call(deadline, |conn| request.call(conn, deadline))
+            }
         };
         let mut reply = json!({
             "ok":result.is_ok(), "generation":self.store.generation(),
             "active": self.store.current().name, "worker_ready": self.worker.is_some(),
+            "help_ready": self.help && self.worker.is_some(),
             "worker_pid":self.worker.as_ref().map(Worker::pid),
             "starts":self.starts,"worker_error":self.last_error,"elapsed_us":start.elapsed().as_micros()
         });

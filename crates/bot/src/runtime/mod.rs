@@ -1,6 +1,8 @@
 //! Execução híbrida local via NDJSON de laboratório, sem login ou publicação.
 //! Respostas trazem o id do pedido e podem chegar fora de ordem.
 mod feedback;
+mod help;
+pub use help::validate_help;
 mod process;
 mod supervisor;
 
@@ -45,6 +47,7 @@ fn reject(id: u64, code: &str) -> io::Result<()> {
 pub struct CogHost {
     tx: SyncSender<(u64, Work)>,
     seen: HashSet<String>,
+    last_delivery: u64,
     worker: std::thread::JoinHandle<io::Result<()>>,
 }
 
@@ -64,6 +67,7 @@ impl CogHost {
         Ok(Self {
             tx,
             seen: HashSet::new(),
+            last_delivery: 0,
             worker,
         })
     }
@@ -121,6 +125,42 @@ impl CogHost {
             .join()
             .map_err(|_| io::Error::other("supervisor"))?
     }
+
+    /// Somente para a saída já admitida no Gateway. A sequência é gerada
+    /// pelo núcleo, independente dos snowflakes e das gerações do auxiliar.
+    /// O Gateway é o único dono do histórico dos eventos nessa rota.
+    pub fn submit_admitted(
+        &mut self,
+        delivery: u64,
+        event: u64,
+        request: Value,
+        start: Instant,
+    ) -> Check<()> {
+        if delivery <= self.last_delivery {
+            return Err("duplicate");
+        }
+        self.last_delivery = delivery;
+        if request["event_id"].as_str() != Some(event.to_string().as_str()) || event == 0 {
+            return Err("wrong_id");
+        }
+        let job = match request["op"].as_str() {
+            Some("feedback.resolve_prompt") => {
+                let bytes = serde_json::to_vec(&request).map_err(|_| "invalid_feedback")?;
+                crate::legacy::FeedbackRequest::parse(&bytes).map_err(|e| e.code())?;
+                let message: Feedback =
+                    serde_json::from_value(request).map_err(|_| "invalid_feedback")?;
+                let deadline = message.deadline(start)?;
+                Work::Feedback(message, deadline)
+            }
+            Some("help.open") => {
+                let message = help::Help::parse(request)?;
+                let deadline = message.deadline(start);
+                Work::Help(message, deadline)
+            }
+            _ => return Err("unsupported"),
+        };
+        self.send(delivery, job)
+    }
 }
 
 fn dispatch(host: &mut CogHost) -> io::Result<()> {
@@ -168,4 +208,81 @@ pub fn run(pair: bool, root: PathBuf, python: PathBuf, initial: &str) -> io::Res
     let result = dispatch(&mut host);
     host.shutdown()?;
     result
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn help(event: u64) -> Value {
+        json!({"v":1,"op":"help.open","event_id":event.to_string(),"guild_id":"1",
+            "channel_id":"11","actor_id":"12","bot_prefix":"_","source":"slash",
+            "subject":null,"remaining_ms":1500})
+    }
+
+    #[test]
+    fn authorized_handoff_survives_a_long_session_without_a_second_history() {
+        // O teste isola a fila real do CogHost. A retenção dos IDs de
+        // Discord, inclusive no reinício, é verificada no Gateway.
+        let (tx, rx) = mpsc::sync_channel(8);
+        let (done, ack) = mpsc::sync_channel(1);
+        let worker = std::thread::spawn(move || {
+            for (sequence, job) in rx {
+                assert!(matches!(job, Work::Help(_, _)));
+                done.send(sequence).unwrap();
+            }
+            Ok(())
+        });
+        let mut host = CogHost {
+            tx,
+            seen: HashSet::new(),
+            last_delivery: 0,
+            worker,
+        };
+        for seq in 1..=20_000 {
+            // Snowflakes recebidos em ordem decrescente.
+            let id = 30_000 - seq;
+            host.submit_admitted(seq, id, help(id), Instant::now())
+                .unwrap();
+            assert_eq!(ack.recv().unwrap(), seq);
+        }
+        assert!(host.seen.is_empty());
+        assert_eq!(
+            host.submit_admitted(19_999, 1, help(1), Instant::now()),
+            Err("duplicate")
+        );
+        assert_eq!(
+            host.submit_admitted(20_001, 2, help(1), Instant::now()),
+            Err("wrong_id")
+        );
+        assert_eq!(
+            host.submit_admitted(20_001, 2, help(2), Instant::now()),
+            Err("duplicate")
+        );
+        host.shutdown().unwrap();
+    }
+
+    #[test]
+    fn saturated_queue_does_not_reopen_a_delivery() {
+        let (tx, rx) = mpsc::sync_channel(1);
+        let worker = std::thread::spawn(|| Ok(()));
+        let mut host = CogHost {
+            tx,
+            seen: HashSet::new(),
+            last_delivery: 0,
+            worker,
+        };
+        host.submit_admitted(1, 9, help(9), Instant::now()).unwrap();
+        assert_eq!(
+            host.submit_admitted(2, 8, help(8), Instant::now()),
+            Err("queue_full")
+        );
+        assert_eq!(rx.recv().unwrap().0, 1);
+        assert_eq!(
+            host.submit_admitted(2, 8, help(8), Instant::now()),
+            Err("duplicate")
+        );
+        assert!(rx.try_recv().is_err());
+        host.shutdown().unwrap();
+    }
 }

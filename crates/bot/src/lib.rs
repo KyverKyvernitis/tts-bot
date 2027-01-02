@@ -6,6 +6,7 @@ mod commands;
 #[cfg(unix)]
 pub mod legacy;
 mod ping;
+pub mod record;
 #[cfg(unix)]
 pub mod runtime;
 mod source;
@@ -39,6 +40,11 @@ impl Default for Replay {
 }
 
 impl Replay {
+    /// Ler o prefixo da imagem confirmada na mesma tarefa que roteia a mensagem.
+    pub fn bot_prefix(&self, guild: GuildId) -> Option<&str> {
+        self.consumer.store().get(guild).map(|doc| doc.bot_prefix())
+    }
+
     /// Falha de formato interrompe o ensaio. Recusas de domínio retornam
     /// ok=false com o estado observado, permitindo testar a recuperação.
     pub fn step(&mut self, mut event: Value) -> serde_json::Result<Value> {

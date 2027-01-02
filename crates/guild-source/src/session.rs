@@ -11,6 +11,10 @@ pub struct BotSession<S: Source> {
 }
 
 impl<S: Source> BotSession<S> {
+    pub(crate) fn bot_prefix(&self, guild: GuildId) -> Option<&str> {
+        self.replay.bot_prefix(guild)
+    }
+
     pub fn new(source: S) -> Self {
         Self {
             source,

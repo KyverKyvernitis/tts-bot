@@ -22,3 +22,6 @@ pub use session::BotSession;
 pub mod gateway;
 pub mod hybrid;
 pub mod pool;
+
+#[cfg(unix)]
+pub mod worker_transport;

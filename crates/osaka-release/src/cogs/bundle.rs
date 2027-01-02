@@ -83,6 +83,10 @@ pub fn valid_name(name: &str) -> bool {
 }
 
 impl Bundle {
+    pub fn has_help(&self) -> bool {
+        self.manifest.modules.contains_key("utility")
+    }
+
     pub fn read(root: &Path, name: &str) -> Check<Self> {
         if !valid_name(name) {
             return Err("invalid_release");
@@ -142,12 +146,23 @@ impl Bundle {
             if self.files.get(path) == other.files.get(path) {
                 continue;
             }
-            // O pacote é autocontido. Qualquer mudança fora da lista exige outra estratégia.
-            let path = path
-                .strip_prefix("cogs/")
-                .and_then(|x| x.strip_suffix(".py"))
-                .ok_or("restart_required")?;
-            let owner = path.split('/').next().ok_or("restart_required")?;
+            // Somente os arquivos de ajuda usados pela cog habilitada. O
+            // inicializador, o manifesto e as demais utilidades ficam de fora.
+            let owner = match path.as_str() {
+                "utility/commands/help.py"
+                | "utility/help_center.py"
+                | "utility/help_activity.py"
+                | "shared/help_catalog.json"
+                    if self.has_help() =>
+                {
+                    "utility"
+                }
+                _ => path
+                    .strip_prefix("cogs/")
+                    .and_then(|x| x.strip_suffix(".py"))
+                    .and_then(|x| x.split('/').next())
+                    .ok_or("restart_required")?,
+            };
             if !self.manifest.modules.contains_key(owner) {
                 return Err("restart_required");
             }

@@ -2,6 +2,7 @@
 //! Só este núcleo pode transformar uma resposta do auxiliar numa ação.
 mod context;
 mod feedback;
+mod help;
 pub use crate::gateway::MAX_LINE;
 pub use context::{Access, Card};
 
@@ -33,11 +34,13 @@ struct Permit {
     event: u64,
     access: Arc<Access>,
     deadline: u64,
+    help: Option<&'static str>,
+    forwarded: bool,
 }
 
 enum Ready {
     Ping(Value),
-    Feedback,
+    Helper(Option<help::Card>),
 }
 
 struct Pending {
@@ -55,6 +58,8 @@ pub struct Hybrid<S: Source> {
     receipts: HashMap<u64, u64>,
     pending: Vec<Pending>,
     feedback: HashMap<u64, Permit>,
+    help_enabled: bool,
+    delivery: u64,
 }
 
 fn rejected(err: SubmitError) -> &'static str {
@@ -80,7 +85,14 @@ impl<S: Source + Send + 'static> Hybrid<S> {
             receipts: HashMap::new(),
             pending: Vec::new(),
             feedback: HashMap::new(),
+            help_enabled: false,
+            delivery: 0,
         }
+    }
+
+    #[cfg(unix)]
+    pub fn enable_supervised_help(&mut self) {
+        self.help_enabled = true;
     }
 
     /// Atualização pelo provedor confiável. Substituir o Arc invalida
@@ -165,7 +177,7 @@ impl<S: Source + Send + 'static> Hybrid<S> {
         if now >= deadline {
             return Err("expired");
         }
-        let route = access.resolve(dispatch, self.bot)?;
+        let route = access.resolve(dispatch, self.bot, self.help_enabled)?;
         if self.pending.len() >= PENDING_LIMIT {
             return Err("busy");
         }
@@ -174,6 +186,8 @@ impl<S: Source + Send + 'static> Hybrid<S> {
             event,
             access: access.clone(),
             deadline,
+            help: None,
+            forwarded: false,
         };
         let bot = self.bot;
         let clock = self.clock.clone();
@@ -189,7 +203,11 @@ impl<S: Source + Send + 'static> Hybrid<S> {
                     return Err("expired");
                 }
                 match route {
-                    Route::Feedback => Ok(Ready::Feedback),
+                    Route::Feedback => Ok(Ready::Helper(None)),
+                    Route::Help(input) => {
+                        help::resolve(session, &access, bot, event, input, now, deadline)
+                            .map(|card| Ready::Helper(Some(card)))
+                    }
                     Route::Ping(input) => {
                         let reply = session.step(json!({
                         "guild_id":access.guild_id,"op":"command",
@@ -238,21 +256,26 @@ impl<S: Source + Send + 'static> Hybrid<S> {
                 Ok(r) => Some((i, r)),
             }
         })?;
-        let permit = self.pending.remove(index).permit;
+        let mut permit = self.pending.remove(index).permit;
         let event = permit.event;
         let output = self.check(&permit).and_then(|_| match result? {
             Ready::Ping(mut reply) => {
                 reply["event_id"] = json!(event.to_string());
                 Ok(reply)
             }
-            Ready::Feedback => {
+            Ready::Helper(help) => {
                 let now = (self.clock)();
                 self.feedback.retain(|_, p| p.deadline > now);
                 let remaining = self.check(&permit)?;
                 if self.feedback.len() >= FEEDBACK_LIMIT {
                     return Err("helper_busy");
                 }
-                let request = feedback::request(&permit.access, event, remaining);
+                let request = if let Some(card) = help {
+                    permit.help = Some(card.source);
+                    card.request(&permit.access, event, remaining)
+                } else {
+                    feedback::request(&permit.access, event, remaining)
+                };
                 self.feedback.insert(event, permit);
                 Ok(json!({"event_id":event.to_string(),"request":request}))
             }
@@ -260,12 +283,35 @@ impl<S: Source + Send + 'static> Hybrid<S> {
         Some(output.unwrap_or_else(|err| json!({"event_id":event.to_string(),"error":err})))
     }
 
+    /// O ID do Discord pode chegar fora de ordem. Cada autorização do
+    /// roteador é transferida uma única vez com um número local crescente.
+    pub fn take_delivery(&mut self, expected: GuildId) -> Result<(u64, u64)> {
+        let permit = self.feedback.get(&expected.get()).ok_or("not_pending")?;
+        if permit.forwarded {
+            return Err("duplicate");
+        }
+        let remaining = self.check(permit)?;
+        self.delivery = self.delivery.checked_add(1).ok_or("delivery_limit")?;
+        self.feedback
+            .get_mut(&expected.get())
+            .expect("permissão ativa")
+            .forwarded = true;
+        Ok((self.delivery, remaining))
+    }
+
     /// O adaptador mantém a chave da chamada separada da linha recebida.
     /// Consumir antes de validar também torna as recusas definitivas.
     pub fn finish_feedback(&mut self, expected: GuildId, line: &[u8]) -> Result<Value> {
         let permit = self.feedback.remove(&expected.get()).ok_or("not_pending")?;
         self.check(&permit)?;
-        let action = feedback::validate(&permit.access, permit.event, line)?;
+        let action = if let Some(source) = permit.help {
+            if !permit.forwarded {
+                return Err("not_sent");
+            }
+            help::finish(&permit.access, permit.event, source, line)?
+        } else {
+            feedback::validate(&permit.access, permit.event, line)?
+        };
         self.check(&permit)?;
         Ok(action)
     }
