@@ -70,6 +70,7 @@ pub struct Mixer {
     mix_gain: f64,
     limited_frames: u64,
     rounding: Rounding,
+    pending_eof: bool,
 }
 
 impl Mixer {
@@ -82,6 +83,7 @@ impl Mixer {
             mix_gain: 1.0,
             limited_frames: 0,
             rounding: Rounding::Audioop,
+            pending_eof: false,
         }
     }
 
@@ -111,14 +113,28 @@ impl Mixer {
         self.limited_frames
     }
 
+    /// An asynchronous source can prove EOF between callbacks. Preserve the
+    /// reference's final ducked tick without delivering another speech frame.
+    /// Do not call for explicit cuts or for inline EOF overlays.
+    pub fn defer_speech_eof(&mut self) {
+        self.pending_eof = true;
+    }
+
     /// Process one 20 ms frame without heap allocation. Short inputs have a
     /// zero-filled tail. Ignore bytes after the first frame, even for peaks.
     /// Missing or empty music with no speech sources produces no frame.
     pub fn mix(&mut self, music: Option<&[u8]>, speech: &[Overlay<'_>]) -> Option<PcmFrame> {
         let music = music.unwrap_or_default();
+        let eof = std::mem::take(&mut self.pending_eof);
         if music.is_empty() && speech.is_empty() {
             return None;
         }
+        let final_overlay = [Overlay::new(&[], 0.0)];
+        let speech = if eof && speech.is_empty() {
+            &final_overlay
+        } else {
+            speech
+        };
 
         let mut output = [0; FRAME_BYTES];
         if !music.is_empty() {
@@ -321,6 +337,29 @@ mod tests {
             mixer.mix(Some(&music), &[]);
         }
         assert_eq!(mixer.mix(Some(&music), &[]), Some(music));
+    }
+
+    #[test]
+    fn deferred_eof_matches_one_inline_tick_and_never_produces_silence() {
+        let mut direct = Mixer::new(1.0, 0.25);
+        let music = stereo(1000, -2000);
+        direct.mix(Some(&music), &[Overlay::new(&music, 1.0)]);
+        let mut deferred = direct.clone();
+        deferred.defer_speech_eof();
+        assert_eq!(
+            deferred.mix(Some(&music), &[]),
+            direct.mix(Some(&music), &[Overlay::new(&[], 1.0)])
+        );
+        assert_eq!(
+            deferred.mix(Some(&music), &[]),
+            direct.mix(Some(&music), &[])
+        );
+        deferred.defer_speech_eof();
+        assert_eq!(deferred.mix(None, &[]), None);
+        assert_eq!(
+            deferred.mix(Some(&music), &[]),
+            direct.mix(Some(&music), &[])
+        );
     }
 
     #[test]

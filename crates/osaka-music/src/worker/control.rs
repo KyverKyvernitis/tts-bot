@@ -243,6 +243,12 @@ impl Request {
         encode_json(&self.packet(now_ms)?)
     }
 
+    /// Preflight a framed request before routing it to a session. The
+    /// executor still receives the original bytes for response correlation.
+    pub fn decode_at(bytes: &[u8], now_ms: u64) -> Result<Self, Error> {
+        Self::decode(&read_object(bytes)?, now_ms)
+    }
+
     fn decode(packet: &Value, now_ms: u64) -> Result<Self, Error> {
         let num = |key: &str| packet[key].as_u64().ok_or(Error::Invalid);
         let text = |key: &str| packet[key].as_str().ok_or(Error::Invalid);
@@ -434,6 +440,24 @@ mod tests {
             deadline_ms: 90_000,
             action,
         }
+    }
+
+    #[test]
+    fn preflight_checks_the_same_identity_and_clock_as_serve() {
+        let req = request(Operation::Status);
+        let bytes = req.encode_at(1).unwrap();
+        assert_eq!(Request::decode_at(&bytes, 1), Ok(req.clone()));
+        assert_eq!(Request::decode_at(&bytes, 0), Err(Error::Invalid));
+        assert_eq!(
+            Request::decode_at(&bytes, req.deadline_ms),
+            Err(Error::Expired)
+        );
+        let mut forged = req.packet(1).unwrap();
+        forged["guild_id"] = 12.into();
+        assert_eq!(
+            Request::decode_at(&encode_json(&forged).unwrap(), 1),
+            Err(Error::Invalid)
+        );
     }
 
     fn speech(action: Action) -> Request {
