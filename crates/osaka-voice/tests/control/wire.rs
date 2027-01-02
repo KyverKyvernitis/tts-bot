@@ -61,29 +61,11 @@ fn exchange_five(pipe: &mut impl Transport) {
 
 #[test]
 fn wire_worker_serves_the_five_published_pairs_byte_for_byte() {
-    use std::process::{Command, Stdio};
+    use std::process::Command;
     let peer = std::env::current_exe()
         .unwrap()
         .with_file_name("voice-control-peer");
-    let mut child = Command::new(peer)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .spawn()
-        .unwrap();
-    let input = BufReader::with_capacity(3, child.stdout.take().unwrap());
-    let output = child.stdin.take().unwrap();
-    let check = std::panic::catch_unwind(move || {
-        let mut pipe = Pipe::new(input, output);
-        exchange_five(&mut pipe);
-        let (mut input, output) = pipe.into_inner();
-        drop(output);
-        assert!(input.fill_buf().unwrap().is_empty());
-    });
-    let status = child.wait().unwrap();
-    if let Err(panic) = check {
-        std::panic::resume_unwind(panic);
-    }
-    assert!(status.success());
+    crate::with_child(&mut Command::new(peer), exchange_five);
 }
 
 // Força escritas curtas. Uma leitura só pode começar depois do flush da linha.

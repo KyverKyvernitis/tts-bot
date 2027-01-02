@@ -16,6 +16,19 @@ done
 for lib in osaka_voice osaka_music serde_json tts_policy; do
   set -- "$@" --extern "$lib=$out/lib$lib.rlib"
 done
-rustc "$@" crates/osaka-voice/tests/control/peer.rs -o "$out/voice-control-peer"
+if [ "$filter" = process ]; then
+  export MIXER_WORKER="${MIXER_WORKER:-$out/mixer-worker}"
+  if [ ! -x "$MIXER_WORKER" ]; then
+    echo "Compile o mixer-worker da #58 e informe seu caminho em MIXER_WORKER" >&2
+    exit 2
+  fi
+  VOICE_CONTROL_LAB=$(mktemp -d)
+  export VOICE_CONTROL_LAB
+  trap 'rm -rf -- "$VOICE_CONTROL_LAB"' EXIT
+  set -- "$@" --cfg with_worker
+  filter=process::
+else
+  rustc "$@" crates/osaka-voice/tests/control/peer.rs -o "$out/voice-control-peer"
+fi
 rustc "$@" --test crates/osaka-voice/tests/control/paired.rs -o "$out/voice-control"
 "$out/voice-control" "$filter" --nocapture --test-threads=1

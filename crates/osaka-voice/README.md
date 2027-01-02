@@ -93,3 +93,32 @@ e [respostas](tests/control/fixtures/replies.jsonl) integrais. Os testes de
 [sessão](tests/control/session.rs) e [desconexão](tests/control/disconnect.rs)
 usam o leitor FFmpeg local, PCM sintético e o mixer da #58 no mesmo processo.
 O processo persistente da #58 e a integração central de Atlas têm validação própria.
+
+### Cruzamento com o processo persistente da #58
+
+Em uma cópia descartável contendo também `crates/osaka-music/` de
+[`dd6f96e0`](https://github.com/KyverKyvernitis/tts-bot/commit/dd6f96e0a68dd292b42ead7edb411045e8a61644),
+execute os comandos abaixo. Também é possível passar o caminho de um binário
+já compilado em `MIXER_WORKER` ao segundo comando de cada perfil.
+
+```sh
+for profile in debug release
+do
+  sh crates/osaka-music/lab/worker.sh "$profile" build
+  sh crates/osaka-voice/tests/control.sh "$profile" process
+done
+```
+
+Esse modo inicia o filho com `--manual`, usa diretórios temporários exclusivos
+e confere os arquivos de captura depois da saída do processo. Os cinco pedidos
+com início em 80 ms reproduzem literalmente as três primeiras respostas.
+O worker já confirmou o corte antes da primeira amostra na consulta de 60 ms.
+O par de referência posterga a prova até 80 ms. O ensaio confere a diferença e
+os demais campos, inclusive o hash.
+
+Nos quatro traços com música, o cliente perde uma resposta após o efeito e
+recupera o resultado por consulta. A captura contém 1.800 quadros por traço.
+O processo atual admite uma parte sintética. A recusa `unsupported_source`
+ocorre antes da admissão. A resposta `uncertain` da geração seguinte mantém
+o pedido bloqueado. A prova de múltiplas partes usa a sessão e o mixer no
+laboratório pareado da #57.

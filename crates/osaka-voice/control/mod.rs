@@ -22,6 +22,8 @@ pub enum ControlError {
     Busy,
     Stale,
     Refused(String),
+    /// A origem já registrou o pedido, mas não dispõe de prova terminal.
+    Uncertain,
     Transport(Error),
     Session(SessionError),
 }
@@ -131,22 +133,15 @@ impl Attempt {
                     // Só uma recusa explícita do dispatcher prova que a
                     // intenção não foi aceita. Uma resposta ambígua bloqueia.
                     let status = reply["status"].as_str().ok_or(Error::Uncorrelated)?;
-                    if !fresh
-                        && reply["receipt"].is_null()
-                        && matches!(
-                            status,
-                            "wrong_owner"
-                                | "busy"
-                                | "conflict"
-                                | "stale"
-                                | "invalid"
-                                | "expired"
-                                | "offline"
-                        )
-                    {
-                        return Err(ControlError::Refused(status.into()));
+                    if fresh || !reply["receipt"].is_null() {
+                        return Err(Error::Uncorrelated.into());
                     }
-                    return Err(Error::Uncorrelated.into());
+                    return Err(match status {
+                        "wrong_owner" | "busy" | "conflict" | "stale" | "invalid" | "expired"
+                        | "offline" | "unsupported_source" => ControlError::Refused(status.into()),
+                        "uncertain" => ControlError::Uncertain,
+                        _ => Error::Uncorrelated.into(),
+                    });
                 }
                 match request.action {
                     Operation::Cancel(_) => {
