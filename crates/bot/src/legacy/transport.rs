@@ -1,6 +1,6 @@
 //! Uma conexão por pedido, sem retentativa. O processo Python e as views
 //! continuam vivos. Nenhum byte de um pedido antigo é lido pela conexão nova.
-use super::{remaining, FeedbackAction, FeedbackRequest, LegacyError, MAX_LINE};
+use super::{remaining, LegacyError, Reply, Request, MAX_LINE};
 use std::{
     fs,
     io::{self, Read, Write},
@@ -150,14 +150,15 @@ fn receive(socket: &mut UnixStream, deadline: Instant) -> Result<Vec<u8>, Legacy
 pub(super) fn exchange(
     connector: &mut super::connector::Connector,
     path: &Path,
-    mut request: FeedbackRequest,
-) -> Result<(FeedbackAction, SocketId), LegacyError> {
+    mut request: Request,
+) -> Result<(Reply, SocketId), LegacyError> {
     let id = SocketId::inspect(path)?;
-    let mut socket = connector.connect(path, id, request.deadline)?;
+    let deadline = request.deadline();
+    let mut socket = connector.connect(path, id, deadline)?;
     id.check(path)?;
-    send(&mut socket, &request.encode()?, request.deadline)?;
-    let line = receive(&mut socket, request.deadline)?;
-    remaining(request.deadline)?;
+    send(&mut socket, &request.encode()?, deadline)?;
+    let line = receive(&mut socket, deadline)?;
+    remaining(deadline)?;
     id.check(path)?;
     Ok((request.validate(&line)?, id))
 }

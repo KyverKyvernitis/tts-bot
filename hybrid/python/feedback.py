@@ -1,15 +1,17 @@
-"""Auxiliar de laboratório da #59. Um clique em Resolver por conexão local."""
+"""Auxiliar de laboratório da #59. Uma ação local por operação admitida."""
 
 import argparse
 import asyncio
 import fcntl
 import json
 import os
+import re
 import signal
 import socket
 import stat
 import sys
 import tempfile
+import unicodedata
 from contextvars import ContextVar
 from pathlib import Path
 from types import SimpleNamespace
@@ -17,7 +19,8 @@ from types import SimpleNamespace
 import discord
 
 # -I exclui o diretório do script e PYTHONPATH. Carregue a cog desta mesma árvore.
-sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+ROOT = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(ROOT))
 from cogs.feedback.cog import FeedbackCog
 from cogs.feedback.constants import OPEN_STATUSES, STATUS_IN_REVIEW, STATUS_OPEN, STATUS_RESOLVED
 from cogs.feedback.views import ResolveConfirmationView
@@ -27,8 +30,10 @@ MAX_BYTES = 64 * 1024  # inclui o LF
 MAX_CLIENTS = 16
 MAX_MS = 3000
 REFUSAL_MS = 50
-IDS = ("event_id", "guild_id", "channel_id", "message_id", "actor_id")
-FIELDS = {*IDS, "v", "op", "protocol", "can_manage", "remaining_ms"}
+IDS = ("event_id", "guild_id", "channel_id", "actor_id")
+BASE = {*IDS, "v", "op", "remaining_ms"}
+FEEDBACK_FIELDS = BASE | {"message_id", "protocol", "can_manage"}
+HELP_FIELDS = BASE | {"bot_prefix", "source", "subject"}
 
 
 def decimal(value, width=1):
@@ -39,23 +44,47 @@ def decimal(value, width=1):
     return 0 < number < 2**64 and value == str(number).zfill(width)
 
 
-def validate(request):
-    if not isinstance(request, dict) or request.keys() != FIELDS:
+def envelope(request, fields, operation):
+    if not (
+        isinstance(request, dict) and request.keys() == fields
+        and request["op"] == operation
+        and type(request["v"]) is int and request["v"] == 1
+        and all(decimal(request[key]) for key in IDS)
+        and type(request["remaining_ms"]) is int
+        and 0 <= request["remaining_ms"] <= MAX_MS
+    ):
         raise ValueError
+
+
+def validate(request):
+    envelope(request, FEEDBACK_FIELDS, "feedback.resolve_prompt")
     protocol = request["protocol"]
     if not (
-        type(request["v"]) is int and request["v"] == 1
-        and request["op"] == "feedback.resolve_prompt"
-        and all(decimal(request[key]) for key in IDS)
+        decimal(request["message_id"])
         and (decimal(protocol) or (
             isinstance(protocol, str) and protocol.startswith("FDB-")
             and decimal(protocol[4:], 6)
         ))
         and type(request["can_manage"]) is bool
-        and type(request["remaining_ms"]) is int
-        and 0 <= request["remaining_ms"] <= MAX_MS
     ):
         raise ValueError
+
+
+class InvalidHelpArgument(ValueError):
+    """O envelope é válido e o núcleo já reservou este evento."""
+
+
+def validate_help(request):
+    envelope(request, HELP_FIELDS, "help.open")
+    prefix, subject = request["bot_prefix"], request["subject"]
+    if not (
+        request["source"] in ("prefix", "slash")
+        and isinstance(prefix, str) and 1 <= len(prefix) <= 32
+        and not any(char.isspace() for char in prefix)
+        and (subject is None or isinstance(subject, str) and len(subject) <= 100)
+        and not any(unicodedata.category(c) in ("Cc", "Cs") for c in prefix + (subject or ""))
+    ):
+        raise InvalidHelpArgument
 
 
 def unique(pairs):
@@ -63,6 +92,30 @@ def unique(pairs):
     if len(obj) != len(pairs):
         raise ValueError
     return obj
+
+
+def utility_enabled():
+    # O pacote v1 podia conter somente este script e cogs/feedback. Um
+    # manifesto ausente ou inválido nunca habilita a segunda família.
+    path = ROOT / "modules.json"
+    try:
+        if path.is_symlink() or not path.is_file() or path.stat().st_size > MAX_BYTES:
+            return False
+        data = json.loads(path.read_text(encoding="utf-8"), object_pairs_hook=unique)
+    except (OSError, ValueError, RecursionError):
+        return False
+    if not isinstance(data, dict) or data.keys() != {"modules"}:
+        return False
+    modules = data["modules"]
+    return isinstance(modules, dict) and {"feedback", "utility"} <= modules.keys() and all(
+        re.fullmatch(r"[a-zA-Z0-9_-]{1,64}", name) and isinstance(deps, list)
+        and all(isinstance(dep, str) and dep in modules for dep in deps)
+        for name, deps in modules.items()
+    )
+
+
+class ModuleUnavailable(Exception):
+    pass
 
 
 # Na cog, guild_id identifica a origem do feedback. O clique pertence ao
@@ -180,6 +233,11 @@ class FeedbackService:
             raise TimeoutError
         return (await self._interact(request)).view
 
+    async def respond(self, request):
+        response = await self._interact(request)
+        payload = dict(action=response.action(request), ephemeral=True, protocol=request["protocol"])
+        return payload, response.view, response.callback
+
     async def _interact(self, request):
         response = Response(request)
         interaction = SimpleNamespace(user=member(request), response=response)
@@ -253,6 +311,16 @@ def error(event_id, code):
     return dict(v=1, event_id=event_id, status="error", code=code)
 
 
+def encode(result):
+    try:
+        line = json.dumps(result, ensure_ascii=False, allow_nan=False, separators=(",", ":")).encode()
+        if len(line) < MAX_BYTES:
+            return line + b"\n"
+    except (ValueError, TypeError, RecursionError):
+        pass
+    return json.dumps(error(result["event_id"], "internal"), separators=(",", ":")).encode() + b"\n"
+
+
 async def read_line(reader):
     # O núcleo pode manter a escrita aberta enquanto aguarda a resposta.
     # O primeiro LF encerra o pedido. Rejeite qualquer sobra já recebida.
@@ -294,6 +362,26 @@ class Server:
         self.service = service
         self.stats = stats
         self.active = self.calls = 0
+        self.can_load_help = utility_enabled()
+        self.help = None
+        self.operations = {
+            "feedback.resolve_prompt": (validate, lambda: service.respond),
+            "help.open": (validate_help, self.load_help),
+        }
+
+    def load_help(self):
+        if self.help is None:
+            if not self.can_load_help:
+                raise ModuleUnavailable
+            # Uma tentativa por geração. O manifesto não fornece caminhos,
+            # nomes de classes ou de funções para importação.
+            self.can_load_help = False
+            try:
+                from hybrid.python.help_service import HelpService
+                self.help = HelpService()
+            except Exception as exc:
+                raise ModuleUnavailable from exc
+        return self.help.respond
 
     def snapshot(self, last=None):
         if self.stats is None:
@@ -317,13 +405,21 @@ class Server:
                     return None
                 self.calls += 1
                 request = json.loads(line.decode("utf-8"), object_pairs_hook=unique)
-                validate(request)
+                op = request.get("op") if isinstance(request, dict) else None
+                if not isinstance(op, str) or op not in self.operations:
+                    raise ValueError
+                check, load = self.operations[op]
+                check(request)
                 event_id = request["event_id"]
                 deadline = start + min(request["remaining_ms"], limit) / 1000
                 if now() >= deadline:
                     raise TimeoutError
         except TimeoutError:
             result = error(event_id, "expired")
+        except InvalidHelpArgument:
+            # A recusa precisa corresponder ao pedido. Um ID nulo aqui
+            # faria o supervisor tratar o auxiliar saudável como perdido.
+            result = error(request["event_id"], "invalid_request")
         except (ValueError, RecursionError):
             result = error(event_id, "invalid_request")
         else:
@@ -331,15 +427,24 @@ class Server:
                 self.snapshot()
                 return error(event_id, "busy")
             try:
+                # A primeira importação é síncrona e pode consumir o prazo.
+                # Não iniciar o listener se a autorização já venceu.
+                respond = load()
+                if now() >= deadline:
+                    raise TimeoutError
                 async with asyncio.timeout_at(deadline):
-                    response = await self.service._interact(request)
-                action = response.action(request)
+                    payload, view, callback = await respond(request)
+                if now() >= deadline:
+                    raise TimeoutError
+                result = dict(v=1, event_id=event_id, status="ok", **payload)
                 if self.stats is not None:
-                    last = dict(action=action, ephemeral=True, callback=response.callback,
-                                actor_id=getattr(response.view, "actor_id", None),
-                                components=response.view.to_components())
-                result = dict(v=1, event_id=event_id, status="ok", action=action,
-                              ephemeral=True, protocol=request["protocol"])
+                    last = dict(action=result["action"], ephemeral=result["ephemeral"],
+                                callback=callback, actor_id=getattr(view, "actor_id", None),
+                                components=view.to_components())
+                    if "actor_id" in payload:
+                        last["actor_id"] = int(payload["actor_id"])
+            except ModuleUnavailable:
+                result = error(event_id, "module_unavailable")
             except TimeoutError:
                 result = error(event_id, "expired")
             except Exception:
@@ -358,7 +463,7 @@ class Server:
                 return
             result = await self.receive(reader, busy=self.active > MAX_CLIENTS)
             if result is not None:
-                writer.write(json.dumps(result, separators=(",", ":")).encode() + b"\n")
+                writer.write(encode(result))
                 await writer.drain()
         except (OSError, ValueError):
             pass
@@ -402,7 +507,8 @@ async def run_stdio():
         reader.feed_eof()
         result = await server.receive(reader)
         if result is not None:
-            print(json.dumps(result, separators=(",", ":")), flush=True)
+            sys.stdout.buffer.write(encode(result))
+            sys.stdout.buffer.flush()
 
 
 if __name__ == "__main__":
