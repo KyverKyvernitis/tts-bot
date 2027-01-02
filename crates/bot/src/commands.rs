@@ -1,7 +1,7 @@
 //! Despacho de utilidades no ensaio. O receptor fornece identidade,
 //! permissão e prazo separadamente do conteúdo da mensagem.
 use crate::{
-    ping,
+    ping, python_lowercase,
     receipts::{Reject, Window},
 };
 use osaka_discord::{
@@ -13,6 +13,19 @@ use serde_json::{json, Value};
 use std::{collections::HashMap, hash::BuildHasher};
 
 const EVENT_LIMIT: usize = 4096;
+
+/// Mesmo contrato de help.open na admissão, no supervisor e na ponte local.
+pub fn validate_help_arguments(prefix: &str, subject: Option<&str>) -> Result<(), &'static str> {
+    if !(1..=32).contains(&prefix.chars().count())
+        || prefix.chars().any(|c| c.is_control() || c.is_whitespace())
+    {
+        return Err("invalid_prefix");
+    }
+    if subject.is_some_and(|s| s.chars().count() > 100 || s.chars().any(char::is_control)) {
+        return Err("invalid_subject");
+    }
+    Ok(())
+}
 
 // A mesma representação decimal exata usada pelo Store para IDs do Discord.
 fn snowflake<'de, D: Deserializer<'de>>(source: D) -> Result<u64, D::Error> {
@@ -186,10 +199,10 @@ impl Commands {
         if let Body::Message { content } = &event.input {
             // O controle TTS verifica o prefixo isolado e depois o alias
             // inteiro. Em grego o sigma pode mudar entre as duas conversões.
-            let text = ping::trim_message(content).to_lowercase();
+            let text = python_lowercase(ping::trim_message(content));
             let prefix = doc.bot_prefix();
-            if text.starts_with(&prefix.to_lowercase())
-                && text == format!("{prefix}clear").to_lowercase()
+            if text.starts_with(&python_lowercase(prefix))
+                && text == python_lowercase(&format!("{prefix}clear"))
             {
                 if event.ping.is_some() {
                     return Err("unsupported");
@@ -212,7 +225,7 @@ impl Commands {
                 if event.ping.is_some() {
                     // Python converte o alias inteiro. O sigma de ΟΣping,
                     // por exemplo, muda se o prefixo for convertido isolado.
-                    alias = format!("{prefix}ping").to_lowercase();
+                    alias = python_lowercase(&format!("{prefix}ping"));
                     prefix = alias.strip_suffix("ping").unwrap_or(prefix);
                     text = ping::trim_message(text);
                 }

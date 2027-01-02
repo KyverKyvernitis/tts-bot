@@ -56,7 +56,7 @@ impl Authorization<'_> {
                 .ok_or(Refusal::InvalidTarget);
         }
 
-        let name = argument.to_lowercase();
+        let name = crate::python_lowercase(argument);
         let unwrapped = name.trim_start_matches('<');
         if unwrapped.starts_with("https://") || unwrapped.starts_with("http://") {
             return Ok(None);
@@ -65,7 +65,7 @@ impl Authorization<'_> {
             member
                 .names
                 .iter()
-                .any(|alias| alias.trim().to_lowercase() == name)
+                .any(|alias| crate::python_lowercase(alias.trim()) == name)
         });
         let Some(first) = exact.next() else {
             return Ok(None);

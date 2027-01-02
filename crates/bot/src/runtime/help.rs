@@ -51,12 +51,8 @@ impl Help {
             .iter()
             .all(|s| id(s))
             || !matches!(request.source.as_str(), "prefix" | "slash")
-            || request.bot_prefix.is_empty()
-            || request.bot_prefix.len() > 256
-            || request
-                .subject
-                .as_ref()
-                .is_some_and(|s| s.chars().count() > 4000)
+            || crate::validate_help_arguments(&request.bot_prefix, request.subject.as_deref())
+                .is_err()
             || !(1..=3000).contains(&request.remaining_ms)
         {
             return Err("invalid_help");
@@ -113,7 +109,11 @@ pub fn validate_help(value: Value, event: &str, actor: &str, source: &str) -> Ch
         && fields(&value, &["v", "event_id", "status", "code"])
         && value["code"].is_string()
     {
-        return Err("worker_rejected");
+        return Err(if value["code"] == "busy" {
+            "busy"
+        } else {
+            "worker_rejected"
+        });
     }
     if !fields(
         &value,

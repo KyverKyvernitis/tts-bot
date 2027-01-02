@@ -457,10 +457,6 @@ class Server:
     async def connection(self, reader, writer):
         self.active += 1
         try:
-            # Uma vaga curta só para recusar pelo event_id correto. Fechar sem
-            # consumir o pedido pode causar ECONNRESET antes da resposta busy.
-            if self.active > MAX_CLIENTS + 1:
-                return
             result = await self.receive(reader, busy=self.active > MAX_CLIENTS)
             if result is not None:
                 writer.write(encode(result))
@@ -470,6 +466,29 @@ class Server:
         finally:
             self.active -= 1
             writer.close()
+
+    async def serve(self, sock):
+        # Reservar a vaga ANTES do accept. Ao retomar um filho com a fila
+        # cheia, fechar o 18º cliente sem ler causaria ECONNRESET no núcleo.
+        # Há 16 leitores normais e uma vaga curta para busy com o ID correto.
+        slots = asyncio.BoundedSemaphore(MAX_CLIENTS + 1)
+        loop = asyncio.get_running_loop()
+        sock.setblocking(False)
+
+        async def handle(peer):
+            try:
+                reader, writer = await asyncio.open_connection(sock=peer, limit=MAX_BYTES - 1)
+                await self.connection(reader, writer)
+            except OSError:
+                peer.close()
+            finally:
+                slots.release()
+
+        async with asyncio.TaskGroup() as clients:
+            while True:
+                await slots.acquire()
+                peer, _ = await loop.sock_accept(sock)
+                clients.create_task(handle(peer))
 
 
 async def run(path, stats):
@@ -486,10 +505,10 @@ async def run(path, stats):
         identity = path.stat()
         try:
             server.snapshot()
-            async with await asyncio.start_unix_server(
-                server.connection, sock=sock, limit=MAX_BYTES - 1, backlog=MAX_CLIENTS
-            ):
+            async with asyncio.TaskGroup() as tasks:
+                listener = tasks.create_task(server.serve(sock))
                 await stop.wait()
+                listener.cancel()
         finally:
             if path.exists() and os.path.samestat(path.lstat(), identity):
                 path.unlink()

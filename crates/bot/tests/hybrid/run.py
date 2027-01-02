@@ -175,6 +175,15 @@ def faults(root):
         refused = s.click(302, protocol="REFUSE")
         assert refused["error"] == "worker_rejected" and "internal-no-echo" not in str(refused)
         assert s.healthy()["worker_pid"] == refused["worker_pid"]
+        busy = s.click(303, protocol="BUSY")
+        assert busy["error"] == "busy" and busy["worker_pid"] == refused["worker_pid"]
+        assert s.click(303)["error"] == "duplicate"
+        fresh = s.click(304)
+        assert fresh["ok"] and fresh["worker_pid"] == busy["worker_pid"]
+        wrong = s.click(305, protocol="BUSY_WRONG")
+        assert wrong["error"] == "invalid_feedback_reply" and "result" not in wrong
+        assert s.click(305)["error"] == "duplicate"
+        s.healthy(busy["worker_pid"])
         s.send("feedback", event={**EXPECTED, "event_id": "399", "protocol": "HANG", "remaining_ms": 400})
         clicks = {}
         for i in range(32):

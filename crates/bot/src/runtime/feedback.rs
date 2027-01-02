@@ -111,7 +111,11 @@ impl Feedback {
                     && error.status == "error"
                     && !error.code.is_empty()
                 {
-                    return Err("worker_rejected");
+                    return Err(if error.code == "busy" {
+                        "busy"
+                    } else {
+                        "worker_rejected"
+                    });
                 }
                 return Err("invalid_feedback_reply");
             }

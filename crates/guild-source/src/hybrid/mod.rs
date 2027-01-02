@@ -290,7 +290,7 @@ impl<S: Source + Send + 'static> Hybrid<S> {
                 if continuous {
                     session.enable_long_running();
                 }
-                current(session, access.guild_id)?;
+                current(session, access.guild_id, || clock() >= deadline)?;
                 let now = clock();
                 if now >= deadline {
                     return Err("expired");
@@ -355,9 +355,17 @@ impl<S: Source + Send + 'static> Hybrid<S> {
         }
     }
 
-    /// Retira somente resultados prontos. Sem espera por um servidor lento
-    /// nem ultrapassagem de uma resposta anterior da mesma guilda.
+    /// Ações seguem a FIFO por guilda. Uma expiração independe do banco
+    /// e também pode vencer atrás de outra consulta da mesma guilda.
     pub fn poll(&mut self) -> Option<Value> {
+        let now = (self.clock)();
+        if let Some(i) = self.pending.iter().position(|p| now >= p.permit.deadline) {
+            // Descartar o receptor retira definitivamente a permissão. O pool
+            // mantém a vaga e a ordem até a leitura terminar, sem nova entrega.
+            let event = self.pending.remove(i).permit.event;
+            let error = self.complete(event).err().unwrap_or("expired");
+            return Some(json!({"event_id":event.to_string(),"error":error}));
+        }
         while let Some((event, plan)) = self.durable.as_mut().and_then(Durable::next) {
             if let Err(err) = plan.and_then(|plan| self.launch(plan)) {
                 let error = self.complete(event).err().unwrap_or(err);
@@ -465,8 +473,15 @@ impl<S: Source + Send + 'static> Hybrid<S> {
 // O Store da #48 mantém o prefixo e a revisão. Uma falha nunca autoriza
 // despachar com o último prefixo visto. Na primeira leitura e ao mudar a
 // revisão, observe o painel antes de validar os campos que o bot atualiza.
-fn current<S: Source>(session: &mut BotSession<S>, guild: GuildId) -> Result<()> {
+fn current<S: Source>(
+    session: &mut BotSession<S>,
+    guild: GuildId,
+    expired: impl Fn() -> bool,
+) -> Result<()> {
     let mut step = |op| {
+        if expired() {
+            return Err("expired");
+        }
         session
             .step(json!({"op":op,"guild_id":guild}))
             .map_err(|_| "invalid_document")

@@ -13,7 +13,9 @@ pub mod runtime;
 mod source;
 mod voice;
 
+pub use commands::validate_help_arguments;
 use commands::Commands;
+pub use osaka_discord::python_lowercase;
 use osaka_store::GuildId;
 use osaka_voice::{Reservation, VoiceConsumer};
 use serde_json::{json, Value};

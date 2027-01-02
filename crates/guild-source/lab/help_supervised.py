@@ -2,7 +2,6 @@
 from copy import deepcopy
 import json
 from pathlib import Path
-import shutil
 import subprocess
 import sys
 import tempfile
@@ -10,25 +9,15 @@ import tempfile
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[2]
 sys.path.insert(0, str(HERE))
-from supervised import ACCESS, ACTIONS, CLICKS, HELLO, Lab, PING, READY, SLASH, check, prepare
+from supervised import ACCESS, ACTIONS, CLICKS, HELLO, Lab, PING, READY, SLASH, check
 
-FILES = ("cogs/utility.py", "cogs/tts/aliases.py", "cogs/tts/interface/visoes_base.py",
-         "cogs/tts/utils/app_commands.py", "shared/help_catalog.json", "utility/commands/help.py",
-         "utility/help_center.py", "utility/help_activity.py")
+sys.path.insert(0, str(ROOT / "hybrid/python"))
+from bundle import build
 
 
 def package(root, version):
-    prepare(root, version)
     bundle = root / "releases" / version
-    worker = bundle / "hybrid/python"
-    (worker / "feedback.py").rename(worker / "feedback_base.py")
-    shutil.copyfile(HERE / "help_fixture.py", worker / "feedback.py")
-    (bundle / "modules.json").write_text('{"modules":{"feedback":[],"utility":[]}}')
-    (bundle / "config.py").write_text("GAMES_RACES_ENABLED = False\n")
-    for path in FILES:
-        target = bundle / path
-        target.parent.mkdir(parents=True, exist_ok=True)
-        shutil.copyfile(ROOT / path, target)
+    build(ROOT, bundle)
     view = bundle / "utility/help_center.py"
     if version == "updated":
         view.write_text(view.read_text().replace("Meus comandos", "Comandos atualizados"))
@@ -75,6 +64,20 @@ def card(lab, number, slash, subject=None, title=None):
     check.assertEqual(lab.read(), {"event_id": str(number), "error": "duplicate"})
 
 
+def check_limits(lab):
+    worker = lab.health()
+    for start, slash in ((600, False), (610, True)):
+        card(lab, start, slash, "Ω" * 100)
+        for event, subject in enumerate(("Ω" * 101, "ab\ncd", "a\x00b"), start + 1):
+            frame = help_event(slash, subject)
+            for code in ("invalid_subject", "duplicate"):
+                lab.dispatch(frame, event)
+                check.assertEqual(lab.read(), {"event_id": str(event), "error": code})
+        card(lab, start + 4, slash, "ping")
+        check.assertEqual(lab.health(), worker)
+    print("Help limits: 4 cards, 6 refusals, 10 duplicates, same worker")
+
+
 def exercise(lab, peer=None):
     first = lab.health()
     hello = deepcopy(HELLO)
@@ -85,6 +88,7 @@ def exercise(lab, peer=None):
     if peer:
         from worker_link import PLAY, QUERY, CUT
         check.assertTrue(lab.ask(dict(worker=PLAY))["worker"]["fresh"])
+    check_limits(lab)
     for i, subject in enumerate((None, "ping", "Voz", "inexistente")):
         for slash in (False, True):
             card(lab, 200 + i * 2 + slash, slash, subject, "Meus comandos" if subject is None else None)

@@ -140,7 +140,7 @@ impl Supervisor {
                 self.backoff = MIN_RETRY;
                 Ok(reply)
             }
-            Err("worker_rejected") => Err("worker_rejected"),
+            Err(code @ ("worker_rejected" | "busy")) => Err(code),
             Err(code) => {
                 self.failed(code);
                 Err(code)

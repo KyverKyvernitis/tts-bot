@@ -41,7 +41,7 @@ def prepare(root, version):
             views.write("\n# Teste de troca da cog de feedback.\n")
 
 
-def backlog(path, child, send, read, ask, state):
+def backlog(path, child, send, read, ask, state, first=950, hold=False):
     """Conexão bloqueada até 700 ms, clique válido apenas por 250 ms."""
     with ExitStack() as resources:
         child.suspend()
@@ -58,8 +58,8 @@ def backlog(path, child, send, read, ask, state):
             extra.setblocking(False)
             with check.assertRaises(BlockingIOError):
                 extra.connect(str(path))
-        click = dict(CLICKS[0], event_id="950", remaining_ms=250)
-        ping = dict(bot_id="10", channel_id="11", actor_id="12", event_id="951",
+        click = dict(CLICKS[0], event_id=str(first), remaining_ms=250)
+        ping = dict(bot_id="10", channel_id="11", actor_id="12", event_id=str(first + 1),
                     now_ms=100, deadline_ms=1600, utility=True, input=dict(kind="slash", name="ping"),
                     ping=dict(ack_elapsed_us=500))
         timer = Timer(.7, child.resume)
@@ -81,12 +81,24 @@ def backlog(path, child, send, read, ask, state):
             print("backlog_ms", round(elapsed * 1000, 2))
         finally:
             timer.join()
+        if hold:
+            # Não fechar os 17 clientes até provar a recusa. Repetir depois
+            # da vaga curta, quando o conector vencido já pôde sair do kernel.
+            for delay in (0, .075):
+                sleep(delay)
+                event = dict(CLICKS[0], event_id=str(send.serial + 10000))
+                refused = ask("feedback", event=event)
+                check.assertEqual(refused.get("error"), "busy", refused)
+                check.assertEqual(refused["worker_pid"], child.pid)
+                check.assertEqual(ask("feedback", event=event)["error"], "duplicate")
     # A abertura que sair do kernel após o prazo não pode entregar o clique.
     until = monotonic() + 2
     while True:
-        result = ask("feedback", event=dict(CLICKS[0], event_id=str(send.serial + 10000)))
+        event = dict(CLICKS[0], event_id=str(send.serial + 10000))
+        result = ask("feedback", event=event)
+        check.assertEqual(result["worker_pid"], child.pid, result)
+        check.assertEqual(ask("feedback", event=event)["error"], "duplicate")
         if result.get("error") != "busy":
-            check.assertEqual(result["worker_pid"], child.pid)
             check.assertEqual(result["result"]["action"], ACTIONS[0])
             break
         check.assertLess(monotonic(), until)
@@ -160,7 +172,8 @@ def probe(binary, root, pair=False):
             child = psutil.Process(workers[0])
             check.assertEqual(child.ppid(), core.pid)
             if not pair and sys.platform.startswith("linux"):
-                backlog(root / "feedback.sock", child, send, read, ask, state)
+                for first in range(950, 966, 2):
+                    backlog(root / "feedback.sock", child, send, read, ask, state, first, first >= 958)
             child.send_signal(signal.SIGKILL)
             child.wait(timeout=5)
             workers.append(healthy())

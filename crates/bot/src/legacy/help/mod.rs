@@ -124,13 +124,7 @@ impl HelpRequest {
             || ![&p.event_id, &p.guild_id, &p.channel_id, &p.actor_id]
                 .iter()
                 .all(|s| wire::decimal(s))
-            || !(1..=32).contains(&p.bot_prefix.chars().count())
-            || p.bot_prefix
-                .chars()
-                .any(|c| c.is_control() || c.is_whitespace())
-            || p.subject
-                .as_ref()
-                .is_some_and(|s| s.chars().count() > 100 || s.chars().any(char::is_control))
+            || crate::validate_help_arguments(&p.bot_prefix, p.subject.as_deref()).is_err()
             || p.remaining_ms > wire::MAX_ACK_MS
         {
             return Err(invalid);

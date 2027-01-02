@@ -4,8 +4,10 @@
 #![forbid(unsafe_code)]
 
 mod buckshot;
+mod lowercase;
 mod members;
 pub use buckshot::{Call, Opening, Spin, SpinAttempt};
+pub use lowercase::python_lowercase;
 pub use members::Member;
 
 use std::collections::{HashMap, HashSet};
@@ -254,13 +256,13 @@ impl<'a> Authorization<'a> {
         let space = |c: char| c.is_whitespace() || ('\u{1c}'..='\u{1f}').contains(&c);
         let raw = content.trim_matches(space);
         let (alias, argument) = raw.split_once(' ').unwrap_or((raw, ""));
-        let alias = alias.to_lowercase();
+        let alias = python_lowercase(alias);
         // Como em cogs/tts/aliases.py, converter o alias inteiro. Em ΟΣping
         // o sigma vira σ, mas no prefixo ΟΣ isolado viraria ς.
         let name = ["ping", "help", "p"].into_iter().find(|&name| {
             !self.prefix.is_empty()
                 && alias.ends_with(name)
-                && alias == format!("{}{name}", self.prefix).to_lowercase()
+                && alias == python_lowercase(&format!("{}{name}", self.prefix))
         });
         let argument = argument.trim_matches(space);
         if let Some(name @ ("ping" | "help")) = name {
@@ -268,7 +270,7 @@ impl<'a> Authorization<'a> {
         }
         // O painel também passa pelo pré-filtro de cogs/tts/prefix.py.
         // Os listeners de ping e ajuda consultam diretamente os aliases.
-        let short = name == Some("p") && alias.starts_with(&self.prefix.to_lowercase());
+        let short = name == Some("p") && alias.starts_with(&python_lowercase(self.prefix));
         if !argument.is_empty() {
             // Resolver antes de autorizar. Uma recusa de edição nunca
             // redireciona uma menção para o atalho global de música.

@@ -47,15 +47,17 @@ pub(super) fn resolve<S: Source>(
             .as_str()
             .ok_or("invalid_message")?
             .trim_matches(space);
-        let subject = if raw.to_lowercase() == format!("{prefix}help").to_lowercase() {
-            None
-        } else {
-            let tail: String = raw.chars().skip(prefix.chars().count() + 4).collect();
-            let text = tail.trim_matches(space);
-            (!text.is_empty()).then(|| text.to_owned())
-        };
+        let subject =
+            if bot::python_lowercase(raw) == bot::python_lowercase(&format!("{prefix}help")) {
+                None
+            } else {
+                let tail: String = raw.chars().skip(prefix.chars().count() + 4).collect();
+                let text = tail.trim_matches(space);
+                (!text.is_empty()).then(|| text.to_owned())
+            };
         ("prefix", subject)
     };
+    bot::validate_help_arguments(&prefix, subject.as_deref())?;
     Ok(Card {
         source,
         prefix,

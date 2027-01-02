@@ -127,3 +127,103 @@ fn wrong_prefix_or_a_reply_without_handoff_cannot_authorize_an_action() {
         Err("not_pending")
     );
 }
+
+#[test]
+fn source_wait_and_shorter_queued_deadline_expire_without_releasing_the_source() {
+    use std::sync::{mpsc, Mutex};
+
+    struct Blocked {
+        started: mpsc::Sender<()>,
+        release: Arc<Mutex<mpsc::Receiver<()>>>,
+        first: bool,
+    }
+
+    impl Source for Blocked {
+        fn fetch(&mut self, guild: GuildId) -> Result<Vec<Value>, osaka_store::Error> {
+            if self.first {
+                self.first = false;
+                self.started.send(()).unwrap();
+                self.release
+                    .lock()
+                    .unwrap()
+                    .recv_timeout(Duration::from_secs(3))
+                    .unwrap();
+            }
+            Panel.fetch(guild)
+        }
+    }
+
+    let (started, reading) = mpsc::channel();
+    let (resume, release) = mpsc::channel();
+    let release = Arc::new(Mutex::new(release));
+    let pool = GuildPool::new(1, 8, 8, move |_| Blocked {
+        started: started.clone(),
+        release: release.clone(),
+        first: true,
+    })
+    .unwrap();
+    let clock = Arc::new(AtomicU64::new(0));
+    let time = clock.clone();
+    let mut router = Hybrid::new(pool, "10".parse().unwrap(), move || {
+        time.load(Ordering::SeqCst)
+    });
+    router.enable_supervised_help();
+    router.cache(access()).unwrap();
+    router.submit(message("41", "ΟΣhelp"), 250).unwrap();
+    reading.recv_timeout(Duration::from_secs(3)).unwrap();
+    router.submit(message("42", "ΟΣping"), 100).unwrap();
+    for (at, id) in [(100, "42"), (250, "41")] {
+        clock.store(at - 1, Ordering::SeqCst);
+        assert!(router.poll().is_none());
+        clock.store(at, Ordering::SeqCst);
+        assert_eq!(
+            router.poll(),
+            Some(json!({"event_id":id,"error":"expired"}))
+        );
+        assert!(router.poll().is_none());
+        assert_eq!(
+            router.take_delivery(id.parse().unwrap()),
+            Err("not_pending")
+        );
+    }
+    assert_eq!(
+        router.submit(message("41", "ΟΣhelp"), 900),
+        Err("duplicate")
+    );
+    assert_eq!(router.submit(message("41", "ΟΣping"), 900), Err("conflict"));
+    router.submit(message("43", "ΟΣping"), 900).unwrap();
+    resume.send(()).unwrap();
+    let stop = Instant::now() + Duration::from_secs(3);
+    let reply = loop {
+        if let Some(value) = router.poll() {
+            break value;
+        }
+        assert!(Instant::now() < stop);
+        std::thread::yield_now();
+    };
+    assert_eq!(reply["event_id"], "43");
+    assert_eq!(reply["result"]["route"], "ping");
+    assert_eq!(router.metrics().abandoned, 2);
+    assert_eq!(router.pending(), 0);
+    assert!(router.poll().is_none());
+}
+
+#[test]
+fn help_input_is_bounded_before_a_handoff() {
+    let (mut router, _) = fixture();
+    router.enable_supervised_help();
+    let too_long = format!("ΟΣhelp {}", "Ω".repeat(101));
+    router.submit(message("4", &too_long), 1000).unwrap();
+    assert_eq!(wait(&mut router)["error"], "invalid_subject");
+    assert_eq!(
+        router.take_delivery("4".parse().unwrap()),
+        Err("not_pending")
+    );
+    assert!(bot::validate_help_arguments(&"Ω".repeat(32), Some(&"Ω".repeat(100))).is_ok());
+    for prefix in ["", "a b", "a\0b", &"Ω".repeat(33)] {
+        assert_eq!(
+            bot::validate_help_arguments(prefix, None),
+            Err("invalid_prefix")
+        );
+    }
+}

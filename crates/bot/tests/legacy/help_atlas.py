@@ -111,7 +111,8 @@ def run(reference, atlas, binaries, composed_test=False, paced=False):
             with gateway(binary, root, "a", named, peer) as proc:
                 lab = suite.Lab(proc)
                 suite.exercise(lab, peer)
-                invalid_subjects(suite, lab)
+                if not hasattr(suite, "check_limits"):
+                    invalid_subjects(suite, lab)  # candidatas anteriores à admissão no Gateway
         with tempfile.TemporaryDirectory(prefix="atlas59-") as folder:
             root = Path(folder).resolve()
             prepare(reference, root, "feedback")

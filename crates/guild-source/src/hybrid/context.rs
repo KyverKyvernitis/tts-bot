@@ -148,14 +148,14 @@ impl Access {
                     })
                     .split(' ')
                     .next()
-                    .is_some_and(|s| s.to_lowercase().ends_with("help"))
+                    .is_some_and(|s| bot::python_lowercase(s).ends_with("help"))
             {
                 if !self.utility {
                     return Err("denied");
                 }
                 return Ok(Route::Help(json!({"kind":"message","content":content})));
             }
-            if !text.to_lowercase().ends_with("ping") {
+            if !bot::python_lowercase(text).ends_with("ping") {
                 return Err("unsupported");
             }
             return ping(json!({"kind":"message","content":content}));

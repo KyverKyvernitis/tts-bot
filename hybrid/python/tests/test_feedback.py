@@ -184,13 +184,22 @@ class FeedbackTests(unittest.IsolatedAsyncioTestCase):
             self.assertTrue(link.is_symlink() and broken.is_symlink())
             self.assertEqual(original.read_text(), "preservar")
 
+    async def listen(self, server, sock):
+        task = asyncio.create_task(server.serve(sock))
+
+        async def shutdown():
+            task.cancel()
+            with self.assertRaises(asyncio.CancelledError):
+                await task
+        self.addAsyncCleanup(shutdown)
+
     async def start_server(self):
         root = self.enterContext(tempfile.TemporaryDirectory())
         path = Path(root) / "s"
         server = helper.Server(self.service, None)
         sock = self.enterContext(socket.socket(socket.AF_UNIX))
         helper.bind(sock, path)
-        await self.enterAsyncContext(await asyncio.start_unix_server(server.connection, sock=sock))
+        await self.listen(server, sock)
         return path
 
     async def exchange(self, path, **changes):
@@ -245,6 +254,51 @@ class FeedbackTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(proc.returncode, 0)
         self.assertFalse(path.exists())
         self.assertEqual(helper.lock_path(path).stat().st_mode & 0o777, 0o600)
+
+    async def test_queued_eighteenth_client_preserves_the_next_confirmation(self):
+        # Só a fila de accept é controlada. Todos os pares são AF_UNIX reais.
+        loop = asyncio.get_running_loop()
+        queued = asyncio.Queue()
+
+        async def accept(_):
+            return await queued.get(), None
+
+        def client():
+            local, remote = socket.socketpair()
+            local.setblocking(False)
+            remote.setblocking(False)
+            self.addCleanup(local.close)
+            queued.put_nowait(remote)
+            return local
+
+        async def request(event):
+            peer = client()
+            await loop.sock_sendall(peer, json.dumps(CLICK | {"event_id": event}).encode() + b"\n")
+            reader, writer = await asyncio.open_connection(sock=peer)
+            try:
+                return json.loads(await reader.read())
+            finally:
+                writer.close()
+                await writer.wait_closed()
+
+        self.enterContext(patch.object(loop, "sock_accept", accept))
+        server = helper.Server(self.service, None)
+        listener, control = socket.socketpair()
+        self.enterContext(control)
+        await self.listen(server, self.enterContext(listener))
+        async with asyncio.timeout(5):
+            for index in range(4):
+                idle = [client() for _ in range(17)]
+                number = str(200 + 2 * index)
+                self.assertEqual(await request(number), helper.error(number, "busy"))
+                self.assertEqual(self.service.callbacks, index)
+                for peer in idle:
+                    peer.close()
+                while server.active:
+                    await asyncio.sleep(.001)
+                result = await request(str(201 + 2 * index))
+                self.assertEqual(result["action"], "resolve_confirmation")
+                self.assertEqual(self.service.callbacks, index + 1)
 
     async def test_seventeenth_client_gets_a_correlated_refusal_then_recovers(self):
         path = await self.start_server()

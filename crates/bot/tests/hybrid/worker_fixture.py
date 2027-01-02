@@ -20,8 +20,9 @@ if action == "staging_wait":
 def respond(request, send):
     protocol = request["protocol"]
     event = request["event_id"]
-    if protocol == "REFUSE":
-        reply = dict(v=1, event_id=event, status="error", code="internal-no-echo")
+    if protocol in ("REFUSE", "BUSY", "BUSY_WRONG"):
+        reply = dict(v=1, event_id="789" if protocol == "BUSY_WRONG" else event,
+                     status="error", code="internal-no-echo" if protocol == "REFUSE" else "busy")
         send(json.dumps(reply).encode() + b"\n")
         return
     if protocol == "HANG":
